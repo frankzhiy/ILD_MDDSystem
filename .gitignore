@@ -1,0 +1,19 @@
+# Large local model weights & clinical input data
+models/
+data/
+
+# Experiment outputs & trace logs
+outputs/
+
+# Root environment secrets (keep tools/ragflow/docker/.env tracked)
+/.env
+.env.local
+.env.*.local
+
+# Python & macOS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
