@@ -28,6 +28,7 @@
 | :--- | :--- | :--- |
 | `AGENTS.md` | 项目级总纲与不可违背的工程/实验红线 | 保持精简，规则变更需同步审视本文档 |
 | `docs/SYSTEM_DESIGN.md` | 系统架构、角色边界与核心数据契约 | 编码前必读 |
+| `docs/DATA_AND_VIEW_ISOLATION.md` | 数据输入边界、Intake 分袋规范与全生命周期视角隔离权限 | 数据处理、Intake 与跨科信息流转开发必读 |
 | `tools/ct_reader/` | 现有 HRCT 阅片工具（封装 `MLX-Reason-CT`） | 保持核心推理逻辑稳定，由影像 Agent 通过适配器调用 |
 | `tools/ragflow/` | 知识库向量化、Docker 部署与检索工具（ILD 指南已入库，按专科维度检索） | 保持底层部署与数据卷稳定，各专科 Agent 通过检索接口调用 |
 | `data/` | 输入病例数据目录（如 `data/images/` 存放患者 HRCT，后续 `data/cases/` 存放大病历） | 只读输入源，不纳入 Git 版本控制 |
@@ -61,7 +62,8 @@ ILD_MDDSystem/
 
 ### 3.1 信息解析与视角隔离路由层（Intake & View Isolation）
 * **防实验标签泄露**：确保进入各 Agent 的病例记录不包含最终 MDD 金标准结论或后续诊疗结果标签（若入库数据仍含此类实验标签则做截断剥离）。
-* **防角色同质化**：不将完整原始大病历原封不动群发给所有 Agent，而是解析为结构化临床视图，按专科职责做主视图分配与按需调阅。
+* **防角色同质化**：不将完整原始大病历原封不动群发给所有 Agent，而是解析为结构化临床视图，按专科职责做主视图分配与受控解封流转。
+* **详细规范**：多模态输入边界、Intake 5 袋分装规则、`tools/ct_reader/` 隔离边界及 Phase 0–3 全生命周期信息流转权限，见 [DATA_AND_VIEW_ISOLATION.md](./DATA_AND_VIEW_ISOLATION.md)。
 
 ### 3.2 专科 Agent 与领域认知框架（Domain Mental Models）
 各专科 Agent 内部通过**强 Schema 约束**固化领域认知顺序，禁止跳过证据链直接猜测诊断名称：
