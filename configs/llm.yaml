@@ -1,0 +1,42 @@
+# 各角色 LLM 模型与采样参数（每个调用 LLM 的角色独立配置，不设全局兜底）
+# 接入凭据（APIYI_API_KEY / APIYI_BASE_URL）仅在根目录 /.env 中配置
+
+intake:
+  model: gemini-4-neon
+  temperature: 0.0
+  top_p: 1.0
+  max_tokens: 4096
+  timeout: 120.0
+  max_retries: 2
+
+radiology:
+  model: gpt-6.2-sol
+  reasoning_effort: medium
+  max_tokens: 6144
+  timeout: 120.0
+  max_retries: 2
+  max_steps: 8
+
+pulmonology:
+  model: gpt-6.2-sol
+  reasoning_effort: medium
+  max_tokens: 6144
+  timeout: 120.0
+  max_retries: 2
+  max_steps: 6
+
+rheumatology:
+  model: gpt-6.2-sol
+  reasoning_effort: medium
+  max_tokens: 6144
+  timeout: 120.0
+  max_retries: 2
+  max_steps: 6
+
+pathology:
+  model: gpt-6.2-sol
+  reasoning_effort: medium
+  max_tokens: 6144
+  timeout: 120.0
+  max_retries: 2
+  max_steps: 6

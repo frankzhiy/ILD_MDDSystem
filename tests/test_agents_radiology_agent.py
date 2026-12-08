@@ -1,0 +1,525 @@
+"""agents/radiology_agent/agent.py：规约拼接、盲读隔离、CT 追问、RAG 护栏、防编造校验与异常透传。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic_ai import UsageLimitExceeded
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from agents import load_shared_mental_model
+from agents.radiology_agent import (
+    build_system_prompt,
+    infer_population_group,
+    run_radiology_review,
+)
+from configs.llm_config import LLMParams
+from schemas.case_views import BaseAnchors, RadiologyView
+from schemas.specialist_opinion import SpecialistOpinion
+from tools.ct_reader.cache import CTObservationRecord
+from tools.ct_reader.dicom import CTSeriesInfo
+from tools.ragflow.retrieve import (
+    DocumentMeta,
+    RetrievalFilter,
+    RetrievalResult,
+    RetrievedChunk,
+)
+
+
+class _StubRetriever:
+    def __init__(
+        self, result: RetrievalResult | None = None, *, error: Exception | None = None
+    ) -> None:
+        self.calls: list[tuple[str, RetrievalFilter | None]] = []
+        self._result = result
+        self._error = error
+
+    def retrieve(self, query: str, filt: RetrievalFilter | None = None) -> RetrievalResult:
+        self.calls.append((query, filt))
+        if self._error is not None:
+            raise self._error
+        assert self._result is not None
+        return self._result
+
+
+class _StubCTSession:
+    def __init__(
+        self,
+        *,
+        overview_text: str = "Subpleural and basal predominant reticulation with traction bronchiectasis.",
+        probe_texts: list[str] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self._series_info = CTSeriesInfo(
+            label="轴位 · 肺窗",
+            thickness="1.0",
+            patient_key=("P001", ""),
+            patient_name="HIDDEN_PATIENT_NAME",
+            study_uid="1.2.3.4",
+            study_date="2026-10-01",
+            kernel="LUNG",
+            frames=320,
+            source_path="/secret/path/patient_dir",
+        )
+        self._overview_text = overview_text
+        self._probe_texts = list(probe_texts or ["No clustered thick-walled honeycombing seen."])
+        self._error = error
+        self._observations: list[CTObservationRecord] = []
+        self.asked_questions: list[str] = []
+
+    @property
+    def series_info(self) -> CTSeriesInfo:
+        return self._series_info
+
+    @property
+    def observations(self) -> list[CTObservationRecord]:
+        return list(self._observations)
+
+    def read_overview(self, *, prompt: str | None = None) -> CTObservationRecord:
+        if self._error is not None:
+            raise self._error
+        rec = CTObservationRecord(
+            obs_id=f"CT{len(self._observations) + 1}",
+            kind="overview",
+            prompt=prompt or "overview",
+            text=self._overview_text,
+            cached=False,
+            elapsed_s=1.0,
+        )
+        self._observations.append(rec)
+        return rec
+
+    def ask(self, question: str) -> CTObservationRecord:
+        self.asked_questions.append(question)
+        idx = len(self.asked_questions) - 1
+        answer = (
+            self._probe_texts[idx]
+            if idx < len(self._probe_texts)
+            else self._probe_texts[-1]
+        )
+        rec = CTObservationRecord(
+            obs_id=f"CT{len(self._observations) + 1}",
+            kind="probe",
+            prompt=question,
+            text=answer,
+            cached=False,
+            elapsed_s=0.5,
+        )
+        self._observations.append(rec)
+        return rec
+
+
+def _make_retrieval_result(chunk_id: str = "chk-rad-01") -> RetrievalResult:
+    meta = DocumentMeta(
+        document_id="doc-009",
+        document_name="009_Fibrotic_Interstitial_Lung_Diseases_CARCSTR_Practice_Guidelines_for_HRCT_Diagnosis.pdf",
+        doc_role="临床诊疗证据",
+        clinical_stages=("检查与判读", "诊断与鉴别"),
+        disease_domains=("纤维化性ILD与IPF/PPF",),
+        special_scenarios=("常规",),
+        population="全人群/未限定",
+        region_scope="海外国家或地区",
+        evidence_level="循证临床指南",
+        publication_year=2026,
+    )
+    chunk = RetrievedChunk(
+        chunk_id=chunk_id,
+        document_id="doc-009",
+        document_name=meta.document_name,
+        content="Basal and peripheral reticulation with traction bronchiectasis and no honeycombing fits probable UIP.",
+        similarity=0.89,
+        meta=meta,
+    )
+    return RetrievalResult(
+        query="probable UIP HRCT traction bronchiectasis honeycombing",
+        chunks=[chunk],
+        applied_stage="strict",
+        matched_document_count=1,
+        note=None,
+    )
+
+
+def _opinion_payload(
+    *,
+    case_id: str = "wrong_case",
+    specialty: str = "radiology",
+    fact_ids: list[str] | None = None,
+    chunk_id: str = "chk-rad-01",
+    include_citation: bool = True,
+    include_differentials: bool = True,
+) -> dict[str, Any]:
+    resolved_facts = ["CT1"] if fact_ids is None else fact_ids
+    differentials = (
+        [
+            {
+                "diagnosis": "可能 UIP 模式（probable UIP pattern）",
+                "support_strength": "strong",
+                "supporting_fact_ids": resolved_facts,
+                "against_or_limiting_points": ["未见明确成簇蜂窝。"],
+                "cross_specialty_dependencies": ["需呼吸科与风湿科结合暴露史、自身抗体完成最终病因归类。"],
+                "rationale": "双肺基底部外周网格伴牵拉性支气管扩张，无典型蜂窝或提示替代诊断的马赛克/结节。",
+            }
+        ]
+        if include_differentials
+        else []
+    )
+    return {
+        "case_id": case_id,
+        "specialty": specialty,
+        "clinical_summary": "胸部 CT 提示双下肺胸膜下优势纤维化伴牵拉性支气管扩张，呈可能 UIP 影像模式。",
+        "reasoning_chain": [
+            {
+                "dimension": "解剖分布与优势征象",
+                "finding": "双下肺及胸膜下网格伴牵拉性支气管扩张。",
+                "supporting_fact_ids": resolved_facts,
+                "cited_chunk_ids": [chunk_id] if include_citation else [],
+            }
+        ],
+        "differential_diagnoses": differentials,
+        "evidence_gaps": [
+            {
+                "item": "呼气相胸部 CT",
+                "reason_needed": "进一步排除微小气体陷闭征象。",
+                "is_pending": False,
+            }
+        ],
+        "cross_specialty_queries": [
+            {
+                "target_specialty": "pulmonology",
+                "question": "请核查是否存在禽类/霉菌环境暴露史或长期肺毒性药物史。",
+                "clinical_context": "影像呈基底部外周纤维化模式，需临床排除外源性病因。",
+            }
+        ],
+        "cited_guidelines": (
+            [
+                {
+                    "chunk_id": chunk_id,
+                    "document_name": "009_Fibrotic_Interstitial_Lung_Diseases_CARCSTR_Practice_Guidelines_for_HRCT_Diagnosis.pdf",
+                    "key_point": "基底部外周网格伴牵拉性支气管扩张且无蜂窝支持 probable UIP。",
+                }
+            ]
+            if include_citation
+            else []
+        ),
+    }
+
+
+def _collect_user_prompt(messages: list[ModelMessage]) -> str:
+    parts: list[str] = []
+    for msg in messages:
+        for part in getattr(msg, "parts", []):
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                parts.append(part.content)
+    return "\n".join(parts)
+
+
+def test_system_prompt_composition_with_and_without_ct() -> None:
+    shared = load_shared_mental_model()
+    prompts_dir = Path(__file__).resolve().parents[1] / "agents" / "radiology_agent" / "prompts"
+    clinical = (prompts_dir / "clinical_reasoning.md").read_text(encoding="utf-8").strip()
+    ct_tool = (prompts_dir / "ct_tool.md").read_text(encoding="utf-8").strip()
+    rag_tool = (prompts_dir / "rag_tool.md").read_text(encoding="utf-8").strip()
+    initial = (prompts_dir / "initial_review.md").read_text(encoding="utf-8").strip()
+
+    assert build_system_prompt(has_ct=True) == "\n\n".join(
+        [shared, clinical, ct_tool, rag_tool, initial]
+    )
+    assert build_system_prompt(has_ct=False) == "\n\n".join(
+        [shared, clinical, rag_tool, initial]
+    )
+
+
+def test_tool_schema_allows_all_eleven_domains_and_inspect_ct() -> None:
+    seen_tools: dict[str, dict[str, Any]] = {}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for tool in info.function_tools:
+            seen_tools[tool.name] = tool.parameters_json_schema
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(include_citation=False),
+                )
+            ]
+        )
+
+    ct_session = _StubCTSession()
+    retriever = _StubRetriever(_make_retrieval_result())
+    result = run_radiology_review(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="67岁", sex="男"), hrct_dicom_path="/fake"),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+    assert isinstance(result.opinion, SpecialistOpinion)
+    assert "inspect_ct" in seen_tools
+    assert "search_guidelines" in seen_tools
+
+    rag_schema = seen_tools["search_guidelines"]
+    assert "disease_domains" in rag_schema.get("required", [])
+    schema_text = str(rag_schema)
+    for domain in (
+        "通用ILD",
+        "间质性肺异常(ILA)",
+        "纤维化性ILD与IPF/PPF",
+        "风湿免疫相关ILD",
+        "过敏性肺炎",
+        "结节病",
+        "其他特发性间质性肺炎",
+        "罕见与遗传性ILD",
+        "职业与粉尘相关ILD",
+        "药物与放疗相关肺损伤",
+        "感染相关ILD",
+    ):
+        assert domain in schema_text
+
+
+def test_ct_probe_rag_loop_blind_isolation_and_alignment() -> None:
+    captured_prompts: list[str] = []
+    step = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        captured_prompts.append(_collect_user_prompt(messages))
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="inspect_ct",
+                        args={"question": "Is clustered honeycombing present in the lower lobes?"},
+                    )
+                ]
+            )
+        if step == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="search_guidelines",
+                        args={
+                            "query": "probable UIP HRCT traction bronchiectasis",
+                            "disease_domains": ["纤维化性ILD与IPF/PPF"],
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(
+                        case_id="tampered",
+                        specialty="pathology",
+                        fact_ids=["CT1", "CT2"],
+                        chunk_id="chk-rad-01",
+                    ),
+                )
+            ]
+        )
+
+    ct_session = _StubCTSession()
+    retriever = _StubRetriever(_make_retrieval_result("chk-rad-01"))
+    run_result = run_radiology_review(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="12岁", sex="男"), hrct_dicom_path="/fake"),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=8),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+
+    assert run_result.opinion.case_id == "case_03"
+    assert run_result.opinion.specialty == "radiology"
+    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2"]
+    assert ct_session.asked_questions == [
+        "Is clustered honeycombing present in the lower lobes?"
+    ]
+    assert len(run_result.retrieval_trace) == 1
+    assert retriever.calls[0][1] is not None
+    assert retriever.calls[0][1].population_group == "pediatric"
+    assert infer_population_group("12岁") == "pediatric"
+
+    # Blind-read check: patient_name and local path must never leak into user_prompt
+    prompt_text = captured_prompts[0]
+    assert "HIDDEN_PATIENT_NAME" not in prompt_text
+    assert "/secret/path/patient_dir" not in prompt_text
+    assert "[CT1]" in prompt_text
+
+
+def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # Fabricated CT99 and fabricated chunk_id
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=_opinion_payload(fact_ids=["CT99"], chunk_id="fake-chunk"),
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(fact_ids=["CT1"], include_citation=False),
+                )
+            ]
+        )
+
+    ct_session = _StubCTSession()
+    retriever = _StubRetriever(_make_retrieval_result())
+    result = run_radiology_review(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="67岁"), hrct_dicom_path="/fake"),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=5),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+    assert attempts == 2
+    assert result.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1"]
+
+
+def test_max_ct_probes_enforced_with_retry() -> None:
+    step = 0
+    tool_returns: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        for msg in messages:
+            for part in getattr(msg, "parts", []):
+                if isinstance(part, ToolReturnPart) and isinstance(part.content, str):
+                    tool_returns.append(part.content)
+        step += 1
+        if step <= 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="inspect_ct",
+                        args={"question": f"Probe question {step}?"},
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(fact_ids=["CT1", "CT2"], include_citation=False),
+                )
+            ]
+        )
+
+    ct_session = _StubCTSession()
+    retriever = _StubRetriever(_make_retrieval_result())
+    run_result = run_radiology_review(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=6),
+        retriever=retriever,
+        ct_session=ct_session,
+        max_ct_probes=1,
+    )
+    assert len(ct_session.asked_questions) == 1
+    assert len(run_result.ct_trace) == 2
+    assert any("已达到本轮影像追问上限" in text for text in tool_returns)
+
+
+def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
+    seen_tools: list[str] = []
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        seen_tools[:] = [t.name for t in info.function_tools]
+        if attempts == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=_opinion_payload(
+                            fact_ids=["CT1"],
+                            include_citation=False,
+                            include_differentials=False,
+                        ),
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(
+                        fact_ids=[],
+                        include_citation=False,
+                        include_differentials=False,
+                    ),
+                )
+            ]
+        )
+
+    retriever = _StubRetriever(_make_retrieval_result())
+    result = run_radiology_review(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="67岁", sex="男"), hrct_dicom_path=None),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+        retriever=retriever,
+    )
+    assert attempts == 2
+    assert "inspect_ct" not in seen_tools
+    assert "search_guidelines" in seen_tools
+    assert result.ct_trace == []
+    assert result.series is None
+    assert result.opinion.differential_diagnoses == []
+    assert result.opinion.specialty == "radiology"
+
+
+def test_max_steps_and_errors_propagate_without_swallowing() -> None:
+    def loop_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="inspect_ct",
+                    args={"question": "Check mosaic attenuation?"},
+                )
+            ]
+        )
+
+    with pytest.raises(UsageLimitExceeded):
+        run_radiology_review(
+            "case_03",
+            RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
+            model=FunctionModel(loop_tool),
+            config=LLMParams(max_steps=1),
+            retriever=_StubRetriever(_make_retrieval_result()),
+            ct_session=_StubCTSession(),
+        )
+
+    with pytest.raises(RuntimeError, match="CT backend failure"):
+        run_radiology_review(
+            "case_03",
+            RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
+            model=FunctionModel(loop_tool),
+            config=LLMParams(max_steps=4),
+            retriever=_StubRetriever(_make_retrieval_result()),
+            ct_session=_StubCTSession(error=RuntimeError("CT backend failure")),
+        )

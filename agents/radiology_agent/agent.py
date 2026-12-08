@@ -1,0 +1,327 @@
+"""影像专科 Agent 初评入口（仅消费 RadiologyView，输出 SpecialistOpinion）。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Lock
+from typing import Protocol, get_args
+
+from pydantic import Field
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai.models import Model
+
+from agents import load_shared_mental_model
+from agents.specialist_runtime import (
+    GuidelineRetriever,
+    SpecialistRagDeps,
+    SpecialistRunResult,
+    execute_guideline_search,
+    infer_population_group,
+    resolve_effective_max_steps,
+    resolve_specialist_model,
+    validate_guideline_citations,
+)
+from configs.ct_reader_config import CTReaderConfig
+from configs.llm_config import LLMConfig, LLMParams
+from schemas.case_views import RadiologyView
+from schemas.specialist_opinion import SpecialistOpinion
+from tools.ct_reader.cache import CTObservationRecord
+from tools.ct_reader.dicom import CTSeriesInfo
+from tools.ct_reader.session import CTReadSession
+from tools.ragflow.retrieve import (
+    DiagnosticClinicalStage,
+    DiseaseDomain,
+    RagFlowRetriever,
+    SpecialScenario,
+)
+
+# 影像科开放全部 11 个诊断域，按影像形态学模式标准按需查证
+RadiologyDiseaseDomain = DiseaseDomain
+_RADIOLOGY_ALLOWED_DOMAINS: tuple[RadiologyDiseaseDomain, ...] = get_args(
+    RadiologyDiseaseDomain
+)
+
+_PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+
+
+class CTReaderSession(Protocol):
+    """ct_reader 会话契约，供真实 MLX 会话与单测替身共用。"""
+
+    @property
+    def series_info(self) -> CTSeriesInfo: ...
+
+    @property
+    def observations(self) -> list[CTObservationRecord]: ...
+
+    def read_overview(self, *, prompt: str | None = None) -> CTObservationRecord: ...
+
+    def ask(self, question: str) -> CTObservationRecord: ...
+
+
+class RadiologyRunResult(SpecialistRunResult):
+    """影像科初评完整产出，含结构化意见、序列元数据、视觉观察与检索留痕。"""
+
+    series: CTSeriesInfo | None = None
+    ct_trace: list[CTObservationRecord] = Field(default_factory=list)
+
+
+@dataclass
+class RadiologyDeps(SpecialistRagDeps):
+    """影像科单次运行的工具依赖与留痕容器。"""
+
+    ct_session: CTReaderSession | None = None
+    ct_trace: list[CTObservationRecord] = field(default_factory=list)
+    max_ct_probes: int = 3
+    ct_probe_count: int = 0
+    on_progress: Callable[[str], None] | None = None
+    _ct_lock: Lock = field(default_factory=Lock, repr=False)
+
+
+def _prompt_files(*, has_ct: bool) -> tuple[str, ...]:
+    if has_ct:
+        return (
+            "clinical_reasoning.md",
+            "ct_tool.md",
+            "rag_tool.md",
+            "initial_review.md",
+        )
+    return (
+        "clinical_reasoning.md",
+        "rag_tool.md",
+        "initial_review.md",
+    )
+
+
+def build_system_prompt(*, has_ct: bool = True) -> str:
+    """拼接全队静态规约与影像科模块化提示词。"""
+    sections = [
+        load_shared_mental_model(),
+        *[
+            (_PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
+            for filename in _prompt_files(has_ct=has_ct)
+        ],
+    ]
+    return "\n\n".join(sections)
+
+
+def _validate_ct_citations(
+    output: SpecialistOpinion,
+    ct_trace: list[CTObservationRecord],
+) -> SpecialistOpinion:
+    """校验所有 supporting_fact_ids 仅引用本轮实际返回过的 CT* 观察编号。"""
+    valid_obs_ids = {record.obs_id for record in ct_trace}
+    referenced_ids = [
+        fid
+        for item in output.reasoning_chain
+        for fid in item.supporting_fact_ids
+    ] + [
+        fid
+        for candidate in output.differential_diagnoses
+        for fid in candidate.supporting_fact_ids
+    ]
+    unknown_ids = sorted(set(referenced_ids) - valid_obs_ids)
+    if unknown_ids:
+        if not valid_obs_ids:
+            raise ModelRetry(
+                f"当前未提供任何胸部 CT 影像，不存在可引用的观察编号: {unknown_ids}。"
+                "请清空 supporting_fact_ids。"
+            )
+        raise ModelRetry(
+            f"存在本轮未产生过的 CT 观察编号: {unknown_ids}。"
+            f"supporting_fact_ids 仅允许引用本轮实际返回过的编号: {sorted(valid_obs_ids)}。"
+        )
+    return output
+
+
+def _build_agent(
+    model: Model,
+    *,
+    has_ct: bool,
+) -> Agent[RadiologyDeps, SpecialistOpinion]:
+    agent = Agent(
+        model=model,
+        deps_type=RadiologyDeps,
+        output_type=SpecialistOpinion,
+        system_prompt=build_system_prompt(has_ct=has_ct),
+    )
+
+    if has_ct:
+
+        @agent.tool
+        def inspect_ct(ctx: RunContext[RadiologyDeps], question: str) -> str:
+            """向 3D CT 视觉工具发起聚焦英文客观征象追问以核查细节。
+
+            Args:
+                question: 简短、聚焦的英文客观征象问句（每次聚焦 1 到 2 个明确观察点），禁止带入疾病名称或诱导性结论。
+            """
+            clean_question = question.strip()
+            if not clean_question:
+                raise ModelRetry("追问内容不能为空，请提供聚焦的英文客观影像征象问题。")
+            assert ctx.deps.ct_session is not None
+            with ctx.deps._ct_lock:
+                if ctx.deps.ct_probe_count >= ctx.deps.max_ct_probes:
+                    raise ModelRetry(
+                        "已达到本轮影像追问上限，请基于已有 CT 观察编号完成影像评估。"
+                    )
+                if ctx.deps.on_progress is not None:
+                    ctx.deps.on_progress(f"影像追问：{clean_question}")
+                record = ctx.deps.ct_session.ask(clean_question)
+                ctx.deps.ct_probe_count += 1
+                ctx.deps.ct_trace.append(record)
+            return f"[{record.obs_id}]\n{record.text}"
+
+    @agent.tool
+    def search_guidelines(
+        ctx: RunContext[RadiologyDeps],
+        query: str,
+        disease_domains: list[RadiologyDiseaseDomain],
+        special_scenarios: list[SpecialScenario] | None = None,
+        clinical_stages: list[DiagnosticClinicalStage] | None = None,
+    ) -> str:
+        """检索 ILD 胸部 HRCT 影像诊断与检查判读指南片段。
+
+        Args:
+            query: 影像检索问句，聚焦 HRCT 征象定义、影像模式分级标准或鉴别要点，建议同时包含中英文核心放射学术语。
+            disease_domains: 必传非空列表；查通用术语、多学科分类或检查规范传 ["通用ILD"]，查特定病种 HRCT 模式标准按当前影像疑点选择对应疾病领域。
+            special_scenarios: 可选特殊情境过滤，仅在指向明确时传入，非必要不叠加以免过度收窄。
+            clinical_stages: 可选诊断阶段过滤，仅在明确聚焦筛查或检查判读时传入，通常可留空以免过度筛选。
+        """
+        if ctx.deps.on_progress is not None:
+            ctx.deps.on_progress(f"指南检索：{query}")
+        return execute_guideline_search(
+            ctx.deps,
+            query=query,
+            disease_domains=disease_domains,
+            allowed_domains=_RADIOLOGY_ALLOWED_DOMAINS,
+            special_scenarios=special_scenarios,
+            clinical_stages=clinical_stages,
+            empty_domains_hint=(
+                "disease_domains 不能为空，请至少指定 1 个与当前影像疑点最相关的疾病领域；"
+                "检索通用 HRCT 术语、多学科分类或检查规范时请传 ['通用ILD']。"
+            ),
+        )
+
+    @agent.output_validator
+    def _validate_outputs(
+        ctx: RunContext[RadiologyDeps],
+        output: SpecialistOpinion,
+    ) -> SpecialistOpinion:
+        validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
+        return _validate_ct_citations(validated, ctx.deps.ct_trace)
+
+    return agent
+
+
+def _build_user_prompt(
+    case_id: str,
+    view: RadiologyView,
+    series: CTSeriesInfo | None,
+    overview: CTObservationRecord | None,
+) -> str:
+    anchors_json = view.base_anchors.model_dump_json(indent=2)
+    if overview is None:
+        return (
+            f"case_id: {case_id}\n\n"
+            f"base_anchors:\n{anchors_json}\n\n"
+            "chest_hrct: 未提供本次胸部 HRCT 影像（hrct_dicom_path 为空）。"
+        )
+
+    assert series is not None
+    thickness = f"{series.thickness} mm" if series.thickness else "未标注"
+    kernel = series.kernel or "未标注"
+    return (
+        f"case_id: {case_id}\n\n"
+        f"base_anchors:\n{anchors_json}\n\n"
+        "scan_metadata:\n"
+        f"- 序列类型: {series.label}\n"
+        f"- 层厚: {thickness}\n"
+        f"- 层数: {series.frames}\n"
+        f"- 重建核: {kernel}\n\n"
+        "ct_observations:\n"
+        f"[{overview.obs_id}]\n{overview.text}"
+    )
+
+
+def run_radiology_review(
+    case_id: str,
+    view: RadiologyView,
+    *,
+    model: Model | None = None,
+    config: LLMConfig | LLMParams | None = None,
+    retriever: GuidelineRetriever | None = None,
+    ct_session: CTReaderSession | None = None,
+    ct_config: CTReaderConfig | None = None,
+    use_ct_cache: bool = True,
+    max_steps: int | None = None,
+    max_ct_probes: int = 3,
+    on_progress: Callable[[str], None] | None = None,
+) -> RadiologyRunResult:
+    """执行影像专科独立初评，返回强校验 SpecialistOpinion 及视觉与检索留痕。"""
+    if max_ct_probes < 0:
+        raise ValueError("max_ct_probes 不能为负数")
+
+    resolved_model, params = resolve_specialist_model("radiology", model, config)
+    effective_max_steps = resolve_effective_max_steps("radiology", params, max_steps)
+
+    has_dicom_path = view.hrct_dicom_path is not None and bool(view.hrct_dicom_path.strip())
+    has_ct = ct_session is not None or has_dicom_path
+
+    agent = _build_agent(resolved_model, has_ct=has_ct)
+    population_group = infer_population_group(view.base_anchors.age)
+
+    rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+    if has_ct:
+        if ct_session is not None:
+            ct_cm = nullcontext(ct_session)
+        else:
+            assert view.hrct_dicom_path is not None
+            ct_cm = CTReadSession(
+                view.hrct_dicom_path,
+                config=ct_config,
+                use_cache=use_ct_cache,
+            )
+    else:
+        ct_cm = nullcontext(None)
+
+    with rag_cm as active_retriever, ct_cm as active_ct:
+        series_info: CTSeriesInfo | None = None
+        overview: CTObservationRecord | None = None
+        ct_trace: list[CTObservationRecord] = []
+
+        if active_ct is not None:
+            if on_progress is not None:
+                on_progress("正在进行基线全胸 CT 视觉观察（CT1）……")
+            series_info = active_ct.series_info
+            overview = active_ct.read_overview()
+            ct_trace.append(overview)
+
+        deps = RadiologyDeps(
+            retriever=active_retriever,
+            population_group=population_group,
+            ct_session=active_ct,
+            ct_trace=ct_trace,
+            max_ct_probes=max_ct_probes,
+            on_progress=on_progress,
+        )
+        user_prompt = _build_user_prompt(case_id, view, series_info, overview)
+        if on_progress is not None:
+            on_progress("影像科正在综合分析观察结果与指南标准……")
+        run_result = agent.run_sync(
+            user_prompt,
+            deps=deps,
+            model_settings=params.model_settings(),
+            usage_limits=UsageLimits(request_limit=effective_max_steps),
+        )
+
+    opinion = run_result.output.model_copy(
+        update={"case_id": case_id, "specialty": "radiology"}
+    )
+    return RadiologyRunResult(
+        opinion=opinion,
+        series=series_info,
+        ct_trace=list(deps.ct_trace),
+        retrieval_trace=list(deps.retrieval_trace),
+    )

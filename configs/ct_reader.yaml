@@ -1,0 +1,11 @@
+# 本地 MLX-Reason-CT 视觉感知器运行参数（非敏感参数唯一来源，加载本地权重目录，无需远端凭据或 Ollama）
+
+weights_path: models/MLX-Reason-CT
+anatomy_region: chest
+precision: fast-bf16
+prefill_reuse: exact
+cache_chunk_size: 256
+enable_thinking: false
+overview_max_new_tokens: 1536
+probe_max_new_tokens: 768
+cache_dir: outputs/ct_reader_cache

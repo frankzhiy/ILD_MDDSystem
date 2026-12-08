@@ -1,4 +1,4 @@
 dcm2niix==1.0.20261029
-mlx-lm==0.32.2
 mlx-reason-ct==0.9.1
+nibabel==5.4.2
 pydicom==3.0.2

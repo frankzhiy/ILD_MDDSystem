@@ -1,113 +1,46 @@
-# GitHub Copilot Instructions for MultiAgentsLab_ILD
+# 项目级协作指令（ILD-MDD 科研原型）
 
-<!-- Project-level Copilot constraints will be added here as the project evolves. -->
+<!-- 本文件只放绑定规则与红线（上限 150 行）；架构、契约与科研规格在 docs/ 下维护。 -->
 
----
+## 0. 基本原则
+**每次回复都要称呼我为「饭」。**
 
-# 0. basic principles
-**Every time you reply, you call me 饭 **
+## 1. 协作与动手纪律
 
+- **先想再写**：用户以自然语言提需求，不手改代码。动手前暴露缺失规格与歧义，列出全部合理理解，用平实语言说明设计取舍；不确定就停下来问，不替用户擅自拍板。绝不静默改动提示词、契约、模型参数或实验开关。
+- **简单优先**：用最少代码解决问题，只选用轻量级 `pydantic-ai`（单 Agent 受限工具循环与结构化输出）与 `langgraph`（团队级确定性 `StateGraph`）。未经要求不加 Web UI、微服务、鉴权、数据库、自由群聊或隐私脱敏模块（输入病例已人工预处理完毕）。
+- **外科式改动**：只碰必须碰的文件与代码；不顺手重构相邻无故障代码；只清理本次改动制造的孤儿 import/变量/函数，发现既有死代码先指出再按要求清理。
+- **目标驱动**：先定可验证的成功标准，逐单流程与交付自报见 `docs/DEV_PLAYBOOK.md`。
 
+## 2. 目录与事实来源（`docs/`）
 
-## 1. Think Before Coding
+- **目录约定**：专科 Agent 放 `agents/<role>_agent/`；编排层、主持人与机制 B/C 放 `mdd_orchestrator/`；外部非 Agent 工具放 `tools/`（`tools/ct_reader/`、`tools/ragflow/`）。不用 `agent/`、`utils/`、`helpers/`、`common/` 等泛化命名。
+- **先读后改**：新建 Agent、修改编排或改动 `schemas/` 前，先读 `docs/SYSTEM_DESIGN.md` 及相关文档；新请求与 `docs/` 冲突时停下升级，由用户决定改蓝图还是改需求。
+- **活文档自动同步**：每次改动目录结构、模块入口、契约、配置或开发进度，交付前必须原地同步根 `README.md` 与受影响的 `docs/`（直接替换过期内容，禁止追加 changelog 式附注）。
 
-**Don't assume. Don't hide confusion. Surface tradeoffs.**
+## 3. 科研架构与实验红线
 
-Before implementing:
-- State your assumptions explicitly. If uncertain, ask.
-- If multiple interpretations exist, present them - don't pick silently.
-- If a simpler approach exists, say so. Push back when warranted.
-- If something is unclear, stop. Name what's confusing. Ask.
+- **混合执行范式**：宏观层（Agent 之间）必须是确定性状态机，禁止自由群聊；微观层（Agent 内部）为有界工具调用循环，显式设置 `max_steps` 上限并强制强 Schema 校验。
+- **角色边界**：专科为影像、呼吸、风湿及条件激活的病理（仅含已回报肺/纵隔组织病理时激活）；主持人须具备 ILD 诊断能力但保持专科中立，不重复呼吸科初评。
+- **决策深度（仅 Stage 1–3）**：输出严格限定为 Stage 1（拒诊 + 最小必要补查）、Stage 2（初步鉴别 + 针对性下一步检查）、Stage 3（MDD 明确诊断）。不存在 Stage 4 治疗/处方建议。
+- **机制 B/C 隔离与消融**：机制 B（跨学科证伪）与机制 C（最小充分证据门控）必须位于 `mdd_orchestrator/` 团队层并支持 `A` / `A+B` / `A+C` / `A+B+C` 干净切换；严禁下沉进任何专科提示词或代码，最终算法未定前保持在接口契约之后。
+- **数据完整性与留痕**：进入 Agent 前须保证 T0 边界已剥离金标准与下游结论；实行视角隔离（按专科路由结构化视图，禁止群发原始大病历）；最终输出必须含结构化 JSON 层与叙述性临床报告层；每次运行完整 Trace 落盘至 `outputs/`。
+- **外部工具边界**：将 `tools/ct_reader/`（及 `models/` 只读权重）与 `tools/ragflow/` 视为外部只读工具，仅在外部通过接口和 `configs/` 参数调用，不要擅自改动工具底层模型、Docker 部署或入库脚本。
 
-## 2. Simplicity First
+## 4. 开发红线
 
-**Minimum code that solves the problem. Nothing speculative.**
+| # | 红线 | 判据 |
+| :-- | :--- | :--- |
+| 4.1 | 一份真相 | 同一事实只有一处权威定义，其余位置引用或由运行时注入，不得复制。 |
+| 4.2 | 一个文件一个职责 | 文件名必须预测内容；说不出一句话职责就是混了；禁建 `utils`/`helpers`/`common`。 |
+| 4.3 | 配置来源唯一 | 新增环境变量、YAML 键或配置机制前必须先提案。 |
+| 4.4 | 禁止自造基础设施 | 解析、缓存、重试、序列化、配置加载用标准库或已有依赖；客户端唯一入口为 `llm/client.py`。 |
+| 4.5 | 禁止吞异常与兜底 | 禁止 `except: pass`、模型失败降级分支或默认返回值（防把超时伪装成 Stage 1 拒诊正结果）。 |
+| 4.6 | 禁止空壳与预留 | 不建空目录、未调用函数、未用参数或“为将来扩展”分支；占位留在 `docs/`。 |
+| 4.7 | 序数只用于闭集枚举 | 唯一允许编号的闭集是 `Stage 1–3` 与 `Pass 1 / Pass 2`；禁止用 `Phase`/`Layer`、「第一步/第一轮」命名过程或结构；新术语先登记 `docs/GLOSSARY.md`，禁用别名。 |
+| 4.8 | 测试纪律 | 只断言对外契约与文档写明的行为；一测试文件对应一模块且文件名相等；禁止为既有实现补覆盖率；**没跑过的测试不算通过**，交付须贴命令与输出。 |
 
-- No features beyond what was asked.
-- No abstractions for single-use code.
-- No "flexibility" or "configurability" that wasn't requested.
-- No error handling for impossible scenarios.
-- If you write 200 lines and it could be 50, rewrite it.
-
-Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
-
-## 3. Surgical Changes
-
-**Touch only what you must. Clean up only your own mess.**
-
-When editing existing code:
-- Don't "improve" adjacent code, comments, or formatting.
-- Don't refactor things that aren't broken.
-- Match existing style, even if you'd do it differently.
-- If you notice unrelated dead code, mention it - don't delete it.
-
-When your changes create orphans:
-- Remove imports/variables/functions that YOUR changes made unused.
-- Don't remove pre-existing dead code unless asked.
-
-The test: Every changed line should trace directly to the user's request.
-
-## 4. Goal-Driven Execution
-
-**Define success criteria. Loop until verified.**
-
-Transform tasks into verifiable goals:
-- "Add validation" → "Write tests for invalid inputs, then make them pass"
-- "Fix the bug" → "Write a test that reproduces it, then make it pass"
-- "Refactor X" → "Ensure tests pass before and after"
-
-For multi-step tasks, state a brief plan:
-```
-1. [Step] → verify: [check]
-2. [Step] → verify: [check]
-3. [Step] → verify: [check]
-```
-
-Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
-
-## 5. Agent directories
-
-Specialty agents live under `agents/` named by role (e.g., `agents/radiology_agent/`, `agents/pulmonology_agent/`); orchestration/Chair/B/C live in `mdd_orchestrator/`; non-agent callable tools live under `tools/` (e.g., `tools/ct_reader/`, `tools/ragflow/`). Avoid generic names such as `agent/`.
-
----
-
-## 6. Project-Level Rules (ILD-MDD Research System)
-
-### 6.1 Source of Truth & Living Blueprint (`docs/`)
-- Before creating new agents, changing orchestration flows, or modifying shared schemas, ALWAYS read `docs/SYSTEM_DESIGN.md` (and relevant files in `docs/`) first. Keep `AGENTS.md` focused on binding rules and red lines; keep architecture, schemas, and research specifications in `docs/`.
-- **Conflict Escalation**: If a new request conflicts with what is recorded in `docs/`, stop and surface the conflict clearly so the user can decide whether to update the blueprint or adjust the request. Never silently bypass `docs/`.
-- **Dynamic Blueprint Maintenance**: Actively maintain `docs/` as the living blueprint of the entire project—create new docs for new modules or specs, update existing ones as designs evolve, and delete obsolete docs when designs or modules are removed.
-- **Clean In-Place Revision (No Changelog-Style Addenda)**: When revising any module or document, replace and delete obsolete code or descriptions cleanly in place. Never leave deprecated content behind or append changelog-style patch notes (e.g., "Update: previously X, now Y").
-
-### 6.2 Research Prototype Discipline
-- This repository is a **small-scale scientific research prototype** for ILD Multidisciplinary Discussion (MDD) decision support, NOT a production hospital IT system.
-- Strictly avoid speculative engineering: do NOT add unrequested web UIs, microservices, auth layers, databases, message queues, heavy orchestration frameworks, or privacy de-identification / data-security modules (all input cases are already pre-processed manually) unless explicitly requested.
-
-### 6.3 Architecture Red Lines
-- **Hybrid Execution Paradigm**:
-  - **Macro level (inter-agent)**: MUST be a deterministic Workflow / State Machine. Do NOT use autonomous free-form group chat loops.
-  - **Micro level (intra-agent)**: Use a bounded Tool-use Loop with an explicit `max_steps` cap and strict structured output validation.
-- **Role Boundaries**:
-  - Specialty agents: Radiology, Pulmonology, Rheumatology, and **conditionally activated** Pathology (activated ONLY when the case contains pathology/cytology data).
-  - Chair / Orchestrator: Must have ILD diagnostic competence as a neutral coordinator/arbiter executing team-level routing, falsification, and gating; it MUST NOT duplicate Pulmonology's initial specialty evaluation.
-- **Decision Scope (Stage 1–3 Only)**:
-  - Strictly limit outputs to Stage 1 (insufficient evidence / abstain + minimal workup), Stage 2 (provisional differential + targeted next-step workup), and Stage 3 (definitive MDD diagnosis).
-  - Do NOT add treatment, prescription, or management plans (no Stage 4) unless explicitly requested.
-- **Team-Level Pluggable Core Mechanisms (B & C)**:
-  - Mechanism B (Cross-Specialty Falsification) and Mechanism C (Minimal Sufficient Evidence Gating) MUST live at the **team/orchestration layer** as independently toggleable modules (`A`, `A+B`, `A+C`, `A+B+C`).
-  - NEVER bake Mechanism B or C logic into individual specialty agent prompts. Keep them behind clean interface contracts/placeholders until the user specifies their finalized algorithms.
-
-### 6.4 Experimental & Data Integrity Red Lines
-- **No Data Leakage**: Strip or truncate post-MDD ground-truth diagnoses, discharge conclusions, and downstream clinical labels before any case record enters an agent.
-- **View Isolation**: Do NOT broadcast raw full medical records identically to every specialty agent; route structured specialty-specific views to prevent role homogenization.
-- **Dual-Layer Output**: Final MDD outputs MUST produce both a structured JSON layer (for objective metrics and ablation studies) and a narrative clinical report layer (for clinician blind evaluation).
-- **Reproducible Trace Logging**: Persist per-step inputs, tool/RAGFlow calls, intermediate shared states, and model/config metadata under `outputs/` for every run.
-
-### 6.5 Protected Existing Assets
-- Do NOT modify core inference code in `tools/ct_reader/`, `tools/ragflow/`, or `models/` unless explicitly authorized; integrate with them through clean adapters or interfaces.
-
-### 6.6 Natural-Language Collaboration Rules
-- The user directs development primarily in natural language and does not hand-edit code.
-- Surface any missing specifications or ambiguities before writing code (and escalate `docs/` conflicts per Section 6.1).
-- Never silently alter prompts, schemas, model parameters, or experiment flags without explicitly reporting what changed and why.
-- Explain major design tradeoffs in plain language before implementing.
+常见踩坑展开：
+- **4.1**：禁止在提示词里复述 `schemas/` 字段名与枚举，或把分袋规则在文档、提示词、代码里写三遍。
+- **4.2**：参考 `intake/`（`extract`/`project`/`cache`/`run`/`cli` 各司其职），避免单文件大杂烩。
+- **4.4**：禁止手写 `.env` 解析器或在各 Agent 重复构建 LLM 客户端。

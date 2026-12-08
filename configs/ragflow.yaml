@@ -1,0 +1,11 @@
+# RAGFlow 检索参数（非敏感参数唯一来源）
+# 接入凭据（RAGFLOW_API_KEY / 可选 RAGFLOW_BASE_URL）仅通过环境变量注入
+
+base_url: http://localhost:8090
+dataset_id: f596fa2059024ff1a392cc1a6edc6c4b
+page_size: 5
+top_k: 1024
+similarity_threshold: 0.2
+vector_similarity_weight: 0.3
+min_hits_for_fallback: 2
+timeout: 30.0

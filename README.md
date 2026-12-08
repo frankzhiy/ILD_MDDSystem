@@ -1,0 +1,93 @@
+# ILD-MDD 科研原型（ILD_MDDSystem）
+
+面向间质性肺疾病多学科讨论（ILD-MDD）的辅助决策科研原型。输入患者 T0 之前的大病历文本与胸部 3D HRCT，经视角隔离路由后由专科 Agent 独立初评，后续在团队级编排层通过**机制 B（跨学科证伪）**与**机制 C（最小充分证据门控）**收敛至离散决策深度（`Stage 1–3`，不含治疗方案）。
+
+---
+
+## 当前进展
+
+| 状态 | 模块 / 能力 | 说明 |
+| :--- | :--- | :--- |
+| ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion` |
+| ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`、`ragflow.yaml`、`ct_reader.yaml` 校验与 `llm/client.py` 唯一构建入口 |
+| ✅ 已完成 | Intake（`intake/`） | 5 袋客观事实抽取、确定性视角隔离投影、磁盘缓存与 CLI |
+| ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）与 `ragflow/`（三层护栏指南检索与 CLI） |
+| ✅ 已完成 | 四科独立初评（`agents/`） | 影像、呼吸、风湿、病理（条件激活）独立初评、共用运行时与静态团队规约 |
+| ✅ 已完成 | 影像交互演示（`agents/radiology_agent/demo.py`） | 面向医生现场核对的交互式影像评估与追问演示脚本 |
+| ⏳ 待开发 | 团队编排与双层输出（`mdd_orchestrator/`） | `SharedMDDState` / `MDDDecision`、`LangGraph StateGraph`、主持人、机制 B/C、消融开关（`A`/`A+B`/`A+C`/`A+B+C`）与 Trace |
+
+---
+
+## 环境与凭据准备
+
+1. 使用 conda 环境 `ILD`（Python 解释器路径：`/opt/anaconda3/envs/ILD/bin/python`）。
+2. 复制根目录 `.env.example` 为 `.env` 填入凭据（`APIYI_API_KEY`、`RAGFLOW_API_KEY` 等），并在运行前由 shell 导入（程序本身不解析 `.env`）：
+
+```bash
+set -a; source .env; set +a
+```
+
+3. 各角色模型与参数见 `configs/llm.yaml`，RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`。
+
+---
+
+## 常用命令速查
+
+```bash
+# 运行全量自动化测试
+/opt/anaconda3/envs/ILD/bin/python -m pytest -q
+
+# Intake 分袋抽取与视图投影（生成 outputs/intake/*_views.json）
+python -m intake.cli data/cases/03.txt
+
+# 专科独立初评 CLI（支持 *_views.json 或大病历 .txt）
+python -m agents.pulmonology_agent.cli outputs/intake/03_views.json
+python -m agents.rheumatology_agent.cli outputs/intake/03_views.json
+python -m agents.pathology_agent.cli outputs/intake/03_views.json
+python -m agents.radiology_agent.cli outputs/intake/03_views.json --dicom data/images/CHEN_QUAN_ZHONG/2025_09_29_10_05_06
+
+# 影像医生现场交互演示（独立演示脚本）
+python agents/radiology_agent/demo.py
+
+# RAGFlow 指南检索命令行调试
+python -m tools.ragflow.cli "CTD-ILD UIP pattern" --disease-domain "风湿免疫相关ILD"
+```
+
+---
+
+## 仓库目录结构
+
+```text
+ILD_MDDSystem/
+├── README.md                    # 总入口、进度清单与命令速查
+├── AGENTS.md                    # 项目级协作规则与红线
+├── docs/                        # 系统设计基准（Source of Truth）
+├── configs/                     # LLM、RAGFlow 与 ct_reader 参数配置与加载校验
+├── schemas/                     # 全局共享 Pydantic 契约（CaseViews、SpecialistOpinion 等）
+├── llm/                         # pydantic-ai 模型客户端唯一构建入口（client.py）
+├── intake/                      # 5 袋客观事实抽取（extract）、视图投影（project）、缓存与 CLI
+├── agents/                      # 专科 Agent 与共用运行时
+│   ├── shared_mental_model.md   # 全队唯一静态团队规约
+│   ├── specialist_runtime.py    # 专科共用工具循环、人群护栏与引用校验原语
+│   ├── radiology_agent/         # 影像科（agent.py、cli.py、demo.py、prompts/）
+│   ├── pulmonology_agent/       # 呼吸科（agent.py、cli.py、prompts/）
+│   ├── rheumatology_agent/      # 风湿免疫科（agent.py、cli.py、prompts/）
+│   └── pathology_agent/         # 病理科，条件激活（agent.py、cli.py、prompts/）
+├── mdd_orchestrator/            # 团队级 LangGraph 确定性编排层（待开发）
+├── tools/                       # 外部只读工具（ct_reader/、ragflow/）
+├── data/                        # 只读临床输入（cases/、images/，不入 Git）
+├── models/                      # 本地模型权重（MLX-Reason-CT，只读）
+├── outputs/                     # 缓存、演示记录与运行留痕
+└── tests/                       # 与模块一一对应的 pytest 单元测试
+```
+
+---
+
+## 文档导航
+
+- 协作规则与开发红线：[AGENTS.md](./AGENTS.md)
+- 系统架构基准：[docs/SYSTEM_DESIGN.md](./docs/SYSTEM_DESIGN.md)
+- 数据视角隔离与流转规范：[docs/DATA_AND_VIEW_ISOLATION.md](./docs/DATA_AND_VIEW_ISOLATION.md)
+- 专科 Agent 通用设计规范：[docs/SPECIALIST_AGENT_SPEC.md](./docs/SPECIALIST_AGENT_SPEC.md)
+- 术语表与禁用别名：[docs/GLOSSARY.md](./docs/GLOSSARY.md)
+- 逐单开发流程与检查表：[docs/DEV_PLAYBOOK.md](./docs/DEV_PLAYBOOK.md)

@@ -1,0 +1,159 @@
+"""病理专科 Agent 初评入口（条件激活，仅消费 PathologyView，输出 SpecialistOpinion）。"""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Literal, get_args
+
+from pydantic_ai import Agent, RunContext, UsageLimits
+from pydantic_ai.models import Model
+
+from agents import load_shared_mental_model
+from agents.specialist_runtime import (
+    GuidelineRetriever,
+    SpecialistRagDeps,
+    SpecialistRunResult,
+    execute_guideline_search,
+    infer_population_group,
+    resolve_effective_max_steps,
+    resolve_specialist_model,
+    validate_guideline_citations,
+)
+from configs.llm_config import LLMConfig, LLMParams
+from schemas.case_views import PathologyView
+from schemas.specialist_opinion import SpecialistOpinion
+from tools.ragflow.retrieve import (
+    DiagnosticClinicalStage,
+    RagFlowRetriever,
+    SpecialScenario,
+)
+
+# 排除纯影像早期筛查概念 "间质性肺异常(ILA)"，开放通用活检规范与跨病种病理诊断域
+PathologyDiseaseDomain = Literal[
+    "通用ILD",
+    "纤维化性ILD与IPF/PPF",
+    "风湿免疫相关ILD",
+    "过敏性肺炎",
+    "结节病",
+    "其他特发性间质性肺炎",
+    "罕见与遗传性ILD",
+    "职业与粉尘相关ILD",
+    "药物与放疗相关肺损伤",
+    "感染相关ILD",
+]
+_PATHOLOGY_ALLOWED_DOMAINS: tuple[PathologyDiseaseDomain, ...] = get_args(
+    PathologyDiseaseDomain
+)
+PathologyRunResult = SpecialistRunResult
+
+_PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+_INITIAL_REVIEW_PROMPT_FILES = (
+    "clinical_reasoning.md",
+    "rag_tool.md",
+    "initial_review.md",
+)
+
+
+def _load_prompt_sections() -> list[str]:
+    return [
+        (_PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
+        for filename in _INITIAL_REVIEW_PROMPT_FILES
+    ]
+
+
+def build_system_prompt() -> str:
+    """拼接全队静态规约与病理科模块化提示词（评估框架 + RAG 工具 + 初评任务）。"""
+    sections = [load_shared_mental_model(), *_load_prompt_sections()]
+    return "\n\n".join(sections)
+
+
+def _build_agent(model: Model) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
+    agent = Agent(
+        model=model,
+        deps_type=SpecialistRagDeps,
+        output_type=SpecialistOpinion,
+        system_prompt=build_system_prompt(),
+    )
+
+    @agent.tool
+    def search_guidelines(
+        ctx: RunContext[SpecialistRagDeps],
+        query: str,
+        disease_domains: list[PathologyDiseaseDomain],
+        special_scenarios: list[SpecialScenario] | None = None,
+        clinical_stages: list[DiagnosticClinicalStage] | None = None,
+    ) -> str:
+        """检索 ILD 活检病理规范、形态学分级标准与分类指南片段。
+
+        Args:
+            query: 病理检索问句，聚焦组织形态学分级标准、活检标本评估或鉴别要点，建议同时包含中英文核心术语。
+            disease_domains: 必传非空列表；检索活检规范、冷冻肺活检判读或通用形态学分类更新时请传 ["通用ILD"]，查特定病种病理标准时按形态学疑点选择对应疾病领域。
+            special_scenarios: 可选特殊情境过滤，仅在指向明确时传入，非必要不叠加以免过度收窄。
+            clinical_stages: 可选诊断阶段过滤，仅在明确聚焦检查判读或诊断鉴别时传入，通常可留空以免过度筛选。
+        """
+        return execute_guideline_search(
+            ctx.deps,
+            query=query,
+            disease_domains=disease_domains,
+            allowed_domains=_PATHOLOGY_ALLOWED_DOMAINS,
+            special_scenarios=special_scenarios,
+            clinical_stages=clinical_stages,
+            empty_domains_hint=(
+                "disease_domains 不能为空，请至少指定 1 个与当前病理疑点最相关的疾病领域；"
+                "检索活检规范、冷冻肺活检判读或通用形态分类标准时请传 ['通用ILD']。"
+            ),
+        )
+
+    @agent.output_validator
+    def _validate_guideline_citations(
+        ctx: RunContext[SpecialistRagDeps],
+        output: SpecialistOpinion,
+    ) -> SpecialistOpinion:
+        return validate_guideline_citations(output, ctx.deps.retrieval_trace)
+
+    return agent
+
+
+def run_pathology_review(
+    case_id: str,
+    view: PathologyView,
+    *,
+    model: Model | None = None,
+    config: LLMConfig | LLMParams | None = None,
+    retriever: GuidelineRetriever | None = None,
+    max_steps: int | None = None,
+) -> PathologyRunResult:
+    """执行病理专科条件初评，仅接收含已回报组织病理记录的 PathologyView。"""
+    if not any(fact.polarity != "pending" for fact in view.pathology_facts):
+        raise ValueError(
+            "PathologyView 不含已回报（非 pending）的肺/纵隔组织病理记录，病理科不应被激活"
+        )
+
+    resolved_model, params = resolve_specialist_model("pathology", model, config)
+    effective_max_steps = resolve_effective_max_steps("pathology", params, max_steps)
+
+    agent = _build_agent(resolved_model)
+    user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
+    population_group = infer_population_group(view.base_anchors.age)
+
+    cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+    with cm as active_retriever:
+        deps = SpecialistRagDeps(
+            retriever=active_retriever,
+            population_group=population_group,
+        )
+        run_result = agent.run_sync(
+            user_prompt,
+            deps=deps,
+            model_settings=params.model_settings(),
+            usage_limits=UsageLimits(request_limit=effective_max_steps),
+        )
+
+    opinion = run_result.output.model_copy(
+        update={"case_id": case_id, "specialty": "pathology"}
+    )
+    return PathologyRunResult(
+        opinion=opinion,
+        retrieval_trace=list(deps.retrieval_trace),
+    )
