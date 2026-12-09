@@ -1,4 +1,4 @@
-"""Shared Pydantic schemas for ILD-MDD view isolation and specialist outputs."""
+"""Shared Pydantic schemas for ILD-MDD view isolation, specialist outputs, and orchestration."""
 
 from schemas.case_views import (
     BaseAnchors,
@@ -12,6 +12,26 @@ from schemas.case_views import (
     RadiologyView,
     RheumatologyView,
 )
+from schemas.mdd_decision import MDDDecision, MDDRunMetrics, MDDTrace
+from schemas.mdd_state import (
+    AblationMode,
+    ArbitrationRoundRecord,
+    ConclusionPriority,
+    ConflictRecord,
+    DecisionStage,
+    DiagnosticConclusion,
+    GatingDecision,
+    GlobalEvidenceGap,
+    MergedEvidenceSummary,
+    QueryResponse,
+    QueryResponseStatus,
+    RecommendedWorkup,
+    ResolvedFalseGap,
+    SharedMDDState,
+    SpecialistRecheckResult,
+    TargetedQuery,
+    WorkupPriority,
+)
 from schemas.specialist_opinion import (
     CrossSpecialtyQuery,
     DifferentialCandidate,
@@ -24,22 +44,42 @@ from schemas.specialist_opinion import (
 )
 
 __all__ = [
+    "AblationMode",
+    "ArbitrationRoundRecord",
     "BaseAnchors",
     "CaseInput",
     "CaseViews",
     "ClinicalFact",
+    "ConclusionPriority",
+    "ConflictRecord",
     "CrossSpecialtyQuery",
+    "DecisionStage",
+    "DiagnosticConclusion",
     "DifferentialCandidate",
     "EvidenceGap",
+    "GatingDecision",
+    "GlobalEvidenceGap",
     "GuidelineCitation",
     "IntakeRecord",
+    "MDDDecision",
+    "MDDRunMetrics",
+    "MDDTrace",
+    "MergedEvidenceSummary",
     "PathologyView",
     "Polarity",
     "PulmonologyView",
+    "QueryResponse",
+    "QueryResponseStatus",
     "RadiologyView",
     "ReasoningItem",
+    "RecommendedWorkup",
+    "ResolvedFalseGap",
     "RheumatologyView",
+    "SharedMDDState",
     "SpecialistOpinion",
+    "SpecialistRecheckResult",
     "Specialty",
     "SupportStrength",
+    "TargetedQuery",
+    "WorkupPriority",
 ]

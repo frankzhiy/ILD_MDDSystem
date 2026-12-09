@@ -20,10 +20,12 @@ from agents import load_shared_mental_model
 from agents.radiology_agent import (
     build_system_prompt,
     infer_population_group,
+    run_radiology_recheck,
     run_radiology_review,
 )
 from configs.llm_config import LLMParams
 from schemas.case_views import BaseAnchors, RadiologyView
+from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
@@ -522,4 +524,111 @@ def test_max_steps_and_errors_propagate_without_swallowing() -> None:
             config=LLMParams(max_steps=4),
             retriever=_StubRetriever(_make_retrieval_result()),
             ct_session=_StubCTSession(error=RuntimeError("CT backend failure")),
+        )
+
+
+def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> None:
+    ct_session = _StubCTSession(probe_texts=["Mild air trapping and mosaic attenuation in upper lobes."])
+    prior_ct = [ct_session.read_overview()]
+    prior_retrieval = [_make_retrieval_result("chk-rad-01")]
+    prior_opinion = SpecialistOpinion.model_validate(
+        _opinion_payload(case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1"])
+    )
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            question="请核查上叶是否存在马赛克衰减或小叶中心结节。",
+            objective_context="呼吸科提示存在吸气相与呼气相通气不均疑点。",
+            source_specialties=["pulmonology"],
+        )
+    ]
+
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        has_tool_return = any(
+            isinstance(part, ToolReturnPart)
+            for msg in messages
+            for part in getattr(msg, "parts", [])
+        )
+        if not has_tool_return:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="inspect_ct",
+                        args={"question": "Check upper lobes for mosaic attenuation or centrilobular nodules."},
+                    )
+                ]
+            )
+        # 故意先漏答 Q1 触发 ModelRetry
+        if attempts == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "responses": [],
+                            "updated_opinion": _opinion_payload(
+                                case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2"]
+                            ),
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "pulmonology",
+                                "status": "confirmed",
+                                "answer": "CT2 见上叶轻度马赛克衰减及气体陷闭征象。",
+                                "supporting_fact_ids": ["CT2"],
+                                "cited_chunk_ids": ["chk-rad-01"],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="wrong_id", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2"]
+                        ),
+                    },
+                )
+            ]
+        )
+
+    recheck_res = run_radiology_recheck(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
+        prior_opinion=prior_opinion,
+        prior_ct_trace=prior_ct,
+        queries=queries,
+        prior_retrieval_trace=prior_retrieval,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=6),
+        retriever=_StubRetriever(_make_retrieval_result("chk-rad-new")),
+        ct_session=ct_session,
+    )
+
+    assert attempts == 3
+    assert len(recheck_res.ct_trace) == 1
+    assert recheck_res.ct_trace[0].obs_id == "CT2"
+    assert recheck_res.result.responses[0].target_specialty == "radiology"
+    assert recheck_res.result.updated_opinion.case_id == "case_03"
+    assert recheck_res.result.updated_opinion.specialty == "radiology"
+
+    with pytest.raises(ValueError, match="有效 CT 会话"):
+        run_radiology_recheck(
+            "case_03",
+            RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path=None),
+            prior_opinion=prior_opinion,
+            prior_ct_trace=[],
+            queries=queries,
+            model=FunctionModel(respond),
+            config=LLMParams(max_steps=4),
+            retriever=_StubRetriever(_make_retrieval_result()),
         )

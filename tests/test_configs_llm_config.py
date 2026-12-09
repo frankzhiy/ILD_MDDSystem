@@ -54,11 +54,24 @@ def test_env_credentials_plus_yaml_params(
     assert "api_key" not in cfg.safe_metadata()
 
     # 验证仓库默认 configs/llm.yaml 中各已配置角色均可正常解析（不耦合具体模型名）
-    for role in ("intake", "radiology", "pulmonology", "rheumatology", "pathology"):
+    for role in (
+        "intake",
+        "radiology",
+        "pulmonology",
+        "rheumatology",
+        "pathology",
+        "chair",
+        "reporter",
+    ):
         role_cfg = load_llm_config(role)
         assert role_cfg.model
         assert "sk-test-from-env" not in repr(role_cfg)
         assert "api_key" not in role_cfg.safe_metadata()
+
+    chair_params = load_llm_params("chair")
+    assert chair_params.reasoning_effort == "high"
+    reporter_params = load_llm_params("reporter")
+    assert reporter_params.temperature == 0.35
 
 
 def test_custom_yaml_and_explicit_overrides(tmp_path: Path) -> None:

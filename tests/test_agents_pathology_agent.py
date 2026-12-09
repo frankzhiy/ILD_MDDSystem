@@ -20,11 +20,13 @@ from agents import load_shared_mental_model
 from agents.pathology_agent import (
     build_system_prompt,
     infer_population_group,
+    run_pathology_recheck,
     run_pathology_review,
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
 from schemas.case_views import BaseAnchors, CaseInput, ClinicalFact, PathologyView
+from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tests.factories import make_intake
 from tools.ragflow.retrieve import (
@@ -601,3 +603,75 @@ def test_limited_specimen_allows_empty_differentials_and_pending_gaps() -> None:
     assert run_result.opinion.specialty == "pathology"
     assert run_result.opinion.differential_diagnoses == []
     assert run_result.opinion.evidence_gaps[0].is_pending is True
+
+
+def test_pathology_recheck_enforces_reported_pathology_guard() -> None:
+    prior_opinion = SpecialistOpinion.model_validate(_opinion_payload(chunk_id="chk-path-01"))
+    prior_retrieval = [_make_retrieval_result("chk-path-01")]
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="pathology",
+            question="请核查标本中是否见成纤维细胞灶或肉芽肿。",
+            objective_context="呼吸科提示需区分慢性过敏性肺炎与 UIP。",
+            source_specialties=["pulmonology"],
+        )
+    ]
+
+    pending_only = PathologyView(
+        base_anchors=BaseAnchors(age="60岁"),
+        sampling_context="TBLB",
+        pathology_facts=[
+            ClinicalFact(
+                fact_id="H1",
+                content="肺组织病理待回报",
+                polarity="pending",
+                source_quote="病理待回报",
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="不应被激活"):
+        run_pathology_recheck(
+            "case_pending",
+            pending_only,
+            prior_opinion=prior_opinion,
+            queries=queries,
+            model=FunctionModel(lambda m, i: ModelResponse(parts=[])),
+            config=LLMParams(max_steps=2),
+        )
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "pathology",
+                                "status": "excluded",
+                                "answer": "标本中未见成纤维细胞灶或肉芽肿形成。",
+                                "supporting_fact_ids": ["H1"],
+                                "cited_chunk_ids": ["chk-path-01"],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(chunk_id="chk-path-01"),
+                    },
+                )
+            ]
+        )
+
+    recheck_res = run_pathology_recheck(
+        "case_16",
+        _sample_pathology_view(),
+        prior_opinion=prior_opinion,
+        queries=queries,
+        prior_retrieval_trace=prior_retrieval,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+        retriever=_StubRetriever(_make_retrieval_result("chk-path-02")),
+    )
+    assert recheck_res.result.responses[0].status == "excluded"
+    assert recheck_res.result.updated_opinion.case_id == "case_16"
+    assert recheck_res.result.updated_opinion.specialty == "pathology"

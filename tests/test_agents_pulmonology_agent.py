@@ -20,11 +20,13 @@ from agents import load_shared_mental_model
 from agents.pulmonology_agent import (
     build_system_prompt,
     infer_population_group,
+    run_pulmonology_recheck,
     run_pulmonology_review,
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
 from schemas.case_views import BaseAnchors, CaseInput, PulmonologyView
+from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tests.factories import make_intake
 from tools.ragflow.retrieve import (
@@ -496,3 +498,75 @@ def test_empty_disease_domains_triggers_model_retry_without_calling_retriever() 
     assert retriever.calls[0][1] is not None
     assert retriever.calls[0][1].disease_domains == ["通用ILD"]
     assert run_result.opinion.cited_guidelines[0].chunk_id == "chk-hp-01"
+
+
+def test_pulmonology_recheck_isolation_prior_citations_and_retry() -> None:
+    captured_prompts: list[str] = []
+    attempts = 0
+    prior_opinion = SpecialistOpinion.model_validate(_opinion_payload(chunk_id="chk-hp-01"))
+    prior_retrieval = [_make_retrieval_result("chk-hp-01")]
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="pulmonology",
+            question="请核查病历是否记录鸟类、发霉环境或粉尘暴露史。",
+            objective_context="胸部 CT 见上肺分布倾向及气体陷闭征象。",
+            source_specialties=["radiology"],
+        )
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        captured_prompts.append(_collect_user_prompt(messages))
+        if attempts == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "responses": [],
+                            "updated_opinion": _opinion_payload(chunk_id="chk-hp-01"),
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "pulmonology",
+                                "status": "not_recorded",
+                                "answer": "手头呼吸科病历资料确未记录有机抗原或粉尘暴露史。",
+                                "supporting_fact_ids": [],
+                                "cited_chunk_ids": ["chk-hp-01"],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="wrong", specialty="pathology", chunk_id="chk-hp-01"
+                        ),
+                    },
+                )
+            ]
+        )
+
+    recheck_res = run_pulmonology_recheck(
+        "case_16",
+        _sample_pulmonology_view(),
+        prior_opinion=prior_opinion,
+        queries=queries,
+        prior_retrieval_trace=prior_retrieval,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+        retriever=_StubRetriever(_make_retrieval_result("chk-hp-02")),
+    )
+
+    assert attempts == 2
+    assert "抗EJ阳性" not in captured_prompts[0]
+    assert recheck_res.result.responses[0].status == "not_recorded"
+    assert recheck_res.result.updated_opinion.case_id == "case_16"
+    assert recheck_res.result.updated_opinion.specialty == "pulmonology"

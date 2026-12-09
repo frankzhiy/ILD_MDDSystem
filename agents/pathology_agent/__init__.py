@@ -6,6 +6,7 @@ from agents.pathology_agent.agent import (
     PathologyRunResult,
     build_system_prompt,
     infer_population_group,
+    run_pathology_recheck,
     run_pathology_review,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "PathologyRunResult",
     "build_system_prompt",
     "infer_population_group",
+    "run_pathology_recheck",
     "run_pathology_review",
 ]

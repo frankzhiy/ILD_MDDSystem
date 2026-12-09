@@ -8,13 +8,14 @@
 
 | 状态 | 模块 / 能力 | 说明 |
 | :--- | :--- | :--- |
-| ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion` |
+| ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion`、`SharedMDDState`、`MDDDecision`、`MDDTrace` |
 | ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`、`ragflow.yaml`、`ct_reader.yaml` 校验与 `llm/client.py` 唯一构建入口 |
 | ✅ 已完成 | Intake（`intake/`） | 5 袋客观事实抽取、确定性视角隔离投影、磁盘缓存与 CLI |
 | ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）与 `ragflow/`（三层护栏指南检索与 CLI） |
-| ✅ 已完成 | 四科独立初评（`agents/`） | 影像、呼吸、风湿、病理（条件激活）独立初评、共用运行时与静态团队规约 |
+| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像、呼吸、风湿、病理（条件激活）独立初评、受控解封复核、共用运行时与静态团队规约 |
 | ✅ 已完成 | 影像交互演示（`agents/radiology_agent/demo.py`） | 面向医生现场核对的交互式影像评估与追问演示脚本 |
-| ⏳ 待开发 | 团队编排与双层输出（`mdd_orchestrator/`） | `SharedMDDState` / `MDDDecision`、`LangGraph StateGraph`、主持人、机制 B/C、消融开关（`A`/`A+B`/`A+C`/`A+B+C`）与 Trace |
+| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并、双层输出（`decision.json` + `report.md`）、离线交互报告 `report.html`、全链路 `trace.json` 与实验 CLI |
+| ⏳ 待开发 | 科研机制 B / C（`mdd_orchestrator/`） | 机制 B（跨学科证伪）与机制 C（最小充分证据门控）按乐高式插拔接口接入，完善 `A+B` / `A+C` / `A+B+C` 消融对照 |
 
 ---
 
@@ -49,6 +50,11 @@ python -m agents.radiology_agent.cli outputs/intake/03_views.json --dicom data/i
 # 影像医生现场交互演示（独立演示脚本）
 python agents/radiology_agent/demo.py
 
+# 团队编排实验运行（推荐：在 VS Code 中直接打开 mdd_orchestrator/cli.py 点击右上角 ▶ 运行，自动读取 .env 并进入交互式选参菜单；也可命令行批跑）
+python mdd_orchestrator/cli.py
+python -m mdd_orchestrator.cli data/cases/03.txt --dicom data/images/03 --mode A
+python -m mdd_orchestrator.cli data/cases/03.txt --mode A
+
 # RAGFlow 指南检索命令行调试
 python -m tools.ragflow.cli "CTD-ILD UIP pattern" --disease-domain "风湿免疫相关ILD"
 ```
@@ -63,17 +69,23 @@ ILD_MDDSystem/
 ├── AGENTS.md                    # 项目级协作规则与红线
 ├── docs/                        # 系统设计基准（Source of Truth）
 ├── configs/                     # LLM、RAGFlow 与 ct_reader 参数配置与加载校验
-├── schemas/                     # 全局共享 Pydantic 契约（CaseViews、SpecialistOpinion 等）
+├── schemas/                     # 全局共享 Pydantic 契约（case_views、specialist_opinion、mdd_state、mdd_decision）
 ├── llm/                         # pydantic-ai 模型客户端唯一构建入口（client.py）
 ├── intake/                      # 5 袋客观事实抽取（extract）、视图投影（project）、缓存与 CLI
 ├── agents/                      # 专科 Agent 与共用运行时
 │   ├── shared_mental_model.md   # 全队唯一静态团队规约
-│   ├── specialist_runtime.py    # 专科共用工具循环、人群护栏与引用校验原语
+│   ├── specialist_runtime.py    # 专科共用工具循环、人群护栏与引用校验原语（初评与受控解封复核）
 │   ├── radiology_agent/         # 影像科（agent.py、cli.py、demo.py、prompts/）
 │   ├── pulmonology_agent/       # 呼吸科（agent.py、cli.py、prompts/）
 │   ├── rheumatology_agent/      # 风湿免疫科（agent.py、cli.py、prompts/）
 │   └── pathology_agent/         # 病理科，条件激活（agent.py、cli.py、prompts/）
-├── mdd_orchestrator/            # 团队级 LangGraph 确定性编排层（待开发）
+├── mdd_orchestrator/            # 团队级 LangGraph 确定性编排层（强基线 A 已落地，B/C 待插拔接入）
+│   ├── chair.py                 # 专科中立主持人（仲裁、全局证据合并与基线裁决）
+│   ├── workflow.py              # 6 节点 LangGraph StateGraph 与消融模式路由
+│   ├── reporter.py              # 防漂移叙述纪要生成与 outputs/mdd/ 落盘
+│   ├── html_renderer.py         # 离线交互产物报告渲染（支持盲评视图 / 科研审计视图）
+│   ├── cli.py                   # 实验运行与消融参数 CLI
+│   └── prompts/                 # 仲裁、证据合并、基线裁决、指南检索与纪要撰写提示词
 ├── tools/                       # 外部只读工具（ct_reader/、ragflow/）
 ├── data/                        # 只读临床输入（cases/、images/，不入 Git）
 ├── models/                      # 本地模型权重（MLX-Reason-CT，只读）

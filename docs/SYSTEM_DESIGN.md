@@ -47,7 +47,7 @@ ILD_MDDSystem/
 ├── AGENTS.md                    # 项目级规则与红线
 ├── docs/                        # 系统蓝图（SYSTEM_DESIGN.md 等）
 ├── configs/                     # 全局配置与消融开关（llm / ragflow / ct_reader）
-├── schemas/                     # 全局共享 Pydantic 契约（已落地 CaseViews、SpecialistOpinion；待落地 SharedMDDState、MDDDecision）
+├── schemas/                     # 全局共享 Pydantic 契约（已落地 case_views、specialist_opinion、mdd_state、mdd_decision）
 ├── llm/                         # 共享 LLM 调用层：pydantic-ai 模型客户端构建（唯一入口）
 ├── intake/                      # Intake：病历客观抽取、视图隔离投影、缓存与 CLI
 ├── agents/                      # 各专科 Agent、共用运行时与唯一静态规约
@@ -57,7 +57,7 @@ ILD_MDDSystem/
 │   ├── pulmonology_agent/       #   agent.py + cli.py + prompts/
 │   ├── rheumatology_agent/      #   agent.py + cli.py + prompts/
 │   └── pathology_agent/         #   仅在病例含已回报肺/纵隔组织病理时条件激活
-├── mdd_orchestrator/            # 团队级 LangGraph StateGraph、主持人、机制 B/C、双层输出与 Trace（待开发）
+├── mdd_orchestrator/            # 团队级 LangGraph StateGraph、主持人、双层输出、离线 HTML 与 Trace（强基线 A 已落地；B/C 待接入）
 ├── tools/                       # 外部非 Agent 可调用工具（ct_reader/、ragflow/）
 ├── data/                        # 输入病例数据（cases/、images/）
 ├── models/                      # 本地大模型权重（只读）
@@ -158,14 +158,13 @@ CaseInput（大病历文本 + HRCT）
    ▼  node: emit_decision       双层输出：MDDDecision(JSON) + 叙述性 MDD 报告 + Trace
 ```
 
-以上节点名为状态机图节点 ID（定义见 §2.1）；`mdd_orchestrator/` 按职责拆分为 `workflow.py`、`chair.py`、`mechanism_b.py`、`mechanism_c.py` 与 `reporter.py`。
+以上节点名为状态机图节点 ID（定义见 §2.1）；`mdd_orchestrator/` 按职责拆分为 `workflow.py`、`chair.py`、`reporter.py`、`html_renderer.py`、`cli.py`，后续机制 B 与机制 C 分别独立落位 `mechanism_b.py` 与 `mechanism_c.py`。
 
 ### 4.2 核心数据契约（Contract-First，按消费方收敛）
 
 契约链：`CaseInput → IntakeRecord → CaseViews → SpecialistOpinion → SharedMDDState → MDDDecision`。
 
-* **已落地（存在真实消费方）**：`CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion`。
-* **待收敛（尚未定义）**：`SharedMDDState`、`MDDDecision`。没有消费方的 Schema 只能是猜测，猜出来的字段在真实使用时几乎必然返工，因此不预先定义空壳。定义时机是「编排层出现对应消费方」那一次。
+* **已落地契约**：`CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion`、`SharedMDDState`（含 `TargetedQuery`、`QueryResponse`、`SpecialistRecheckResult`、`MergedEvidenceSummary`、`DiagnosticConclusion`、`RecommendedWorkup`、`GatingDecision`）、`MDDDecision`、`MDDRunMetrics`、`MDDTrace`。
 
 其中 `SpecialistOpinion` 及待定契约的语义要求：
 
@@ -184,7 +183,10 @@ CaseInput（大病历文本 + HRCT）
 
 ## 6. 核心待研究机制（B & C）的接口定义与占位说明
 
-> **重要开发约束**：机制 B 与机制 C 是本课题的核心科研创新点，其内部具体算法路线尚未最终定型。v1.0 阶段**仅锁定二者在团队层的位置与输入/输出契约**；开发 AI 不得擅自将其下沉到单专科 Agent Prompt 中，也不得用黑盒自由文本硬编码替代其插拔接口。
+> **重要开发约束与乐高式插拔原则**：机制 B 与机制 C 是本课题的核心科研创新点。两者必须在代码层面与强基线 `A` 保持**低耦合、可插拔（Lego-style）**：
+> * 强基线 `A` 统一沉淀团队共享板（`SharedMDDState`）、受控解封复核派发与影像 `Pass 2` 复用通道、全局证据合并以及统一的 `GatingDecision` / `MDDDecision` / `MDDRunMetrics` 评测契约；
+> * **机制 B 叠加式插拔**：开启 `A+B` / `A+B+C` 时，`mechanism_b.py` 仅在 `chair_arbitration` 节点内**叠加**于常规仲裁之上，复用同一套 `TargetedQuery` / `QueryResponse` 与专科复核通道，不入侵任何专科初评提示词或内部实现；
+> * **机制 C 替换式插拔**：开启 `A+C` / `A+B+C` 时，`mechanism_c.py` 仅在 `evidence_gating` 节点内替换基线主持人裁决实现，消费相同的 `SharedMDDState` 并输出相同的 `GatingDecision` 契约，保证双层报告与评测维度在四组消融模式间完全同构。
 
 ### 6.1 机制 B（团队级 — 跨学科证伪机制，压制幻觉与过度自信）
 * **职责定位**：主动暴露多专科间的隐性矛盾与集体幻觉，防止“互相附和”。
@@ -211,14 +213,15 @@ CaseInput（大病历文本 + HRCT）
 
 ### 7.1 实验消融配置（Ablation Flags）
 系统编排器必须支持通过顶层配置干净切换以下四组对照实验，且切换时**底层专科 Agent 定义与知识库保持完全不变**：
-* `A`（Baseline）：多专科独立评估 → 主持人直接汇总（关闭 B 与 C）。
-* `A + B`：开启团队级跨学科证伪，关闭 C 门控。
-* `A + C`：关闭 B 证伪，开启团队级最小充分证据门控。
-* `A + B + C`：完整双向校准系统。
+* `A`（强基线，Strong Baseline）：多专科独立初评 → 主持人组织常规多学科仲裁与受控解封定向核查（自动核销可在共享板直接回答的跨科疑问，对未解疑问与显性分歧派发去偏置核查及影像 `Pass 2`，不做主动跨学科证伪）→ 全局证据合并核销假缺失 → 主持人常规综合判定 `Stage 1–3`（关闭 B 与 C）。
+* `A + B`：在强基线 `A` 常规讨论之上叠加团队级机制 B 跨学科证伪，关闭 C 门控。
+* `A + C`：保留强基线 `A` 常规讨论（关闭 B 证伪），在 `evidence_gating` 节点切入团队级机制 C 最小充分证据门控。
+* `A + B + C`：完整双向校准系统（叠加 B + 切入 C）。
 
-### 7.2 双层输出（Dual-Layer Output）
-* **结构化层（JSON）**：用于自动化客观指标与消融评测，至少包含 `ablation_mode`、`final_stage (1-3)`、`top_k_diagnoses`、`recommended_workups`、`unresolved_conflicts`、`cited_guideline_ids`。
-* **叙述层（Markdown / Text Report）**：面向临床医生盲评的 MDD 会诊纪要，清晰呈现各专科核心发现、分歧是如何被发现与消解的、以及最终 Stage 判定的临床理由。
+### 7.2 双层输出（Dual-Layer Output）与离线交互报告
+* **结构化层（`decision.json`）**：用于自动化客观指标与消融评测，包含 `ablation_mode`、`final_stage (1-3)`、`stage_rationale`、`conclusions`（区分 `primary` 主结论与 `secondary` 次要观点，每条均附支持专科、限制点与指南引用）、`recommended_workups`（含优先级与指南依据）、`resolved_conflicts`、`unresolved_conflicts`、`resolved_false_gaps`、`pending_gaps`、`true_gaps`、`cited_guideline_ids` 与 `MDDRunMetrics`。
+* **叙述层（`report.md`）**：由独立 `reporter` 模型基于定稿 `MDDDecision`（经防漂移校验）撰写的临床医生盲评会诊纪要，清晰呈现各专科核心发现、分歧核查与消解过程、以及最终 `Stage` 判定的临床理由。
+* **离线交互产物报告（`report.html`）**：单文件零外部依赖 HTML，支持**「临床盲评视图」**（隐藏消融模式与审计元数据）与**「科研审计视图」**一键切换，可展开查看主次结论逐点指南原文片段、各专科初评与复核前后对比、每轮仲裁质询记录、假缺失核销及 `raw_ct_observation`。
 
 ### 7.3 可复现与 Trace 日志
-每次病例运行必须在 `outputs/` 下保存完整运行记录（病例 ID、时间戳、实验模式 `A/A+B/A+C/A+B+C`、模型版本与参数、每轮专科输入输出、RAGFlow 召回片段、`tools/ct_reader` 原始返回及最终 `MDDDecision`）。
+每次病例运行在 `outputs/mdd/<case_id>_<ablation_mode>_<timestamp>/` 下完整落盘 `decision.json`、`report.md`、`report.html` 与 `trace.json`（含 `run_id`、时间戳、消融模式、各角色模型非敏感参数、各专科初评与复核前后 `SpecialistOpinion`、仲裁轮次记录、RAGFlow 召回片段原文、`tools/ct_reader` 原始返回 `raw_ct_observation`、`MDDRunMetrics` 与最终 `MDDDecision`）。

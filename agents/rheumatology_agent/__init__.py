@@ -6,6 +6,7 @@ from agents.rheumatology_agent.agent import (
     RheumatologyRunResult,
     build_system_prompt,
     infer_population_group,
+    run_rheumatology_recheck,
     run_rheumatology_review,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "RheumatologyRunResult",
     "build_system_prompt",
     "infer_population_group",
+    "run_rheumatology_recheck",
     "run_rheumatology_review",
 ]

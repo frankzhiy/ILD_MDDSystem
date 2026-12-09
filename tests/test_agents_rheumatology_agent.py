@@ -20,11 +20,13 @@ from agents import load_shared_mental_model
 from agents.rheumatology_agent import (
     build_system_prompt,
     infer_population_group,
+    run_rheumatology_recheck,
     run_rheumatology_review,
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
 from schemas.case_views import BaseAnchors, CaseInput, RheumatologyView
+from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tests.factories import make_intake
 from tools.ragflow.retrieve import (
@@ -535,3 +537,56 @@ def test_sparse_empty_rheumatology_facts_allows_empty_differentials() -> None:
     assert run_result.opinion.specialty == "rheumatology"
     assert run_result.opinion.differential_diagnoses == []
     assert len(run_result.opinion.evidence_gaps) == 1
+
+
+def test_rheumatology_recheck_verifies_prior_citations_and_aligns_specialty() -> None:
+    prior_opinion = SpecialistOpinion.model_validate(_opinion_payload(chunk_id="chk-ctd-01"))
+    prior_retrieval = [_make_retrieval_result("chk-ctd-01")]
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="rheumatology",
+            question="请核查是否记录口干、眼干或肌炎抗体结果。",
+            objective_context="影像提示下叶胸膜下保留区倾向。",
+            source_specialties=["radiology"],
+        )
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "pulmonology",
+                                "status": "confirmed",
+                                "answer": "已查抗 EJ 与抗 SSA/Ro52kD 阳性（R2）。",
+                                "supporting_fact_ids": ["R2"],
+                                "cited_chunk_ids": ["chk-ctd-01"],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="tampered", specialty="pulmonology", chunk_id="chk-ctd-01"
+                        ),
+                    },
+                )
+            ]
+        )
+
+    recheck_res = run_rheumatology_recheck(
+        "case_16",
+        _sample_rheumatology_view(),
+        prior_opinion=prior_opinion,
+        queries=queries,
+        prior_retrieval_trace=prior_retrieval,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+        retriever=_StubRetriever(_make_retrieval_result("chk-ctd-02")),
+    )
+
+    assert recheck_res.result.responses[0].target_specialty == "rheumatology"
+    assert recheck_res.result.updated_opinion.case_id == "case_16"
+    assert recheck_res.result.updated_opinion.specialty == "rheumatology"

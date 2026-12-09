@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from pydantic_ai import Agent, RunContext, UsageLimits
 from pydantic_ai.models import Model
@@ -13,19 +14,23 @@ from agents import load_shared_mental_model
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRagDeps,
+    SpecialistRecheckRunResult,
     SpecialistRunResult,
     execute_guideline_search,
     infer_population_group,
     resolve_effective_max_steps,
     resolve_specialist_model,
+    run_clinical_recheck_session,
     validate_guideline_citations,
 )
 from configs.llm_config import LLMConfig, LLMParams
 from schemas.case_views import RheumatologyView
+from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ragflow.retrieve import (
     DiagnosticClinicalStage,
     RagFlowRetriever,
+    RetrievalResult,
     SpecialScenario,
 )
 
@@ -40,34 +45,27 @@ _RHEUMATOLOGY_ALLOWED_DOMAINS: tuple[RheumatologyDiseaseDomain, ...] = get_args(
 RheumatologyRunResult = SpecialistRunResult
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
-_INITIAL_REVIEW_PROMPT_FILES = (
-    "clinical_reasoning.md",
-    "rag_tool.md",
-    "initial_review.md",
-)
 
 
-def _load_prompt_sections() -> list[str]:
+def _prompt_files(mode: Literal["initial", "recheck"] = "initial") -> tuple[str, ...]:
+    task_file = "initial_review.md" if mode == "initial" else "recheck_review.md"
+    return ("clinical_reasoning.md", "rag_tool.md", task_file)
+
+
+def _load_prompt_sections(mode: Literal["initial", "recheck"] = "initial") -> list[str]:
     return [
         (_PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
-        for filename in _INITIAL_REVIEW_PROMPT_FILES
+        for filename in _prompt_files(mode)
     ]
 
 
-def build_system_prompt() -> str:
-    """拼接全队静态规约与风湿科模块化提示词（临床推理 + RAG 工具 + 初评任务）。"""
-    sections = [load_shared_mental_model(), *_load_prompt_sections()]
+def build_system_prompt(mode: Literal["initial", "recheck"] = "initial") -> str:
+    """拼接全队静态规约与风湿科模块化提示词（临床推理 + RAG 工具 + 任务要求）。"""
+    sections = [load_shared_mental_model(), *_load_prompt_sections(mode)]
     return "\n\n".join(sections)
 
 
-def _build_agent(model: Model) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
-    agent = Agent(
-        model=model,
-        deps_type=SpecialistRagDeps,
-        output_type=SpecialistOpinion,
-        system_prompt=build_system_prompt(),
-    )
-
+def _register_rag_tool(agent: Agent[SpecialistRagDeps, Any]) -> None:
     @agent.tool
     def search_guidelines(
         ctx: RunContext[SpecialistRagDeps],
@@ -97,6 +95,16 @@ def _build_agent(model: Model) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
                 "检索通用术语或肺高血压规范请传 ['通用ILD']。"
             ),
         )
+
+
+def _build_agent(model: Model) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
+    agent = Agent(
+        model=model,
+        deps_type=SpecialistRagDeps,
+        output_type=SpecialistOpinion,
+        system_prompt=build_system_prompt("initial"),
+    )
+    _register_rag_tool(agent)
 
     @agent.output_validator
     def _validate_guideline_citations(
@@ -144,4 +152,34 @@ def run_rheumatology_review(
     return RheumatologyRunResult(
         opinion=opinion,
         retrieval_trace=list(deps.retrieval_trace),
+    )
+
+
+def run_rheumatology_recheck(
+    case_id: str,
+    view: RheumatologyView,
+    *,
+    prior_opinion: SpecialistOpinion,
+    queries: Sequence[TargetedQuery],
+    prior_retrieval_trace: Sequence[RetrievalResult] = (),
+    model: Model | None = None,
+    config: LLMConfig | LLMParams | None = None,
+    retriever: GuidelineRetriever | None = None,
+    max_steps: int | None = None,
+) -> SpecialistRecheckRunResult:
+    """执行风湿免疫专科受控解封复核，逐条回复定向核查并更新评估意见。"""
+    return run_clinical_recheck_session(
+        role="rheumatology",
+        case_id=case_id,
+        age=view.base_anchors.age,
+        view_json=view.model_dump_json(indent=2),
+        prior_opinion=prior_opinion,
+        queries=queries,
+        system_prompt=build_system_prompt("recheck"),
+        register_tools=_register_rag_tool,
+        prior_retrieval_trace=prior_retrieval_trace,
+        model=model,
+        config=config,
+        retriever=retriever,
+        max_steps=max_steps,
     )
