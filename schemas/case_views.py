@@ -35,10 +35,11 @@ class BaseAnchors(BaseModel):
 
 
 class IntakeRecord(BaseModel):
-    """5 袋客观临床事实。"""
+    """6 袋客观临床事实。"""
 
     case_id: str
     base_anchors: BaseAnchors = Field(default_factory=BaseAnchors)
+    prior_imaging_facts: list[ClinicalFact] = Field(default_factory=list)
     pulmonology_facts: list[ClinicalFact] = Field(default_factory=list)
     rheumatology_facts: list[ClinicalFact] = Field(default_factory=list)
     shared_clinical_facts: list[ClinicalFact] = Field(default_factory=list)
@@ -48,16 +49,18 @@ class IntakeRecord(BaseModel):
 
 
 class RadiologyView(BaseModel):
-    """影像科独占的盲读视图。"""
+    """影像科视图（本次 HRCT 与既往历史影像客观说明）。"""
 
     base_anchors: BaseAnchors
     hrct_dicom_path: str | None = None
+    prior_imaging_facts: list[ClinicalFact] = Field(default_factory=list)
 
 
 class PulmonologyView(BaseModel):
     """呼吸专科视图。"""
 
     base_anchors: BaseAnchors
+    prior_imaging_facts: list[ClinicalFact] = Field(default_factory=list)
     pulmonology_facts: list[ClinicalFact]
     shared_clinical_facts: list[ClinicalFact]
 

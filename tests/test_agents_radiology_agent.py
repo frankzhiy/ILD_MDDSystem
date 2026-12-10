@@ -24,7 +24,7 @@ from agents.radiology_agent import (
     run_radiology_review,
 )
 from configs.llm_config import LLMParams
-from schemas.case_views import BaseAnchors, RadiologyView
+from schemas.case_views import BaseAnchors, ClinicalFact, RadiologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_reader.cache import CTObservationRecord
@@ -632,3 +632,332 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
             config=LLMParams(max_steps=4),
             retriever=_StubRetriever(_make_retrieval_result()),
         )
+
+
+def test_prior_imaging_facts_blind_read_order_prompt_injection_and_id_validation() -> None:
+    prior_fact = ClinicalFact(
+        fact_id="I1",
+        content="2023-05 外院胸部CT：双下肺胸膜下网格影，未见磨玻璃影",
+        polarity="positive",
+        source_quote="2023-05 外院胸部CT示双下肺胸膜下网格影，未见磨玻璃影",
+    )
+    view = RadiologyView(
+        base_anchors=BaseAnchors(age="67岁", sex="男"),
+        hrct_dicom_path="/fake",
+        prior_imaging_facts=[prior_fact],
+    )
+
+    overview_calls: list[str | None] = []
+
+    class _TrackingCTSession(_StubCTSession):
+        def read_overview(self, *, prompt: str | None = None) -> CTObservationRecord:
+            overview_calls.append(prompt)
+            return super().read_overview(prompt=prompt)
+
+    ct_session = _TrackingCTSession()
+    captured_prompts: list[str] = []
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        captured_prompts.append(_collect_user_prompt(messages))
+        if attempts == 1:
+            # 确认调用 agent 时已完成盲看 CT1，再尝试引用伪造编号 I99 触发 ModelRetry
+            assert overview_calls == [None]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=_opinion_payload(fact_ids=["CT1", "I99"], include_citation=False),
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(fact_ids=["CT1", "I1"], include_citation=False),
+                )
+            ]
+        )
+
+    retriever = _StubRetriever(_make_retrieval_result())
+    pass1 = run_radiology_review(
+        "case_03",
+        view,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=6),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+
+    assert attempts == 2
+    assert overview_calls == [None]
+    assert "I1" in captured_prompts[0]
+    assert "2023-05 外院胸部CT" in captured_prompts[0]
+    assert pass1.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1", "I1"]
+
+    # Pass 2 同样注入 prior_imaging_facts，且允许 responses 与 updated_opinion 引用真实 I1
+    recheck_prompts: list[str] = []
+    recheck_attempts = 0
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            question="请结合既往记录核对本次是否出现网格外磨玻璃影。",
+            objective_context="呼吸科提示患者有2023-05外院CT基线记录。",
+            source_specialties=["pulmonology"],
+        )
+    ]
+
+    def respond_recheck(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal recheck_attempts
+        recheck_attempts += 1
+        recheck_prompts.append(_collect_user_prompt(messages))
+        has_probe = any(
+            isinstance(part, ToolReturnPart)
+            and "[CT" in str(part.content)
+            for msg in messages
+            for part in getattr(msg, "parts", [])
+        )
+        if recheck_attempts == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="inspect_ct",
+                        args={"question": "Any new ground-glass opacity beyond fibrotic areas?"},
+                    )
+                ]
+            )
+        if recheck_attempts == 2:
+            assert has_probe
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "responses": [
+                                {
+                                    "query_id": "Q1",
+                                    "target_specialty": "radiology",
+                                    "status": "confirmed",
+                                    "answer": "对比 I99 无效测试。",
+                                    "supporting_fact_ids": ["I99"],
+                                    "cited_chunk_ids": [],
+                                }
+                            ],
+                            "updated_opinion": _opinion_payload(
+                                case_id="case_03", fact_ids=["CT1", "I1"], include_citation=False
+                            ),
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "confirmed",
+                                "answer": "结合 2023-05 记录（I1）与本次 Pass 2 复核 CT2，新增磨玻璃影线索需进一步随访。",
+                                "supporting_fact_ids": ["CT2", "I1"],
+                                "cited_chunk_ids": [],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="case_03", fact_ids=["CT1", "CT2", "I1"], include_citation=False
+                        ),
+                    },
+                )
+            ]
+        )
+
+    recheck_res = run_radiology_recheck(
+        "case_03",
+        view,
+        prior_opinion=pass1.opinion,
+        prior_ct_trace=pass1.ct_trace,
+        queries=queries,
+        prior_retrieval_trace=pass1.retrieval_trace,
+        model=FunctionModel(respond_recheck),
+        config=LLMParams(max_steps=6),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+
+    assert recheck_attempts == 3
+    assert "I1" in recheck_prompts[0]
+    assert "2023-05 外院胸部CT" in recheck_prompts[0]
+    assert recheck_res.result.responses[0].supporting_fact_ids == ["CT2", "I1"]
+    assert recheck_res.result.updated_opinion.reasoning_chain[0].supporting_fact_ids == ["CT1", "CT2", "I1"]
+
+
+def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_prior_or_limited() -> None:
+    prior_fact = ClinicalFact(
+        fact_id="I1",
+        content="2023-05 外院胸部CT：双侧胸膜斑",
+        polarity="positive",
+        source_quote="2023-05 外院胸部CT见胸膜斑",
+    )
+    view = RadiologyView(
+        base_anchors=BaseAnchors(age="67岁", sex="男"),
+        hrct_dicom_path="/fake",
+        prior_imaging_facts=[prior_fact],
+    )
+    ct_session = _StubCTSession(probe_texts=["Centrilobular nodules absent in upper lobes."])
+    prior_ct = [ct_session.read_overview()]
+    prior_opinion = SpecialistOpinion.model_validate(
+        _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
+    )
+    retriever = _StubRetriever(_make_retrieval_result("chk-rad-01"))
+
+    # 1) 仅引用 CT1 给出 confirmed → 被拦截，必须调 inspect_ct 后引用 CT2 才放行
+    attempts = 0
+    q_ct = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            question="请核查上叶是否存在小叶中心结节。",
+            source_specialties=["pulmonology"],
+        )
+    ]
+
+    def respond_ct(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args={
+                            "responses": [
+                                {
+                                    "query_id": "Q1",
+                                    "target_specialty": "radiology",
+                                    "status": "confirmed",
+                                    "answer": "直接引用 CT1 确认。",
+                                    "supporting_fact_ids": ["CT1"],
+                                    "cited_chunk_ids": [],
+                                }
+                            ],
+                            "updated_opinion": _opinion_payload(
+                                case_id="case_03", fact_ids=["CT1"], include_citation=False
+                            ),
+                        },
+                    )
+                ]
+            )
+        if attempts == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="inspect_ct",
+                        args={"question": "Any centrilobular nodules in upper lobes?"},
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "excluded",
+                                "answer": "CT2 未见小叶中心结节。",
+                                "supporting_fact_ids": ["CT2"],
+                                "cited_chunk_ids": [],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="case_03", fact_ids=["CT1", "CT2"], include_citation=False
+                        ),
+                    },
+                )
+            ]
+        )
+
+    res_ct = run_radiology_recheck(
+        "case_03",
+        view,
+        prior_opinion=prior_opinion,
+        prior_ct_trace=prior_ct,
+        queries=q_ct,
+        model=FunctionModel(respond_ct),
+        config=LLMParams(max_steps=6),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+    assert attempts == 3
+    assert [r.obs_id for r in res_ct.ct_trace] == ["CT2"]
+
+    # 2) 纯核对既往历史影像 I1 或返回 limited_by_exam，不强制调 inspect_ct
+    q_prior_and_limit = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            question="请核对既往影像是否记录过胸膜斑。",
+            source_specialties=["pulmonology"],
+        ),
+        TargetedQuery(
+            query_id="Q2",
+            target_specialty="radiology",
+            question="请核查呼气相是否见气体陷闭。",
+            source_specialties=["pulmonology"],
+        ),
+    ]
+
+    def respond_no_probe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "confirmed",
+                                "answer": "既往外院记录明确提及双侧胸膜斑（I1）。",
+                                "supporting_fact_ids": ["I1"],
+                                "cited_chunk_ids": [],
+                            },
+                            {
+                                "query_id": "Q2",
+                                "target_specialty": "radiology",
+                                "status": "limited_by_exam",
+                                "answer": "仅见吸气相序列，缺呼气相无法评估气体陷闭。",
+                                "supporting_fact_ids": ["CT1"],
+                                "cited_chunk_ids": [],
+                            },
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="case_03", fact_ids=["CT1", "I1"], include_citation=False
+                        ),
+                    },
+                )
+            ]
+        )
+
+    res_no_probe = run_radiology_recheck(
+        "case_03",
+        view,
+        prior_opinion=prior_opinion,
+        prior_ct_trace=prior_ct,
+        queries=q_prior_and_limit,
+        model=FunctionModel(respond_no_probe),
+        config=LLMParams(max_steps=4),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+    assert res_no_probe.ct_trace == []
+    assert res_no_probe.result.responses[0].status == "confirmed"
+    assert res_no_probe.result.responses[1].status == "limited_by_exam"

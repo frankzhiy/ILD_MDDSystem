@@ -535,7 +535,10 @@ def run_mdd_workflow(
                 config=configs_map.get("chair"),
             )
             updated_shared = shared.model_copy(
-                update={"merged_evidence": merge_res.merged}
+                update={
+                    "merged_evidence": merge_res.merged,
+                    "conflicts": list(merge_res.merged.updated_conflicts),
+                }
             )
             elapsed = dict(state.get("elapsed_seconds_by_node", {}))
             elapsed["evidence_merge"] = round(time.perf_counter() - t0, 3)

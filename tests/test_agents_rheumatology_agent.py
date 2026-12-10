@@ -511,15 +511,24 @@ def test_sparse_empty_rheumatology_facts_allows_empty_differentials() -> None:
     )
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        payload = _opinion_payload(
+            case_id="case_sparse",
+            include_citation=False,
+            differentials=[],
+        )
+        payload["reasoning_chain"] = [
+            {
+                "dimension": "免疫与肺外线索核查",
+                "finding": "无已记录自身抗体或肺外风湿体征，保持待补查结论。",
+                "supporting_fact_ids": [],
+                "cited_chunk_ids": [],
+            }
+        ]
         return ModelResponse(
             parts=[
                 ToolCallPart(
                     tool_name="final_result",
-                    args=_opinion_payload(
-                        case_id="case_sparse",
-                        include_citation=False,
-                        differentials=[],
-                    ),
+                    args=payload,
                 )
             ]
         )
@@ -590,3 +599,79 @@ def test_rheumatology_recheck_verifies_prior_citations_and_aligns_specialty() ->
     assert recheck_res.result.responses[0].target_specialty == "rheumatology"
     assert recheck_res.result.updated_opinion.case_id == "case_16"
     assert recheck_res.result.updated_opinion.specialty == "rheumatology"
+
+
+def test_rheumatology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
+    doc_attempts = 0
+
+    def respond_bad_doc(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal doc_attempts
+        doc_attempts += 1
+        has_tool_return = any(
+            isinstance(part, ToolReturnPart)
+            for msg in messages
+            for part in getattr(msg, "parts", [])
+        )
+        if not has_tool_return:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="search_guidelines",
+                        args={"query": "CTD-ILD", "disease_domains": ["风湿免疫相关ILD"]},
+                    )
+                ]
+            )
+        if doc_attempts == 2:
+            bad_doc = _opinion_payload(chunk_id="chk-ctd-01")
+            bad_doc["cited_guidelines"][0]["document_name"] = "mismatched.pdf"
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(chunk_id="chk-ctd-01"),
+                )
+            ]
+        )
+
+    res_doc = run_rheumatology_review(
+        "case_16",
+        _sample_rheumatology_view(),
+        model=FunctionModel(respond_bad_doc),
+        config=LLMParams(max_steps=6),
+        retriever=_StubRetriever(_make_retrieval_result("chk-ctd-01")),
+    )
+    assert doc_attempts == 3
+
+    fact_attempts = 0
+
+    def respond_bad_fact(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal fact_attempts
+        fact_attempts += 1
+        if fact_attempts == 1:
+            bad_fact = _opinion_payload(include_citation=False)
+            bad_fact["differential_diagnoses"][0]["supporting_fact_ids"] = ["P1"]
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=bad_fact)]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(include_citation=False),
+                )
+            ]
+        )
+
+    res_fact = run_rheumatology_review(
+        "case_16",
+        _sample_rheumatology_view(),
+        model=FunctionModel(respond_bad_fact),
+        config=LLMParams(max_steps=6),
+        retriever=_StubRetriever(_make_retrieval_result("chk-ctd-01")),
+    )
+    assert fact_attempts == 2
+    assert res_doc.opinion.cited_guidelines[0].chunk_id == "chk-ctd-01"
+    assert res_fact.opinion.differential_diagnoses[0].supporting_fact_ids == ["R1", "R2", "S1"]

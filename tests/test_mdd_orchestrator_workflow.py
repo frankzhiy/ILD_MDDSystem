@@ -129,12 +129,29 @@ def _make_views(*, has_hrct: bool = True) -> CaseViews:
     )
 
 
-def _opinion_args(specialty: str, summary: str) -> dict[str, Any]:
+def _opinion_args(
+    specialty: str,
+    summary: str,
+    *,
+    fact_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    chain = (
+        [
+            {
+                "dimension": "核心依据",
+                "finding": summary,
+                "supporting_fact_ids": fact_ids,
+                "cited_chunk_ids": [],
+            }
+        ]
+        if fact_ids
+        else []
+    )
     return {
         "case_id": "03",
         "specialty": specialty,
         "clinical_summary": summary,
-        "reasoning_chain": [],
+        "reasoning_chain": chain,
         "differential_diagnoses": [],
         "evidence_gaps": [],
         "cross_specialty_queries": [],
@@ -157,6 +174,7 @@ def _chair_model_for_workflow(
     *,
     dispatch_round1: list[dict[str, Any]],
     unresolved_on_stop: bool = False,
+    conclusion_fact_ids: list[str] | None = None,
 ) -> FunctionModel:
     arb_calls = 0
 
@@ -165,6 +183,27 @@ def _chair_model_for_workflow(
         tool_names = {t.name for t in info.function_tools}
         # baseline_gating 和 arbitration 挂载了 search_guidelines；evidence_merge 无工具
         if "search_guidelines" not in tool_names:
+            merged_conflicts = (
+                [
+                    {
+                        "topic": "影像气道受累征象",
+                        "involved_specialties": ["radiology", "pulmonology"],
+                        "summary": (
+                            "影像与呼吸仍存在不同解读"
+                            if unresolved_on_stop
+                            else "影像 Pass 2 已排除小叶中心结节"
+                        ),
+                        "resolved": not unresolved_on_stop,
+                        "resolution_note": (
+                            "已达讨论轮次上限保留分歧"
+                            if unresolved_on_stop
+                            else "已由 CT2 核实排除"
+                        ),
+                    }
+                ]
+                if dispatch_round1
+                else []
+            )
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -181,6 +220,7 @@ def _chair_model_for_workflow(
                             "pending_gaps": [],
                             "true_gaps": [],
                             "confirmed_key_findings": ["抗 EJ 阳性", "胸膜下网格"],
+                            "updated_conflicts": merged_conflicts,
                         },
                     )
                 ]
@@ -204,6 +244,11 @@ def _chair_model_for_workflow(
                                     "priority": "primary",
                                     "support_strength": "strong",
                                     "rationale": "抗 EJ 阳性与雷诺现象支持。",
+                                    "supporting_fact_ids": (
+                                        conclusion_fact_ids
+                                        if conclusion_fact_ids is not None
+                                        else ["R2"]
+                                    ),
                                     "supporting_specialties": ["rheumatology", "radiology"],
                                     "limiting_points": [],
                                     "cited_guidelines": [],
@@ -258,15 +303,27 @@ def _chair_model_for_workflow(
                         "identified_conflicts": [],
                         "auto_resolved_queries": [],
                         "dispatched_queries": [],
-                        "conflicts": [
-                            {
-                                "topic": "影像气道受累征象",
-                                "involved_specialties": ["radiology", "pulmonology"],
-                                "summary": "影像与呼吸仍存在不同解读" if unresolved_on_stop else "影像 Pass 2 已排除小叶中心结节",
-                                "resolved": not unresolved_on_stop,
-                                "resolution_note": "已达讨论轮次上限保留分歧" if unresolved_on_stop else "已由 CT2 核实排除",
-                            }
-                        ],
+                        "conflicts": (
+                            [
+                                {
+                                    "topic": "影像气道受累征象",
+                                    "involved_specialties": ["radiology", "pulmonology"],
+                                    "summary": (
+                                        "影像与呼吸仍存在不同解读"
+                                        if unresolved_on_stop
+                                        else "影像 Pass 2 已排除小叶中心结节"
+                                    ),
+                                    "resolved": not unresolved_on_stop,
+                                    "resolution_note": (
+                                        "已达讨论轮次上限保留分歧"
+                                        if unresolved_on_stop
+                                        else "已由 CT2 核实排除"
+                                    ),
+                                }
+                            ]
+                            if dispatch_round1
+                            else []
+                        ),
                         "chair_notes": "仲裁收敛。",
                     },
                 )
@@ -276,7 +333,13 @@ def _chair_model_for_workflow(
     return FunctionModel(respond)
 
 
-def _specialist_model(specialty: str) -> FunctionModel:
+def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel:
+    default_facts = {
+        "radiology": ["CT1"] if has_hrct else [],
+        "pulmonology": ["P1"],
+        "rheumatology": ["R2"],
+    }.get(specialty, [])
+
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         final_tool = next(t for t in info.output_tools if t.name == "final_result")
         is_recheck = "updated_opinion" in str(final_tool.parameters_json_schema)
@@ -297,6 +360,7 @@ def _specialist_model(specialty: str) -> FunctionModel:
                             )
                         ]
                     )
+            recheck_facts = ["CT2"] if specialty == "radiology" else default_facts
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -308,11 +372,15 @@ def _specialist_model(specialty: str) -> FunctionModel:
                                     "target_specialty": specialty,
                                     "status": "excluded",
                                     "answer": "复核未见小叶中心结节。",
-                                    "supporting_fact_ids": ["CT2"] if specialty == "radiology" else [],
+                                    "supporting_fact_ids": recheck_facts,
                                     "cited_chunk_ids": [],
                                 }
                             ],
-                            "updated_opinion": _opinion_args(specialty, f"{specialty} 复核更新结论"),
+                            "updated_opinion": _opinion_args(
+                                specialty,
+                                f"{specialty} 复核更新结论",
+                                fact_ids=recheck_facts,
+                            ),
                         },
                     )
                 ]
@@ -321,7 +389,11 @@ def _specialist_model(specialty: str) -> FunctionModel:
             parts=[
                 ToolCallPart(
                     tool_name="final_result",
-                    args=_opinion_args(specialty, f"{specialty} 初评结论"),
+                    args=_opinion_args(
+                        specialty,
+                        f"{specialty} 初评结论",
+                        fact_ids=default_facts,
+                    ),
                 )
             ]
         )
@@ -334,11 +406,20 @@ def _reporter_model() -> FunctionModel:
         del messages, info
         return ModelResponse(
             parts=[
-                TextPart(
-                    "# ILD-MDD 会诊纪要\n\n"
-                    "**决策深度**：Stage 2（初步鉴别与下一步检查）。\n\n"
-                    "**主要结论**：抗合成酶综合征相关 ILD。\n\n"
-                    "**下一步检查**：肌酶谱检查。"
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "opening_overview": "本次多学科会诊结合临床与影像资料完成系统评估。",
+                        "synthesis_lead": "会诊综合意见明确初步方向并制定针对性检查建议。",
+                        "conclusion_narratives": ["抗 EJ 阳性与雷诺现象支持抗合成酶综合征相关 ILD。"],
+                        "specialty_narratives": {
+                            "radiology": "影像科结合肺实质分布给出评估。",
+                            "pulmonology": "呼吸科结合肺功能弥散受限给出评估。",
+                            "rheumatology": "风湿免疫科结合自身抗体结果给出评估。",
+                        },
+                        "workup_narratives": ["完善肌酶谱检查以评估肌炎活动度并辅助分类。"],
+                        "guideline_summaries": [],
+                    },
                 )
             ]
         )
@@ -430,6 +511,49 @@ def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
     assert trace.decision.unresolved_conflicts[0].resolved is False
 
 
+def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> None:
+    ct_session = _StubCTSession()
+    views = _make_views(has_hrct=True)
+    trace, _ = run_mdd_workflow(
+        case_views=views,
+        ablation_mode="A",
+        max_rounds=1,
+        save_outputs=False,
+        retriever=_StubRetriever(),
+        ct_session=ct_session,
+        role_configs=_role_configs(),
+        role_models={
+            "radiology": _specialist_model("radiology"),
+            "pulmonology": _specialist_model("pulmonology"),
+            "rheumatology": _specialist_model("rheumatology"),
+            "chair": _chair_model_for_workflow(
+                dispatch_round1=[
+                    {
+                        "query_id": "Q1",
+                        "target_specialty": "radiology",
+                        "question": "请核查是否存在小叶中心结节。",
+                        "objective_context": "",
+                        "source_specialties": ["pulmonology"],
+                    }
+                ],
+                unresolved_on_stop=False,
+                conclusion_fact_ids=["R2", "CT2"],
+            ),
+            "reporter": _reporter_model(),
+        },
+    )
+
+    assert trace.metrics.arbitration_rounds_used == 1
+    assert trace.metrics.ct_probes_pass2 == 1
+    assert trace.decision.resolved_conflicts
+    assert trace.decision.resolved_conflicts[0].resolved is True
+    assert trace.decision.unresolved_conflicts == []
+    assert trace.metrics.conflicts_identified == 1
+    assert trace.metrics.conflicts_resolved == 1
+    assert trace.metrics.conflicts_unresolved == 0
+    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT2"]
+
+
 def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1() -> None:
     views = _make_views(has_hrct=False)
     trace, _ = run_mdd_workflow(
@@ -440,7 +564,7 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
         retriever=_StubRetriever(),
         role_configs=_role_configs(),
         role_models={
-            "radiology": _specialist_model("radiology"),
+            "radiology": _specialist_model("radiology", has_hrct=False),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from configs.llm_config import LLMParams
@@ -21,29 +21,55 @@ from schemas.mdd_state import (
     MergedEvidenceSummary,
     RecommendedWorkup,
 )
-from schemas.specialist_opinion import SpecialistOpinion
+from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion
 from tests.factories import make_intake
 
 
-def _decision_core() -> MDDDecision:
+def _decision_core(*, include_guidelines: bool = True) -> MDDDecision:
+    cites_stage = (
+        [
+            GuidelineCitation(
+                chunk_id="chk-stage-1",
+                document_name="026_纤维化性间质性肺疾病急性加重：国际工作组报告.pdf",
+                key_point="急性呼吸恶化与急性加重的界定标准。",
+            )
+        ]
+        if include_guidelines
+        else []
+    )
+    cites_concl = (
+        [
+            GuidelineCitation(
+                chunk_id="chk-concl-1",
+                document_name="056_1-s2.0-S0012369221006863-main.pdf",
+                key_point="马赛克衰减与气体陷闭支持 fHP。",
+            )
+        ]
+        if include_guidelines
+        else []
+    )
     return MDDDecision(
         case_id="03",
         ablation_mode="A",
         final_stage=2,
         stage_rationale="现有证据支持纤维化性间质性肺疾病方向，但需明确是否存在抗原暴露与自身免疫累及。",
+        stage_cited_guidelines=cites_stage,
         conclusions=[
             DiagnosticConclusion(
                 diagnosis="纤维化性过敏性肺炎（fHP）",
                 priority="primary",
                 support_strength="moderate",
                 rationale="上中肺马赛克衰减及气体陷闭倾向。",
+                supporting_fact_ids=["CT1", "P1"],
                 supporting_specialties=["radiology", "pulmonology"],
+                cited_guidelines=cites_concl,
             ),
             DiagnosticConclusion(
                 diagnosis="特发性肺纤维化（IPF）",
                 priority="secondary",
                 support_strength="weak",
                 rationale="若排除外源性暴露与 CTD，则列为重要备选。",
+                supporting_fact_ids=["CT1"],
                 supporting_specialties=["pulmonology"],
             ),
         ],
@@ -55,12 +81,35 @@ def _decision_core() -> MDDDecision:
                 expected_impact="辅助区分 fHP 与 IPF",
             )
         ],
-        cited_guideline_ids=[],
+        cited_guideline_ids=["chk-stage-1", "chk-concl-1"] if include_guidelines else [],
         narrative_report_md="",
     )
 
 
-def test_reporter_anti_drift_validator_catches_stage_missing_diagnosis_and_treatment() -> None:
+def _draft_args(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "opening_overview": "本次会诊围绕患者纤维化性间质性肺病方向展开多学科评估。",
+        "synthesis_lead": "多学科专家就当前初步诊断方向与下一步检查计划形成一致意见。",
+        "conclusion_narratives": [
+            "胸部 CT 提示上中肺马赛克衰减及气体陷闭倾向，当前临床与影像线索支持纤维化性过敏性肺炎（fHP），但尚不能排除外源性抗原未查明的情况。",
+            "若后续完善检查排除了外源性致敏暴露与结缔组织病相关因素，特发性肺纤维化（IPF）仍为重要待鉴别方向。",
+        ],
+        "specialty_narratives": {
+            "pulmonology": "呼吸科结合慢性气促与肺功能弥散减低，建议重点排查抗原暴露。",
+        },
+        "workup_narratives": [
+            "完善支气管肺泡灌洗液细胞分类以评估淋巴细胞比例，从而协助区分纤维化性过敏性肺炎与特发性肺纤维化。",
+        ],
+        "guideline_summaries": [
+            "界定了急性呼吸恶化与急性加重的临床及影像判定标准。",
+            "指出马赛克衰减与气体陷闭等影像特征对过敏性肺炎的提示意义。",
+        ],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_reporter_locked_skeleton_catches_slot_mismatch_polarity_flip_and_treatment() -> None:
     attempts = 0
     decision_core = _decision_core()
     op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
@@ -70,33 +119,24 @@ def test_reporter_anti_drift_validator_catches_stage_missing_diagnosis_and_treat
         attempts += 1
         assert info.function_tools == []
         if attempts == 1:
-            # 缺少 Stage 2 标示且遗漏次要观点
-            return ModelResponse(
-                parts=[
-                    TextPart(
-                        "### 会诊纪要\n\n本例主要考虑纤维化性过敏性肺炎，建议完善支气管肺泡灌洗液细胞分类检查以协助鉴别，其余各科观点已汇总。"
-                    )
+            # 遗漏第二条结论且缺参考指南
+            args = _draft_args(conclusion_narratives=["仅一条结论"], guideline_summaries=[])
+        elif attempts == 2:
+            # 把 primary 结论反转改写为“已排除”
+            args = _draft_args(
+                conclusion_narratives=[
+                    "结合现有资料，已排除纤维化性过敏性肺炎，不予考虑。",
+                    "需与特发性肺纤维化鉴别。",
                 ]
             )
-        if attempts == 2:
-            # 包含了 Stage 2 与全部诊断名，但越界给出药物治疗方案
-            return ModelResponse(
-                parts=[
-                    TextPart(
-                        "### 会诊纪要\n\n本次决策深度为 Stage 2。主要结论为纤维化性过敏性肺炎，次要观点待排特发性肺纤维化。建议完善支气管肺泡灌洗液细胞分类，并建议给予口服泼尼松抗炎治疗。"
-                    )
-                ]
+        elif attempts == 3:
+            # 越界给出药物治疗方案
+            args = _draft_args(
+                workup_narratives=["建议完善支气管肺泡灌洗液细胞分类，并建议给予口服泼尼松抗炎治疗。"]
             )
-        return ModelResponse(
-            parts=[
-                TextPart(
-                    "### ILD-MDD 会诊纪要\n\n"
-                    "**决策深度**：Stage 2（初步鉴别与下一步检查）。\n\n"
-                    "**主要结论**：纤维化性过敏性肺炎；**次要观点**：特发性肺纤维化。\n\n"
-                    "**下一步检查建议**：行支气管肺泡灌洗液细胞分类检查。"
-                )
-            ]
-        )
+        else:
+            args = _draft_args()
+        return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
 
     md = generate_narrative_report(
         decision_core,
@@ -104,55 +144,68 @@ def test_reporter_anti_drift_validator_catches_stage_missing_diagnosis_and_treat
         latest_opinions={"pulmonology": op},
         arbitration_rounds=[],
         merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
-        valid_chunk_ids=set(),
+        valid_chunk_ids={"chk-stage-1", "chk-concl-1"},
         model=FunctionModel(respond),
-        config=LLMParams(temperature=0.2),
+        config=LLMParams(temperature=0.2, max_retries=3),
     )
-    assert attempts == 3
-    assert "Stage 2" in md
-    assert "纤维化性过敏性肺炎" in md
-    assert "特发性肺纤维化" in md
+    assert attempts == 4
+    assert "**会诊决策深度**：Stage 2（初步鉴别与下一步检查）" in md
+    assert "1. **纤维化性过敏性肺炎（fHP）**（主要结论）：" in md
+    assert "2. **特发性肺纤维化（IPF）**（次要观点）：" in md
+    assert "* **呼吸科**：" in md
+    assert "1. **支气管肺泡灌洗液细胞分类**（针对性鉴别）：" in md
+    assert "* **《纤维化性间质性肺疾病急性加重：国际工作组报告》**：" in md
+    assert "* **《1-s2.0-S0012369221006863-main》**：" in md
 
 
-def test_reporter_accepts_paraphrased_lung_disease_and_acronym() -> None:
-    op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
-    core = _decision_core().model_copy(
-        update={
-            "conclusions": [
-                DiagnosticConclusion(
-                    diagnosis="纤维化性间质性肺病急性加重（AE-fILD），未证实亦未排除",
-                    priority="primary",
-                    support_strength="moderate",
-                    rationale="需排查感染或急性加重。",
-                    supporting_specialties=["pulmonology"],
-                )
-            ]
-        }
+def test_reporter_allows_non_exclusion_phrases_and_handles_stage1_empty_conclusions() -> None:
+    op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="核心基线缺失")
+    stage1_core = MDDDecision(
+        case_id="03",
+        ablation_mode="A",
+        final_stage=1,
+        stage_rationale="核心影像与肺功能资料缺失，暂不下达诊断。",
+        conclusions=[],
+        recommended_workups=[
+            RecommendedWorkup(
+                item="薄层胸部 HRCT",
+                priority="essential",
+                purpose="明确肺间质病变基本形态",
+                expected_impact="建立后续鉴别基础",
+            )
+        ],
+        cited_guideline_ids=[],
+        narrative_report_md="",
     )
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages, info
         return ModelResponse(
             parts=[
-                TextPart(
-                    "### ILD-MDD 会诊纪要\n\n"
-                    "**决策深度**：Stage 2（初步鉴别与下一步检查）。\n\n"
-                    "**主要待排观点**：纤维化性间质性肺疾病急性加重（AE-fILD）目前未证实亦未排除。"
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_draft_args(
+                        conclusion_narratives=[],
+                        workup_narratives=["当前无法排除间质性肺病变基础，尚不能排除急性肺部感染，需先完成薄层胸部 HRCT。"],
+                        guideline_summaries=[],
+                    ),
                 )
             ]
         )
 
     md = generate_narrative_report(
-        core,
+        stage1_core,
         initial_opinions={"pulmonology": op},
         latest_opinions={"pulmonology": op},
         arbitration_rounds=[],
-        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["急性气促"]),
+        merged_evidence=MergedEvidenceSummary(),
         valid_chunk_ids=set(),
         model=FunctionModel(respond),
         config=LLMParams(temperature=0.35),
     )
-    assert "AE-fILD" in md
+    assert "Stage 1" in md
+    assert "暂不下达诊断结论" in md
+    assert "1. **薄层胸部 HRCT**（最小必要）：" in md
 
 
 def test_clean_wrapped_markdown_repairs_broken_headings_words_and_tables() -> None:
@@ -182,7 +235,7 @@ def test_clean_wrapped_markdown_repairs_broken_headings_words_and_tables() -> No
 
 def test_reporter_rejects_placeholder_date_via_retry() -> None:
     op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
-    core = _decision_core()
+    core = _decision_core(include_guidelines=False)
     attempts = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -190,23 +243,13 @@ def test_reporter_rejects_placeholder_date_via_retry() -> None:
         attempts += 1
         del messages, info
         if attempts == 1:
-            return ModelResponse(
-                parts=[
-                    TextPart(
-                        "### ILD-MDD 会诊纪要\n\n"
-                        "**会诊日期**：202X年X月X日\n"
-                        "本次决策深度为 Stage 2，考虑纤维化性过敏性肺炎及特发性肺纤维化。"
-                    )
-                ]
+            args = _draft_args(
+                opening_overview="**会诊日期**：202X年X月X日，开展多学科会诊。",
+                guideline_summaries=[],
             )
-        return ModelResponse(
-            parts=[
-                TextPart(
-                    "### 间质性肺疾病多学科会诊纪要\n\n"
-                    "经多学科团队综合讨论，本次决策深度定位为 Stage 2，目前重点考虑纤维化性过敏性肺炎，同时需注意与特发性肺纤维化相鉴别，建议按计划完善支气管肺泡灌洗细胞分类检查。"
-                )
-            ]
-        )
+        else:
+            args = _draft_args(guideline_summaries=[])
+        return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
 
     md = generate_narrative_report(
         core,
@@ -220,6 +263,8 @@ def test_reporter_rejects_placeholder_date_via_retry() -> None:
     )
     assert attempts == 2
     assert "202X" not in md
+    assert "纤维化性过敏性肺炎（fHP）" in md
+    assert "特发性肺纤维化（IPF）" in md
 
 
 def test_save_mdd_outputs_writes_all_four_artifacts(tmp_path: Path) -> None:

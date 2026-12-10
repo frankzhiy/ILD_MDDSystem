@@ -155,6 +155,10 @@ class MergedEvidenceSummary(BaseModel):
         default_factory=list,
         description="跨学科核对后已确认的关键阳性与重要阴性发现摘要。",
     )
+    updated_conflicts: list[ConflictRecord] = Field(
+        default_factory=list,
+        description="结合全部复核答复后更新的全局分歧最新状态清单（已消解分歧保留并标 resolved=True）。",
+    )
 
 
 class DiagnosticConclusion(BaseModel):
@@ -171,6 +175,10 @@ class DiagnosticConclusion(BaseModel):
     )
     rationale: str = Field(
         description="用完整、平实的临床中文句子阐述支撑该结论的多学科依据。"
+    )
+    supporting_fact_ids: list[str] = Field(
+        default_factory=list,
+        description="支撑该诊断结论的跨专科客观事实编号或 CT 观察编号列表。",
     )
     supporting_specialties: list[Specialty] = Field(
         default_factory=list,
@@ -229,8 +237,10 @@ class GatingDecision(BaseModel):
     def _validate_stage_consistency(self) -> GatingDecision:
         has_primary = any(c.priority == "primary" for c in self.conclusions)
         if self.final_stage == 1:
-            if not self.recommended_workups:
-                raise ValueError("Stage 1 拒诊必须至少给出 1 项最小必要补查建议")
+            if not self.recommended_workups or not any(
+                w.priority == "essential" for w in self.recommended_workups
+            ):
+                raise ValueError("Stage 1 拒诊必须至少包含 1 项 essential 最小必要补查建议")
             if has_primary:
                 raise ValueError(
                     "Stage 1 拒诊不得包含 primary 主要诊断结论（仅允许空列表或 secondary 待排方向）"

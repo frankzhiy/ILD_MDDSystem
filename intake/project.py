@@ -26,9 +26,11 @@ def build_case_views(case_input: CaseInput, intake: IntakeRecord) -> CaseViews:
     radiology_view = RadiologyView(
         base_anchors=intake.base_anchors,
         hrct_dicom_path=case_input.hrct_dicom_path,
+        prior_imaging_facts=list(intake.prior_imaging_facts),
     )
     pulmonology_view = PulmonologyView(
         base_anchors=intake.base_anchors,
+        prior_imaging_facts=list(intake.prior_imaging_facts),
         pulmonology_facts=list(intake.pulmonology_facts),
         shared_clinical_facts=list(intake.shared_clinical_facts),
     )

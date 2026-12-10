@@ -15,10 +15,12 @@ from pydantic_ai.models import Model
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRagDeps,
+    collect_opinion_fact_ids,
     infer_population_group,
     resolve_effective_max_steps,
     resolve_specialist_model,
-    validate_chunk_ids,
+    validate_fact_ids,
+    validate_guideline_citation_items,
 )
 from configs.llm_config import LLMConfig, LLMParams
 from schemas.mdd_state import (
@@ -132,6 +134,31 @@ def _register_chair_rag_tool(agent: Agent[SpecialistRagDeps, Any]) -> None:
         return result.format_for_agent()
 
 
+def _validate_active_specialties(
+    specialties: Sequence[str],
+    active_set: set[str],
+    *,
+    field_label: str,
+) -> None:
+    inactive = sorted(set(specialties) - active_set)
+    if inactive:
+        raise ModelRetry(
+            f"{field_label}包含本次未参会专科 {inactive}（当前参会专科：{sorted(active_set)}），"
+            "请仅引用实际参会专科。"
+        )
+
+
+def _collect_board_fact_ids(state: SharedMDDState) -> set[str]:
+    """汇总共享状态板上各参会专科已引用的全部合法事实与 CT 观察编号。"""
+    fact_ids: set[str] = set()
+    for opinion in state.latest_opinions.values():
+        fact_ids.update(collect_opinion_fact_ids(opinion))
+    for rnd in state.arbitration_rounds:
+        for resp in rnd.responses:
+            fact_ids.update(resp.supporting_fact_ids)
+    return fact_ids
+
+
 def _serialize_opinions(state: SharedMDDState) -> dict[str, Any]:
     return {
         specialty: opinion.model_dump()
@@ -189,6 +216,17 @@ def run_chair_arbitration(
                 raise ModelRetry(
                     "当前病例缺失本次胸部 HRCT 影像，禁止向影像科派发影像复核请求。"
                 )
+            _validate_active_specialties(
+                query.source_specialties,
+                active_set,
+                field_label=f"核查请求 {query.query_id} 的 source_specialties ",
+            )
+        for conflict in plan.conflicts:
+            _validate_active_specialties(
+                conflict.involved_specialties,
+                active_set,
+                field_label=f"分歧 {conflict.topic!r} 的 involved_specialties ",
+            )
         return plan
 
     board_payload = {
@@ -234,6 +272,8 @@ def run_evidence_merge(
     """在共享板层全局合并各科结构化证据，核销假缺失并锁定真缺失。"""
     resolved_model, params = resolve_specialist_model("chair", model, config)
     effective_max_steps = resolve_effective_max_steps("chair", params, max_steps)
+    active_set = set(state.active_specialties)
+    prior_conflict_count = len(state.conflicts)
 
     agent: Agent[None, MergedEvidenceSummary] = Agent(
         model=resolved_model,
@@ -241,6 +281,33 @@ def run_evidence_merge(
         system_prompt=_load_chair_prompt("evidence_merge.md"),
         retries=params.max_retries,
     )
+
+    @agent.output_validator
+    def _validate_merged(merged: MergedEvidenceSummary) -> MergedEvidenceSummary:
+        for fg in merged.resolved_false_gaps:
+            _validate_active_specialties(
+                [fg.original_specialty, fg.resolved_by_specialty],
+                active_set,
+                field_label=f"假缺失核销 {fg.item!r} ",
+            )
+        for gap in (*merged.pending_gaps, *merged.true_gaps):
+            _validate_active_specialties(
+                gap.source_specialties,
+                active_set,
+                field_label=f"证据缺口 {gap.item!r} 的 source_specialties ",
+            )
+        for conflict in merged.updated_conflicts:
+            _validate_active_specialties(
+                conflict.involved_specialties,
+                active_set,
+                field_label=f"分歧 {conflict.topic!r} 的 involved_specialties ",
+            )
+        if prior_conflict_count > 0 and len(merged.updated_conflicts) < prior_conflict_count:
+            raise ModelRetry(
+                f"合并前共有 {prior_conflict_count} 条跨科分歧记录，"
+                "updated_conflicts 必须保留全部既有分歧并更新其最新消解状态（已消解请标 resolved=true 并写明依据，不得直接删除）。"
+            )
+        return merged
 
     merge_payload = {
         "case_id": state.case_id,
@@ -275,6 +342,8 @@ def run_baseline_gating(
 
     resolved_model, params = resolve_specialist_model("chair", model, config)
     effective_max_steps = resolve_effective_max_steps("chair", params, max_steps)
+    active_set = set(state.active_specialties)
+    board_fact_ids = _collect_board_fact_ids(state)
 
     agent: Agent[SpecialistRagDeps, GatingDecision] = Agent(
         model=resolved_model,
@@ -286,27 +355,35 @@ def run_baseline_gating(
     _register_chair_rag_tool(agent)
 
     @agent.output_validator
-    def _validate_citations(
+    def _validate_decision(
         ctx: RunContext[SpecialistRagDeps],
         decision: GatingDecision,
     ) -> GatingDecision:
-        referenced_ids = (
-            [c.chunk_id for c in decision.stage_cited_guidelines]
-            + [
-                c.chunk_id
-                for item in decision.conclusions
-                for c in item.cited_guidelines
-            ]
-            + [
-                c.chunk_id
-                for workup in decision.recommended_workups
-                for c in workup.cited_guidelines
-            ]
+        all_citations = (
+            list(decision.stage_cited_guidelines)
+            + [c for item in decision.conclusions for c in item.cited_guidelines]
+            + [c for workup in decision.recommended_workups for c in workup.cited_guidelines]
         )
-        validate_chunk_ids(
-            referenced_ids,
+        validate_guideline_citation_items(
+            all_citations,
             [*prior_retrieval_traces, *ctx.deps.retrieval_trace],
         )
+        for item in decision.conclusions:
+            _validate_active_specialties(
+                item.supporting_specialties,
+                active_set,
+                field_label=f"诊断结论 {item.diagnosis!r} 的 supporting_specialties ",
+            )
+            validate_fact_ids(
+                item.supporting_fact_ids,
+                board_fact_ids,
+                context_label="共享状态板",
+            )
+            if board_fact_ids and not item.supporting_fact_ids:
+                raise ModelRetry(
+                    f"诊断结论 {item.diagnosis!r} 缺少结构化证据溯源（supporting_fact_ids 不能为空）。"
+                    f"请从共享状态板已有事实或 CT 观察编号中选择支撑依据: {sorted(board_fact_ids)}。"
+                )
         return decision
 
     gating_payload = {

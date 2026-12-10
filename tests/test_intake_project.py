@@ -66,6 +66,14 @@ def test_pathology_conditional_activation() -> None:
 
 
 def test_strict_view_isolation_and_case_id_mismatch() -> None:
+    prior_imaging = [
+        ClinicalFact(
+            fact_id="I1",
+            content="2023-05 外院胸部CT：双下肺胸膜下网格影，未见磨玻璃影及胸腔积液",
+            polarity="positive",
+            source_quote="2023-05 外院胸部CT示双下肺胸膜下网格影，未见磨玻璃影及胸腔积液",
+        )
+    ]
     reported = [
         ClinicalFact(
             fact_id="H1",
@@ -74,10 +82,12 @@ def test_strict_view_isolation_and_case_id_mismatch() -> None:
             source_quote="符合肉芽肿性炎",
         )
     ]
-    intake = make_intake(pathology_facts=reported)
+    intake = make_intake(prior_imaging_facts=prior_imaging, pathology_facts=reported)
     views = build_case_views(CaseInput(case_id="case_16", raw_text="..."), intake)
 
-    # 各袋只进入对应视图，共享袋只进入呼吸与风湿
+    # 既往历史影像仅投影至影像与呼吸视图；其余各袋严格隔离
+    assert [f.fact_id for f in views.radiology_view.prior_imaging_facts] == ["I1"]
+    assert [f.fact_id for f in views.pulmonology_view.prior_imaging_facts] == ["I1"]
     assert [f.fact_id for f in views.pulmonology_view.pulmonology_facts] == ["P1"]
     assert [f.fact_id for f in views.pulmonology_view.shared_clinical_facts] == ["S1"]
     assert [f.fact_id for f in views.rheumatology_view.rheumatology_facts] == ["R1", "R2"]
@@ -86,8 +96,10 @@ def test_strict_view_isolation_and_case_id_mismatch() -> None:
     assert not hasattr(views.radiology_view.base_anchors, "smoking_history")
     assert not hasattr(views.radiology_view, "pulmonology_facts")
     assert not hasattr(views.radiology_view, "rheumatology_facts")
+    assert not hasattr(views.rheumatology_view, "prior_imaging_facts")
     assert views.pathology_view is not None
     assert not hasattr(views.pathology_view, "shared_clinical_facts")
+    assert not hasattr(views.pathology_view, "prior_imaging_facts")
     for view in (
         views.radiology_view,
         views.pulmonology_view,

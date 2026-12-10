@@ -49,6 +49,7 @@ def test_agent_exposes_intake_schema_and_prompt() -> None:
     assert len(calls) == 1
     assert "提取客观医学事实" in calls[0]["system_prompt"]
     output_tool = calls[0]["output_tools"][0]
+    assert "prior_imaging_facts" in output_tool.parameters_json_schema["properties"]
     assert "pulmonology_facts" in output_tool.parameters_json_schema["properties"]
 
 

@@ -570,3 +570,81 @@ def test_pulmonology_recheck_isolation_prior_citations_and_retry() -> None:
     assert recheck_res.result.responses[0].status == "not_recorded"
     assert recheck_res.result.updated_opinion.case_id == "case_16"
     assert recheck_res.result.updated_opinion.specialty == "pulmonology"
+
+
+def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
+    # 1) 真实 chunk_id 但 document_name 张冠李戴触发 ModelRetry
+    doc_attempts = 0
+
+    def respond_bad_doc(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal doc_attempts
+        doc_attempts += 1
+        has_tool_return = any(
+            isinstance(part, ToolReturnPart)
+            for msg in messages
+            for part in getattr(msg, "parts", [])
+        )
+        if not has_tool_return:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="search_guidelines",
+                        args={"query": "HP BALF", "disease_domains": ["过敏性肺炎"]},
+                    )
+                ]
+            )
+        if doc_attempts == 2:
+            bad_doc = _opinion_payload(chunk_id="chk-hp-01")
+            bad_doc["cited_guidelines"][0]["document_name"] = "wrong_guideline.pdf"
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(chunk_id="chk-hp-01"),
+                )
+            ]
+        )
+
+    res_doc = run_pulmonology_review(
+        "case_16",
+        _sample_pulmonology_view(),
+        model=FunctionModel(respond_bad_doc),
+        config=LLMParams(max_steps=6),
+        retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
+    )
+    assert doc_attempts == 3
+    assert res_doc.opinion.cited_guidelines[0].document_name == "056_1-s2.0-S0012369221006863-main.pdf"
+
+    # 2) 编造不存在的 fact_id 触发 ModelRetry
+    fact_attempts = 0
+
+    def respond_bad_fact(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal fact_attempts
+        fact_attempts += 1
+        if fact_attempts == 1:
+            bad_fact = _opinion_payload(include_citation=False)
+            bad_fact["reasoning_chain"][0]["supporting_fact_ids"] = ["P99"]
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=bad_fact)]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(include_citation=False),
+                )
+            ]
+        )
+
+    res_fact = run_pulmonology_review(
+        "case_16",
+        _sample_pulmonology_view(),
+        model=FunctionModel(respond_bad_fact),
+        config=LLMParams(max_steps=6),
+        retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
+    )
+    assert fact_attempts == 2
+    assert res_fact.opinion.reasoning_chain[0].supporting_fact_ids == ["P1"]

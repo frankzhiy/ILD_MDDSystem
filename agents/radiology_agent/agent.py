@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol, get_args
@@ -30,7 +31,7 @@ from agents.specialist_runtime import (
 )
 from configs.ct_reader_config import CTReaderConfig
 from configs.llm_config import LLMConfig, LLMParams
-from schemas.case_views import RadiologyView
+from schemas.case_views import ClinicalFact, RadiologyView
 from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_reader.cache import CTObservationRecord
@@ -87,6 +88,7 @@ class RadiologyDeps(SpecialistRagDeps):
 
     ct_session: CTReaderSession | None = None
     ct_trace: list[CTObservationRecord] = field(default_factory=list)
+    prior_imaging_facts: list[ClinicalFact] = field(default_factory=list)
     max_ct_probes: int = 3
     ct_probe_count: int = 0
     on_progress: Callable[[str], None] | None = None
@@ -132,19 +134,22 @@ def build_system_prompt(
 def _validate_ct_ids(
     referenced_ids: Sequence[str],
     ct_trace: Sequence[CTObservationRecord],
+    prior_imaging_facts: Sequence[ClinicalFact] = (),
 ) -> None:
-    """校验所有观察引用仅来自真实产生过的 CT* 观察编号。"""
-    valid_obs_ids = {record.obs_id for record in ct_trace}
-    unknown_ids = sorted(set(referenced_ids) - valid_obs_ids)
+    """校验所有事实引用仅来自真实产生过的 CT* 观察编号或既往历史影像事实编号。"""
+    valid_ids = {record.obs_id for record in ct_trace} | {
+        fact.fact_id for fact in prior_imaging_facts
+    }
+    unknown_ids = sorted(set(referenced_ids) - valid_ids)
     if unknown_ids:
-        if not valid_obs_ids:
+        if not valid_ids:
             raise ModelRetry(
-                f"当前未提供任何胸部 CT 影像，不存在可引用的观察编号: {unknown_ids}。"
+                f"当前未提供任何胸部 CT 影像或既往历史影像记录，不存在可引用的事实编号: {unknown_ids}。"
                 "请清空 supporting_fact_ids。"
             )
         raise ModelRetry(
-            f"存在未产生过的 CT 观察编号: {unknown_ids}。"
-            f"仅允许引用真实返回过的观察编号: {sorted(valid_obs_ids)}。"
+            f"存在未产生过的影像事实编号: {unknown_ids}。"
+            f"仅允许引用真实返回过的 CT 观察编号或既往历史影像事实编号: {sorted(valid_ids)}。"
         )
 
 
@@ -163,9 +168,10 @@ def _opinion_ct_ids(opinion: SpecialistOpinion) -> list[str]:
 def _validate_ct_citations(
     output: SpecialistOpinion,
     ct_trace: Sequence[CTObservationRecord],
+    prior_imaging_facts: Sequence[ClinicalFact] = (),
 ) -> SpecialistOpinion:
-    """校验初评意见所有 supporting_fact_ids 仅引用真实 CT* 观察编号。"""
-    _validate_ct_ids(_opinion_ct_ids(output), ct_trace)
+    """校验初评意见所有 supporting_fact_ids 仅引用真实 CT* 观察编号或 I* 既往历史影像编号。"""
+    _validate_ct_ids(_opinion_ct_ids(output), ct_trace, prior_imaging_facts)
     return output
 
 
@@ -250,7 +256,9 @@ def _build_agent(
         output: SpecialistOpinion,
     ) -> SpecialistOpinion:
         validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
-        return _validate_ct_citations(validated, ctx.deps.ct_trace)
+        return _validate_ct_citations(
+            validated, ctx.deps.ct_trace, ctx.deps.prior_imaging_facts
+        )
 
     return agent
 
@@ -284,10 +292,43 @@ def _build_recheck_agent(
         all_ct_ids = [
             fid for resp in validated.responses for fid in resp.supporting_fact_ids
         ] + _opinion_ct_ids(validated.updated_opinion)
-        _validate_ct_ids(all_ct_ids, [*prior_ct_trace, *ctx.deps.ct_trace])
+        _validate_ct_ids(
+            all_ct_ids,
+            [*prior_ct_trace, *ctx.deps.ct_trace],
+            ctx.deps.prior_imaging_facts,
+        )
+        if has_ct and ctx.deps.max_ct_probes > 0:
+            new_ct_ids = {rec.obs_id for rec in ctx.deps.ct_trace}
+            prior_img_ids = {fact.fact_id for fact in ctx.deps.prior_imaging_facts}
+            for resp in validated.responses:
+                if resp.status not in ("confirmed", "excluded"):
+                    continue
+                if not resp.supporting_fact_ids:
+                    raise ModelRetry(
+                        f"核查请求 {resp.query_id} 给出 {resp.status!r} 结论时，"
+                        "必须提供支撑依据编号；若未调用工具核查本次 CT 或受条件限制无法判读，"
+                        "请先调用 inspect_ct 核实或改判为 limited_by_exam / not_recorded。"
+                    )
+                refs = set(resp.supporting_fact_ids)
+                purely_prior_imaging = refs.issubset(prior_img_ids)
+                if not purely_prior_imaging and not (refs & new_ct_ids):
+                    raise ModelRetry(
+                        f"核查请求 {resp.query_id} 涉及本次胸部 CT 判读并给出 {resp.status!r} 结论，"
+                        "但仅引用了初评旧观察而未调用 inspect_ct 进行 Pass 2 定向看片。"
+                        "请先调用 inspect_ct 核查目标征象并引用本轮新产生的 CT 观察编号；"
+                        "若因扫描条件受限无法判断，请改判为 limited_by_exam。"
+                    )
         return validated
 
     return agent
+
+
+def _format_prior_imaging(view: RadiologyView) -> str:
+    """格式化带时间的既往历史影像文字记录（若无可比文字则显式说明）。"""
+    if not view.prior_imaging_facts:
+        return "prior_imaging_facts: 未提供既往历史影像文字记录"
+    payload = [fact.model_dump() for fact in view.prior_imaging_facts]
+    return "prior_imaging_facts:\n" + json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def _build_user_prompt(
@@ -297,10 +338,12 @@ def _build_user_prompt(
     overview: CTObservationRecord | None,
 ) -> str:
     anchors_json = view.base_anchors.model_dump_json(indent=2)
+    prior_block = _format_prior_imaging(view)
     if overview is None:
         return (
             f"case_id: {case_id}\n\n"
             f"base_anchors:\n{anchors_json}\n\n"
+            f"{prior_block}\n\n"
             "chest_hrct: 未提供本次胸部 HRCT 影像（hrct_dicom_path 为空）。"
         )
 
@@ -310,6 +353,7 @@ def _build_user_prompt(
     return (
         f"case_id: {case_id}\n\n"
         f"base_anchors:\n{anchors_json}\n\n"
+        f"{prior_block}\n\n"
         "scan_metadata:\n"
         f"- 序列类型: {series.label}\n"
         f"- 层厚: {thickness}\n"
@@ -378,6 +422,7 @@ def run_radiology_review(
             population_group=population_group,
             ct_session=active_ct,
             ct_trace=ct_trace,
+            prior_imaging_facts=list(view.prior_imaging_facts),
             max_ct_probes=max_ct_probes,
             on_progress=on_progress,
         )
@@ -423,9 +468,11 @@ def _build_recheck_user_prompt(
             f"- 重建核: {kernel}"
         )
     obs_block = "\n\n".join(f"[{rec.obs_id}]\n{rec.text}" for rec in prior_ct_trace)
+    prior_block = _format_prior_imaging(view)
     return (
         f"case_id: {case_id}\n\n"
         f"base_anchors:\n{anchors_json}\n\n"
+        f"{prior_block}\n\n"
         f"{scan_block}\n\n"
         f"prior_ct_observations:\n{obs_block}\n\n"
         f"prior_radiology_opinion:\n{prior_opinion.model_dump_json(indent=2)}\n\n"
@@ -479,6 +526,7 @@ def run_radiology_recheck(
             population_group=population_group,
             ct_session=ct_session,
             ct_trace=[],
+            prior_imaging_facts=list(view.prior_imaging_facts),
             max_ct_probes=max_ct_probes,
             on_progress=on_progress,
         )

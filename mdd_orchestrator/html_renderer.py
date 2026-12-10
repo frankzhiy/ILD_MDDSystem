@@ -173,6 +173,50 @@ def _build_chunk_lookup(trace: MDDTrace) -> dict[str, RetrievedChunk]:
     return lookup
 
 
+def _build_fact_lookup(trace: MDDTrace) -> dict[str, str]:
+    """汇总本例全部临床客观事实（CaseViews）与 CT 视觉观察（CT*）原文映射。"""
+    lookup: dict[str, str] = {}
+    views = trace.case_views
+    fact_lists = [
+        views.radiology_view.prior_imaging_facts,
+        views.pulmonology_view.prior_imaging_facts,
+        views.pulmonology_view.pulmonology_facts,
+        views.pulmonology_view.shared_clinical_facts,
+        views.rheumatology_view.rheumatology_facts,
+        views.rheumatology_view.shared_clinical_facts,
+    ]
+    if views.pathology_view is not None:
+        fact_lists.append(views.pathology_view.pathology_facts)
+    for facts in fact_lists:
+        for fact in facts:
+            lookup.setdefault(fact.fact_id, fact.content)
+    for obs in trace.raw_ct_observations:
+        lookup.setdefault(obs.obs_id, obs.text)
+    return lookup
+
+
+def _render_fact_refs(
+    fact_ids: Sequence[str],
+    fact_lookup: dict[str, str],
+) -> str:
+    if not fact_ids:
+        return '<span class="muted">无</span>'
+    items: list[str] = []
+    for fid in fact_ids:
+        detail = fact_lookup.get(fid)
+        if detail is not None:
+            preview = detail if len(detail) <= 120 else detail[:117] + "…"
+            items.append(
+                "<details class=\"cite-item\">"
+                f"<summary><span class=\"code-pill\">{_esc(fid)}</span> {_esc(preview)}</summary>"
+                f"<pre class=\"cite-raw\">{_esc(detail)}</pre>"
+                "</details>"
+            )
+        else:
+            items.append(f'<span class="code-pill">{_esc(fid)}</span>')
+    return "\n".join(items)
+
+
 def _render_citations(
     citations: Sequence[GuidelineCitation],
     chunk_lookup: dict[str, RetrievedChunk],
@@ -209,6 +253,7 @@ def _render_citations(
 def _render_conclusion_card(
     item: DiagnosticConclusion,
     chunk_lookup: dict[str, RetrievedChunk],
+    fact_lookup: dict[str, str],
 ) -> str:
     is_primary = item.priority == "primary"
     priority_label = "主要结论" if is_primary else "次要观点 / 待排方向"
@@ -216,6 +261,13 @@ def _render_conclusion_card(
     card_cls = "card conclusion-primary" if is_primary else "card conclusion-secondary"
     strength_label = _STRENGTH_LABELS.get(item.support_strength, item.support_strength)
     specs = "、".join(_SPECIALTY_LABELS.get(s, s) for s in item.supporting_specialties) or "多学科综合"
+
+    facts_html = ""
+    if item.supporting_fact_ids:
+        facts_html = (
+            '<div class="subblock"><strong>支撑客观事实与影像编号：</strong>'
+            f'{_render_fact_refs(item.supporting_fact_ids, fact_lookup)}</div>'
+        )
 
     limits_html = ""
     if item.limiting_points:
@@ -231,6 +283,7 @@ def _render_conclusion_card(
         "</div>"
         f'<h4>{_esc(item.diagnosis)}</h4>'
         f'<p>{_esc(item.rationale)}</p>'
+        f"{facts_html}"
         f"{limits_html}"
         '<div class="subblock"><strong>依据指南：</strong>'
         f'{_render_citations(item.cited_guidelines, chunk_lookup)}</div>'
@@ -345,9 +398,10 @@ def render_mdd_html(trace: MDDTrace) -> str:
     decision = trace.decision
     stage_title, stage_cls, stage_desc = _STAGE_LABELS[decision.final_stage]
     chunk_lookup = _build_chunk_lookup(trace)
+    fact_lookup = _build_fact_lookup(trace)
 
     conclusions_html = (
-        "".join(_render_conclusion_card(c, chunk_lookup) for c in decision.conclusions)
+        "".join(_render_conclusion_card(c, chunk_lookup, fact_lookup) for c in decision.conclusions)
         if decision.conclusions
         else '<p class="muted">当前决策深度下未确立候选诊断结论，请优先完成下方最小必要补查。</p>'
     )

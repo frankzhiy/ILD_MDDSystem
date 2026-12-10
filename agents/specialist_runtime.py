@@ -16,7 +16,7 @@ from pydantic_ai.models import Model
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
 from llm.client import create_model
 from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
-from schemas.specialist_opinion import SpecialistOpinion, Specialty
+from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ragflow.retrieve import (
     DiagnosticClinicalStage,
     DiseaseDomain,
@@ -24,6 +24,7 @@ from tools.ragflow.retrieve import (
     RagFlowRetriever,
     RetrievalFilter,
     RetrievalResult,
+    RetrievedChunk,
     SpecialScenario,
 )
 
@@ -135,13 +136,21 @@ def execute_guideline_search(
     return result.format_for_agent()
 
 
+def collect_valid_chunks_by_id(
+    retrieval_traces: Sequence[RetrievalResult],
+) -> dict[str, RetrievedChunk]:
+    """汇总检索留痕中出现过的所有真实指南片段映射（chunk_id -> RetrievedChunk）。"""
+    chunks_by_id: dict[str, RetrievedChunk] = {}
+    for result in retrieval_traces:
+        for chunk in result.chunks:
+            if chunk.chunk_id and chunk.chunk_id not in chunks_by_id:
+                chunks_by_id[chunk.chunk_id] = chunk
+    return chunks_by_id
+
+
 def collect_valid_chunk_ids(retrieval_traces: Sequence[RetrievalResult]) -> set[str]:
     """汇总检索留痕中出现过的所有真实指南片段编号。"""
-    return {
-        chunk.chunk_id
-        for result in retrieval_traces
-        for chunk in result.chunks
-    }
+    return set(collect_valid_chunks_by_id(retrieval_traces))
 
 
 def validate_chunk_ids(
@@ -158,15 +167,72 @@ def validate_chunk_ids(
         )
 
 
+def validate_guideline_citation_items(
+    citations: Sequence[GuidelineCitation],
+    retrieval_traces: Sequence[RetrievalResult],
+) -> None:
+    """校验结构化指南引用的 chunk_id 真实存在且 document_name 与召回原文一致。"""
+    chunks_by_id = collect_valid_chunks_by_id(retrieval_traces)
+    unknown_ids = sorted({c.chunk_id for c in citations} - set(chunks_by_id))
+    if unknown_ids:
+        raise ModelRetry(
+            f"存在未实际检索返回过的 chunk_id: {unknown_ids}。"
+            "仅允许引用真实返回过的指南片段；若未检索到，请清空对应引用。"
+        )
+    mismatches = [
+        f"{c.chunk_id}: 填写为 {c.document_name!r}，实际应为 {chunks_by_id[c.chunk_id].document_name!r}"
+        for c in citations
+        if c.document_name.strip() != chunks_by_id[c.chunk_id].document_name
+    ]
+    if mismatches:
+        raise ModelRetry(
+            "指南引用存在 chunk_id 与 document_name 不一致（禁止张冠李戴）："
+            + "；".join(mismatches)
+        )
+
+
+def collect_opinion_fact_ids(opinion: SpecialistOpinion) -> list[str]:
+    """提取专科意见中推理链与候选鉴别诊断引用的全部事实编号。"""
+    return [
+        fid
+        for item in opinion.reasoning_chain
+        for fid in item.supporting_fact_ids
+    ] + [
+        fid
+        for candidate in opinion.differential_diagnoses
+        for fid in candidate.supporting_fact_ids
+    ]
+
+
+def validate_fact_ids(
+    referenced_ids: Sequence[str],
+    valid_fact_ids: Sequence[str] | set[str],
+    *,
+    context_label: str = "当前专科视图",
+) -> None:
+    """校验所有 supporting_fact_ids 仅来自真实存在的事实或观察编号。"""
+    valid_set = set(valid_fact_ids)
+    unknown_ids = sorted(set(referenced_ids) - valid_set)
+    if unknown_ids:
+        if not valid_set:
+            raise ModelRetry(
+                f"{context_label}中不存在任何可引用的客观事实编号，禁止引用: {unknown_ids}。"
+                "请清空 supporting_fact_ids。"
+            )
+        raise ModelRetry(
+            f"{context_label}中存在未提供的客观事实编号: {unknown_ids}。"
+            f"仅允许引用真实存在的事实编号: {sorted(valid_set)}。"
+        )
+
+
 def validate_guideline_citations(
     output: SpecialistOpinion,
     retrieval_trace: Sequence[RetrievalResult],
 ) -> SpecialistOpinion:
-    """校验输出引用的所有 chunk_id 均来自本轮真实指南召回，否则触发重试。"""
-    referenced_ids = [c.chunk_id for c in output.cited_guidelines] + [
-        cid for item in output.reasoning_chain for cid in item.cited_chunk_ids
-    ]
-    validate_chunk_ids(referenced_ids, retrieval_trace)
+    """校验输出引用的所有 chunk_id 真实可溯源且文件名一致，否则触发重试。"""
+    validate_guideline_citation_items(output.cited_guidelines, retrieval_trace)
+    chain_ids = [cid for item in output.reasoning_chain for cid in item.cited_chunk_ids]
+    validate_chunk_ids(chain_ids, retrieval_trace)
     return output
 
 
@@ -190,16 +256,18 @@ def validate_recheck_output(
             f"存在未派发过的核查请求编号 {unexpected_ids}，请仅使用本次下发的请求编号。"
         )
 
-    referenced_ids = (
-        [cid for resp in result.responses for cid in resp.cited_chunk_ids]
-        + [c.chunk_id for c in result.updated_opinion.cited_guidelines]
-        + [
-            cid
-            for item in result.updated_opinion.reasoning_chain
-            for cid in item.cited_chunk_ids
-        ]
+    validate_guideline_citation_items(
+        result.updated_opinion.cited_guidelines,
+        retrieval_traces,
     )
-    validate_chunk_ids(referenced_ids, retrieval_traces)
+    referenced_chunk_ids = [
+        cid for resp in result.responses for cid in resp.cited_chunk_ids
+    ] + [
+        cid
+        for item in result.updated_opinion.reasoning_chain
+        for cid in item.cited_chunk_ids
+    ]
+    validate_chunk_ids(referenced_chunk_ids, retrieval_traces)
     return result
 
 
@@ -248,6 +316,7 @@ def run_clinical_recheck_session(
     queries: Sequence[TargetedQuery],
     system_prompt: str,
     register_tools: Callable[[Agent[SpecialistRagDeps, SpecialistRecheckResult]], None],
+    valid_fact_ids: Sequence[str] | None = None,
     prior_retrieval_trace: Sequence[RetrievalResult] = (),
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
@@ -269,16 +338,24 @@ def run_clinical_recheck_session(
     )
     register_tools(agent)
 
+    fact_id_pool = list(valid_fact_ids) if valid_fact_ids is not None else None
+
     @agent.output_validator
     def _validate_outputs(
         ctx: RunContext[SpecialistRagDeps],
         output: SpecialistRecheckResult,
     ) -> SpecialistRecheckResult:
-        return validate_recheck_output(
+        validated = validate_recheck_output(
             output,
             expected_queries=queries,
             retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
         )
+        if fact_id_pool is not None:
+            all_fact_ids = [
+                fid for resp in validated.responses for fid in resp.supporting_fact_ids
+            ] + collect_opinion_fact_ids(validated.updated_opinion)
+            validate_fact_ids(all_fact_ids, fact_id_pool)
+        return validated
 
     user_prompt = (
         f"case_id: {case_id}\n\n"

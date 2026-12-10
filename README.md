@@ -10,11 +10,11 @@
 | :--- | :--- | :--- |
 | ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion`、`SharedMDDState`、`MDDDecision`、`MDDTrace` |
 | ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`、`ragflow.yaml`、`ct_reader.yaml` 校验与 `llm/client.py` 唯一构建入口 |
-| ✅ 已完成 | Intake（`intake/`） | 5 袋客观事实抽取、确定性视角隔离投影、磁盘缓存与 CLI |
+| ✅ 已完成 | Intake（`intake/`） | 6 袋客观事实抽取、确定性视角隔离投影、磁盘缓存与 CLI |
 | ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）与 `ragflow/`（三层护栏指南检索与 CLI） |
-| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像、呼吸、风湿、病理（条件激活）独立初评、受控解封复核、共用运行时与静态团队规约 |
+| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像、呼吸、风湿、病理（条件激活）独立初评、受控解封复核、全科 `fact_id` 与指南文件名一致性强校验、影像 Pass 2 定向追问约束及静态团队规约 |
 | ✅ 已完成 | 影像交互演示（`agents/radiology_agent/demo.py`） | 面向医生现场核对的交互式影像评估与追问演示脚本 |
-| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并、双层输出（`decision.json` + `report.md`）、离线交互报告 `report.html`、全链路 `trace.json` 与实验 CLI |
+| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并（同步收口分歧状态）、结论事实溯源与参会白名单校验、骨架锁定型叙述报告（`decision.json` + `report.md`）、离线交互报告 `report.html`、全链路 `trace.json` 与实验 CLI |
 | ⏳ 待开发 | 科研机制 B / C（`mdd_orchestrator/`） | 机制 B（跨学科证伪）与机制 C（最小充分证据门控）按乐高式插拔接口接入，完善 `A+B` / `A+C` / `A+B+C` 消融对照 |
 
 ---
@@ -71,7 +71,7 @@ ILD_MDDSystem/
 ├── configs/                     # LLM、RAGFlow 与 ct_reader 参数配置与加载校验
 ├── schemas/                     # 全局共享 Pydantic 契约（case_views、specialist_opinion、mdd_state、mdd_decision）
 ├── llm/                         # pydantic-ai 模型客户端唯一构建入口（client.py）
-├── intake/                      # 5 袋客观事实抽取（extract）、视图投影（project）、缓存与 CLI
+├── intake/                      # 6 袋客观事实抽取（extract）、视图投影（project）、缓存与 CLI
 ├── agents/                      # 专科 Agent 与共用运行时
 │   ├── shared_mental_model.md   # 全队唯一静态团队规约
 │   ├── specialist_runtime.py    # 专科共用工具循环、人群护栏与引用校验原语（初评与受控解封复核）
@@ -82,7 +82,7 @@ ILD_MDDSystem/
 ├── mdd_orchestrator/            # 团队级 LangGraph 确定性编排层（强基线 A 已落地，B/C 待插拔接入）
 │   ├── chair.py                 # 专科中立主持人（仲裁、全局证据合并与基线裁决）
 │   ├── workflow.py              # 6 节点 LangGraph StateGraph 与消融模式路由
-│   ├── reporter.py              # 防漂移叙述纪要生成与 outputs/mdd/ 落盘
+│   ├── reporter.py              # 骨架锁定 + 逐段润色防漂移叙述纪要生成与 outputs/mdd/ 落盘
 │   ├── html_renderer.py         # 离线交互产物报告渲染（支持盲评视图 / 科研审计视图）
 │   ├── cli.py                   # 实验运行与消融参数 CLI
 │   └── prompts/                 # 仲裁、证据合并、基线裁决、指南检索与纪要撰写提示词

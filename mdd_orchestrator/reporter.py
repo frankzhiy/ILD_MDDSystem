@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 
+from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.models import Model
 
@@ -16,8 +17,10 @@ from mdd_orchestrator.html_renderer import render_mdd_html
 from schemas.mdd_decision import MDDDecision, MDDTrace
 from schemas.mdd_state import (
     ArbitrationRoundRecord,
+    ConclusionPriority,
     DiagnosticConclusion,
     MergedEvidenceSummary,
+    WorkupPriority,
 )
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
 
@@ -38,6 +41,61 @@ _HEADING_PREFIX_ONLY_RE = re.compile(r"^#{1,6}(?:\s+[一二三四五六七八九
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.、)])\s+")
 _HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 _BARE_MARKER_RE = re.compile(r"^(?:#{1,6}|\*{1,2}|[-*+]|\d+\.)$")
+_PRONOUN_EXCLUDE_RE = re.compile(
+    r"(?<![不未尚无非难需待可])(?:已|已经|明确|基本|予以|完全|最终)?排除(?:了)?"
+    r"(?:该诊断|此诊断|该结论|本诊断|上述诊断|该方向)"
+)
+
+_SPECIALTY_LABELS: dict[Specialty, str] = {
+    "radiology": "影像科",
+    "pulmonology": "呼吸科",
+    "rheumatology": "风湿免疫科",
+    "pathology": "病理科",
+}
+
+_STAGE_SHORT_LABELS: dict[int, str] = {
+    1: "证据不足，暂缓确诊并补查",
+    2: "初步鉴别与下一步检查",
+    3: "多学科明确诊断",
+}
+
+_CONCLUSION_PRIORITY_LABELS: dict[ConclusionPriority, str] = {
+    "primary": "主要结论",
+    "secondary": "次要观点",
+}
+
+_WORKUP_PRIORITY_LABELS: dict[WorkupPriority, str] = {
+    "essential": "最小必要",
+    "targeted": "针对性鉴别",
+    "optional": "补充参考",
+}
+
+
+class NarrativeDraft(BaseModel):
+    """由 reporter 模型按锁定骨架槽位逐段润色输出的结构化文本。"""
+
+    opening_overview: str = Field(
+        description="会诊开篇总述（1 段流畅中文，交代本次评估背景、参会专科与总体决策考量）。"
+    )
+    synthesis_lead: str = Field(
+        description="综合会诊意见引言（1 段流畅中文，概括主次结论关系与当前临床决策重心）。"
+    )
+    conclusion_narratives: list[str] = Field(
+        default_factory=list,
+        description="与定稿结论顺序和数量一一对应的临床叙述正文列表（不含序号与加粗标题前缀）。",
+    )
+    specialty_narratives: dict[Specialty, str] = Field(
+        default_factory=dict,
+        description="键为参会专科英文标识、值为该专科会诊发言润色正文（不含专科名称前缀）。",
+    )
+    workup_narratives: list[str] = Field(
+        default_factory=list,
+        description="与定稿检查建议顺序和数量一一对应的临床叙述正文列表（不含序号、项目名与优先级前缀）。",
+    )
+    guideline_summaries: list[str] = Field(
+        default_factory=list,
+        description="与定稿参考指南文献列表顺序和数量一一对应的核心参考要点说明（不含书名号前缀）。",
+    )
 
 
 def _join_wrapped_segment(prev: str, nxt: str) -> str:
@@ -179,11 +237,6 @@ def _clean_wrapped_markdown(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned)).strip()
 
 
-def _normalize_clinical_text(text: str) -> str:
-    collapsed = re.sub(r"\s+", "", text).lower()
-    return collapsed.replace("间质性肺疾病", "间质性肺病")
-
-
 def _core_diagnosis_label(diagnosis: str) -> str:
     base = re.split(r"[（(,，：:；;—]", diagnosis, maxsplit=1)[0].strip()
     return base or diagnosis.strip()
@@ -191,82 +244,296 @@ def _core_diagnosis_label(diagnosis: str) -> str:
 
 def _extract_specific_acronyms(diagnosis: str) -> list[str]:
     matches = re.findall(r"[（(]([A-Za-z][A-Za-z0-9\-/+]{2,})[）)]", diagnosis)
-    return [m.lower() for m in matches if m.lower() != "ild"]
+    return [m for m in matches if m.lower() != "ild"]
 
 
-def _is_conclusion_covered(
-    diagnosis: str,
+def _collect_cited_documents(
+    decision_core: MDDDecision,
+    latest_opinions: dict[Specialty, SpecialistOpinion],
+) -> list[tuple[str, list[str]]]:
+    """按定稿裁决优先、去重保序汇总全部真实采信指南文献及核心要点。"""
+    ordered_docs: dict[str, list[str]] = {}
+
+    def _add(doc_name: str, key_point: str) -> None:
+        name = doc_name.strip()
+        if not name:
+            return
+        points = ordered_docs.setdefault(name, [])
+        clean_point = key_point.strip()
+        if clean_point and clean_point not in points:
+            points.append(clean_point)
+
+    for cite in decision_core.stage_cited_guidelines:
+        _add(cite.document_name, cite.key_point)
+    for conclusion in decision_core.conclusions:
+        for cite in conclusion.cited_guidelines:
+            _add(cite.document_name, cite.key_point)
+    for workup in decision_core.recommended_workups:
+        for cite in workup.cited_guidelines:
+            _add(cite.document_name, cite.key_point)
+    for opinion in latest_opinions.values():
+        for cite in opinion.cited_guidelines:
+            _add(cite.document_name, cite.key_point)
+
+    return list(ordered_docs.items())
+
+
+def _format_guideline_title(document_name: str) -> str:
+    stem = re.sub(r"\.pdf$", "", document_name.strip(), flags=re.IGNORECASE)
+    stem = re.sub(r"^\d+_", "", stem)
+    stem = stem.replace("_", " ").strip()
+    if stem.startswith("《") and stem.endswith("》"):
+        return stem
+    return f"《{stem}》"
+
+
+def _strip_leading_label(text: str, label: str) -> str:
+    cleaned = text.strip()
+    patterns = [
+        rf"^(?:\d+[.、)]\s*)?\*\*{re.escape(label)}(?:（[^）]*）|\([^)]*\))?\*\*[：:]\s*",
+        rf"^(?:\d+[.、)]\s*)?{re.escape(label)}(?:（[^）]*）|\([^)]*\))?[：:]\s*",
+    ]
+    for pat in patterns:
+        cleaned = re.sub(pat, "", cleaned, count=1).strip()
+    return cleaned
+
+
+def _check_text_safety(
+    text: str,
     *,
-    normalized_report: str,
-    lowered_report: str,
-) -> bool:
-    norm_full = _normalize_clinical_text(diagnosis)
-    norm_core = _normalize_clinical_text(_core_diagnosis_label(diagnosis))
-    if norm_full in normalized_report or norm_core in normalized_report:
-        return True
-    return any(acronym in lowered_report for acronym in _extract_specific_acronyms(diagnosis))
-
-
-def _validate_narrative_report(
-    report_md: str,
-    *,
-    final_stage: int,
-    conclusions: Sequence[DiagnosticConclusion],
+    slot_label: str,
     source_context_text: str,
     valid_chunk_ids: set[str],
 ) -> str:
-    clean = _clean_wrapped_markdown(report_md)
-    if len(clean) < 80:
-        raise ModelRetry("会诊纪要内容过短，请完整撰写包含结论、依据、过程与缺口的临床 Markdown 纪要。")
-
+    clean = _clean_wrapped_markdown(text)
+    if not clean:
+        raise ModelRetry(f"{slot_label}不能为空，请提供完整流畅的临床中文叙述。")
     if _STAGE_4_RE.search(clean):
         raise ModelRetry("系统决策深度严格限定在 Stage 1–3，严禁提及 Stage 4 或治疗方案。")
-
     if _PLACEHOLDER_DATE_RE.search(clean):
         raise ModelRetry("请删除占位日期（如 202X年X月X日、[填写日期]），无需杜撰会诊日期。")
-
-    if not re.search(rf"Stage\s*{final_stage}\b", clean, re.IGNORECASE):
-        raise ModelRetry(
-            f"会诊纪要必须明确标示最终决策深度为 Stage {final_stage}，不得省略或改写。"
-        )
-
-    lowered = clean.lower()
-    normalized = _normalize_clinical_text(clean)
-    missing_diagnoses = [
-        item.diagnosis
-        for item in conclusions
-        if not _is_conclusion_covered(
-            item.diagnosis,
-            normalized_report=normalized,
-            lowered_report=lowered,
-        )
-    ]
-    if missing_diagnoses:
-        raise ModelRetry(
-            f"会诊纪要遗漏了结构化结论中的以下观点：{missing_diagnoses}。"
-            "请原样保留上述诊断名称（含括号内缩写），完整呈现全部主次结论。"
-        )
-
     for match in _TREATMENT_RECOMMENDATION_RE.finditer(clean):
         if match.group(0) not in source_context_text:
             raise ModelRetry(
-                f"会诊纪要越界出现了治疗或处方建议（{match.group(0)!r}）。"
+                f"{slot_label}越界出现了治疗或处方建议（{match.group(0)!r}）。"
                 "本系统仅覆盖诊断评估与进一步检查建议，请删除所有治疗处方建议。"
             )
-
     for match in _DOSAGE_RE.finditer(clean):
         if match.group(0) not in source_context_text:
             raise ModelRetry(
-                f"会诊纪要出现了未在既往病史记录中出现过的给药剂量（{match.group(0)!r}），请移除。"
+                f"{slot_label}出现了未在既往病史记录中出现过的给药剂量（{match.group(0)!r}），请移除。"
             )
-
     if valid_chunk_ids:
         for cid_match in re.finditer(r"chunk_id\s*[:：]\s*([A-Za-z0-9_\-]+)", clean):
             cid = cid_match.group(1)
             if cid not in valid_chunk_ids:
-                raise ModelRetry(f"会诊纪要引用了不存在的 chunk_id: {cid!r}。")
-
+                raise ModelRetry(f"{slot_label}引用了不存在的 chunk_id: {cid!r}。")
     return clean
+
+
+def _check_conclusion_polarity(item: DiagnosticConclusion, narrative: str) -> None:
+    """防止润色将定稿诊断结论极性反转为肯定式已排除（保留正常的不能排除/待排除表述）。"""
+    if _PRONOUN_EXCLUDE_RE.search(narrative):
+        raise ModelRetry(
+            f"结论 {item.diagnosis!r} 的润色文本将定稿判断改写为“已排除”该诊断，请忠实反映原结论立场。"
+        )
+    targets = [item.diagnosis, _core_diagnosis_label(item.diagnosis), *_extract_specific_acronyms(item.diagnosis)]
+    seen_targets: set[str] = set()
+    for target in targets:
+        clean_target = target.strip()
+        if len(clean_target) < 2 or clean_target in seen_targets:
+            continue
+        seen_targets.add(clean_target)
+        escaped = re.escape(clean_target)
+        forward_re = re.compile(
+            rf"(?<![不未尚无非难需待])(?:已|已经|明确|基本|可以|予以|完全|最终)?排除[了：:\s]*{escaped}",
+            re.IGNORECASE,
+        )
+        backward_re = re.compile(
+            rf"{escaped}[^。；\n]{{0,16}}(?:已被排除|已排除|可以排除|予以排除|基本排除|可排除)",
+            re.IGNORECASE,
+        )
+        if forward_re.search(narrative) or backward_re.search(narrative):
+            raise ModelRetry(
+                f"结论 {item.diagnosis!r} 的润色文本出现肯定式排除表述，与结构化结论冲突，请忠实保留原判断。"
+            )
+
+
+def _validate_narrative_draft(
+    draft: NarrativeDraft,
+    *,
+    decision_core: MDDDecision,
+    expected_specialties: Sequence[Specialty],
+    cited_documents: Sequence[tuple[str, list[str]]],
+    source_context_text: str,
+    valid_chunk_ids: set[str],
+) -> NarrativeDraft:
+    if len(draft.conclusion_narratives) != len(decision_core.conclusions):
+        raise ModelRetry(
+            f"结论润色条目数（{len(draft.conclusion_narratives)}）必须严格等于定稿结论数（{len(decision_core.conclusions)}）。"
+        )
+    if len(draft.workup_narratives) != len(decision_core.recommended_workups):
+        raise ModelRetry(
+            f"检查建议润色条目数（{len(draft.workup_narratives)}）必须严格等于定稿检查数（{len(decision_core.recommended_workups)}）。"
+        )
+    if len(draft.guideline_summaries) != len(cited_documents):
+        raise ModelRetry(
+            f"参考指南说明条目数（{len(draft.guideline_summaries)}）必须严格等于采信指南文献数（{len(cited_documents)}）。"
+        )
+    expected_spec_set = set(expected_specialties)
+    got_spec_set = set(draft.specialty_narratives.keys())
+    if got_spec_set != expected_spec_set:
+        raise ModelRetry(
+            f"专科润色发言必须严格覆盖全部参会专科 {sorted(expected_spec_set)}，当前为 {sorted(got_spec_set)}。"
+        )
+
+    opening = _check_text_safety(
+        draft.opening_overview,
+        slot_label="开篇总述",
+        source_context_text=source_context_text,
+        valid_chunk_ids=valid_chunk_ids,
+    )
+    synthesis = _check_text_safety(
+        draft.synthesis_lead,
+        slot_label="综合会诊意见引言",
+        source_context_text=source_context_text,
+        valid_chunk_ids=valid_chunk_ids,
+    )
+
+    clean_conclusions: list[str] = []
+    for idx, (item, raw_text) in enumerate(
+        zip(decision_core.conclusions, draft.conclusion_narratives),
+        start=1,
+    ):
+        stripped = _strip_leading_label(raw_text, item.diagnosis)
+        cleaned = _check_text_safety(
+            stripped,
+            slot_label=f"第 {idx} 条诊断结论叙述",
+            source_context_text=source_context_text,
+            valid_chunk_ids=valid_chunk_ids,
+        )
+        _check_conclusion_polarity(item, cleaned)
+        clean_conclusions.append(cleaned)
+
+    clean_specialties: dict[Specialty, str] = {}
+    for spec in expected_specialties:
+        spec_label = _SPECIALTY_LABELS.get(spec, spec)
+        stripped = _strip_leading_label(draft.specialty_narratives[spec], spec_label)
+        clean_specialties[spec] = _check_text_safety(
+            stripped,
+            slot_label=f"{spec_label}会诊意见",
+            source_context_text=source_context_text,
+            valid_chunk_ids=valid_chunk_ids,
+        )
+
+    clean_workups: list[str] = []
+    for idx, (workup, raw_text) in enumerate(
+        zip(decision_core.recommended_workups, draft.workup_narratives),
+        start=1,
+    ):
+        stripped = _strip_leading_label(raw_text, workup.item)
+        clean_workups.append(
+            _check_text_safety(
+                stripped,
+                slot_label=f"第 {idx} 项检查建议叙述",
+                source_context_text=source_context_text,
+                valid_chunk_ids=valid_chunk_ids,
+            )
+        )
+
+    clean_guidelines: list[str] = []
+    for idx, ((doc_name, _), raw_text) in enumerate(
+        zip(cited_documents, draft.guideline_summaries),
+        start=1,
+    ):
+        title = _format_guideline_title(doc_name)
+        stripped = _strip_leading_label(raw_text, title)
+        clean_guidelines.append(
+            _check_text_safety(
+                stripped,
+                slot_label=f"第 {idx} 篇参考指南说明",
+                source_context_text=source_context_text,
+                valid_chunk_ids=valid_chunk_ids,
+            )
+        )
+
+    return NarrativeDraft(
+        opening_overview=opening,
+        synthesis_lead=synthesis,
+        conclusion_narratives=clean_conclusions,
+        specialty_narratives=clean_specialties,
+        workup_narratives=clean_workups,
+        guideline_summaries=clean_guidelines,
+    )
+
+
+def _render_locked_markdown(
+    decision_core: MDDDecision,
+    draft: NarrativeDraft,
+    *,
+    expected_specialties: Sequence[Specialty],
+    cited_documents: Sequence[tuple[str, list[str]]],
+) -> str:
+    """由代码锁死关键决策骨架，并嵌入逐段润色正文拼装成最终临床会诊纪要。"""
+    stage_label = _STAGE_SHORT_LABELS.get(decision_core.final_stage, "")
+    stage_header = (
+        f"**会诊决策深度**：Stage {decision_core.final_stage}（{stage_label}）"
+        if stage_label
+        else f"**会诊决策深度**：Stage {decision_core.final_stage}"
+    )
+
+    sections: list[str] = [
+        "# 间质性肺疾病多学科会诊纪要",
+        stage_header,
+        draft.opening_overview,
+        "---",
+        "### 一、 综合会诊意见",
+        draft.synthesis_lead,
+    ]
+
+    if decision_core.conclusions:
+        conclusion_lines = [
+            f"{idx}. **{item.diagnosis}**（{_CONCLUSION_PRIORITY_LABELS[item.priority]}）：{text}"
+            for idx, (item, text) in enumerate(
+                zip(decision_core.conclusions, draft.conclusion_narratives),
+                start=1,
+            )
+        ]
+        sections.append("\n".join(conclusion_lines))
+    else:
+        sections.append("当前决策深度下暂不下达诊断结论，请优先完善下方最小必要补查。")
+
+    sections.extend(["---", "### 二、 各专科会诊意见"])
+    specialty_lines = [
+        f"* **{_SPECIALTY_LABELS.get(spec, spec)}**：{draft.specialty_narratives[spec]}"
+        for spec in expected_specialties
+    ]
+    sections.append("\n".join(specialty_lines))
+
+    sections.extend(["---", "### 三、 下一步检查安排"])
+    if decision_core.recommended_workups:
+        workup_lines = [
+            f"{idx}. **{workup.item}**（{_WORKUP_PRIORITY_LABELS[workup.priority]}）：{text}"
+            for idx, (workup, text) in enumerate(
+                zip(decision_core.recommended_workups, draft.workup_narratives),
+                start=1,
+            )
+        ]
+        sections.append("\n".join(workup_lines))
+    else:
+        sections.append("当前多学科证据链已满足诊断收敛条件，暂无需追加新的诊断性检查。")
+
+    sections.extend(["---", "### 四、 参考指南"])
+    if cited_documents:
+        guideline_lines = [
+            f"* **{_format_guideline_title(doc_name)}**：{summary}"
+            for (doc_name, _), summary in zip(cited_documents, draft.guideline_summaries)
+        ]
+        sections.append("\n".join(guideline_lines))
+    else:
+        sections.append("本次会诊未引用特定检索指南片段。")
+
+    return "\n\n".join(sections)
 
 
 def generate_narrative_report(
@@ -280,12 +547,24 @@ def generate_narrative_report(
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
 ) -> str:
-    """使用 reporter 模型将定稿决策渲染为忠实、自然的中文临床会诊纪要。"""
+    """使用 reporter 模型逐段润色，并由代码锁定结构骨架拼装为忠实自然的中文临床会诊纪要。"""
     resolved_model, params = resolve_specialist_model("reporter", model, config)
     system_prompt = _PROMPT_PATH.read_text(encoding="utf-8").strip()
 
+    expected_specialties = list(latest_opinions.keys())
+    cited_documents = _collect_cited_documents(decision_core, latest_opinions)
+
     payload = {
         "final_decision": decision_core.model_dump(exclude={"narrative_report_md"}),
+        "expected_specialties": expected_specialties,
+        "cited_documents_ordered": [
+            {
+                "document_name": doc_name,
+                "display_title": _format_guideline_title(doc_name),
+                "key_points": points,
+            }
+            for doc_name, points in cited_documents
+        ],
         "specialist_summaries": {
             spec: {
                 "initial_summary": initial_opinions[spec].clinical_summary,
@@ -302,41 +581,36 @@ def generate_narrative_report(
                     c.document_name for c in latest_opinions[spec].cited_guidelines
                 ],
             }
-            for spec in latest_opinions
+            for spec in expected_specialties
         },
         "arbitration_rounds": [r.model_dump() for r in arbitration_rounds],
         "confirmed_key_findings": merged_evidence.confirmed_key_findings,
     }
-    conclusion_names = [c.diagnosis for c in decision_core.conclusions]
-    names_hint = (
-        f"并在流畅自然的临床段落中准确涵盖以下核心观点名称：{json.dumps(conclusion_names, ensure_ascii=False)}；\n"
-        if conclusion_names
-        else ""
-    )
     user_prompt = (
-        f"请依据以下定稿多学科会诊材料，在不遗漏任何结论、专科具体发现、逐项检查建议（含目的与预期分流影响）及参考指南的前提下，"
-        f"进行自然流畅的临床中文语言润色并输出《间质性肺疾病多学科会诊纪要》（Markdown）。\n"
-        f"请在文中明确标示本次决策深度为 Stage {decision_core.final_stage}，"
-        f"定稿共含 {len(decision_core.conclusions)} 条主次结论与 {len(decision_core.recommended_workups)} 项下一步检查建议，"
-        f"请严格按主次分点逐条一一对应列出（不合并、不删减条目），"
-        f"{names_hint}"
+        f"请依据以下定稿多学科会诊材料，按槽位逐段润色临床中文表达（勿在正文重复序号、标题、优先级标签或专科前缀）。\n"
+        f"本次决策深度为 Stage {decision_core.final_stage}：\n"
+        f"- 需输出 {len(decision_core.conclusions)} 条诊断结论叙述（严格按顺序一一对应）；\n"
+        f"- 需覆盖全部 {len(expected_specialties)} 个参会专科（{expected_specialties}）；\n"
+        f"- 需输出 {len(decision_core.recommended_workups)} 项下一步检查叙述（严格按顺序一一对应）；\n"
+        f"- 需输出 {len(cited_documents)} 篇参考指南说明（严格按顺序一一对应）。\n\n"
         + json.dumps(payload, ensure_ascii=False, indent=2)
     )
     chunk_id_pool = set(valid_chunk_ids or set())
 
-    agent: Agent[None, str] = Agent(
+    agent: Agent[None, NarrativeDraft] = Agent(
         model=resolved_model,
-        output_type=str,
+        output_type=NarrativeDraft,
         system_prompt=system_prompt,
         retries=params.max_retries,
     )
 
     @agent.output_validator
-    def _validate_output(output: str) -> str:
-        return _validate_narrative_report(
+    def _validate_output(output: NarrativeDraft) -> NarrativeDraft:
+        return _validate_narrative_draft(
             output,
-            final_stage=decision_core.final_stage,
-            conclusions=decision_core.conclusions,
+            decision_core=decision_core,
+            expected_specialties=expected_specialties,
+            cited_documents=cited_documents,
             source_context_text=user_prompt,
             valid_chunk_ids=chunk_id_pool,
         )
@@ -345,7 +619,12 @@ def generate_narrative_report(
         user_prompt,
         model_settings=params.model_settings(),
     )
-    return _clean_wrapped_markdown(run_result.output)
+    return _render_locked_markdown(
+        decision_core,
+        run_result.output,
+        expected_specialties=expected_specialties,
+        cited_documents=cited_documents,
+    )
 
 
 def save_mdd_outputs(

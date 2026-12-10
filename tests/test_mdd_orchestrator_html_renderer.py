@@ -68,6 +68,7 @@ def test_render_mdd_html_contains_required_sections_and_escapes_html() -> None:
                 priority="primary",
                 support_strength="moderate",
                 rationale="主观点说明",
+                supporting_fact_ids=["P1", "CT1"],
                 supporting_specialties=["pulmonology"],
                 cited_guidelines=[
                     GuidelineCitation(
@@ -200,4 +201,7 @@ def test_render_mdd_html_contains_required_sections_and_escapes_html() -> None:
     assert "复核更新后意见" in html_out
     assert "Round 1 仲裁记录" in html_out
     assert "抗 EJ 阳性" in html_out
+    assert "支撑客观事实与影像编号" in html_out
+    assert "Subpleural reticulation" in html_out
+    assert "DLCO占预计值33.8%" in html_out
     assert html_out.index("一、临床会诊纪要") < html_out.index("二、结构化主次结论、检查建议与指南原文溯源")

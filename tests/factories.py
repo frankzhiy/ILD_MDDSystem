@@ -12,12 +12,14 @@ from schemas.case_views import (
 def make_intake(
     case_id: str = "case_16",
     *,
+    prior_imaging_facts: list[ClinicalFact] | None = None,
     pathology_facts: list[ClinicalFact] | None = None,
 ) -> IntakeRecord:
     """构造一条结构完整的 IntakeRecord，用于投影与抽取测试。"""
     return IntakeRecord(
         case_id=case_id,
         base_anchors=BaseAnchors(age="47岁", sex="女", bmi=None),
+        prior_imaging_facts=prior_imaging_facts or [],
         pulmonology_facts=[
             ClinicalFact(
                 fact_id="P1",

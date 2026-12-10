@@ -16,11 +16,13 @@ from agents.specialist_runtime import (
     SpecialistRagDeps,
     SpecialistRecheckRunResult,
     SpecialistRunResult,
+    collect_opinion_fact_ids,
     execute_guideline_search,
     infer_population_group,
     resolve_effective_max_steps,
     resolve_specialist_model,
     run_clinical_recheck_session,
+    validate_fact_ids,
     validate_guideline_citations,
 )
 from configs.llm_config import LLMConfig, LLMParams
@@ -97,7 +99,18 @@ def _register_rag_tool(agent: Agent[SpecialistRagDeps, Any]) -> None:
         )
 
 
-def _build_agent(model: Model) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
+def _rheumatology_fact_ids(view: RheumatologyView) -> list[str]:
+    return [
+        fact.fact_id
+        for fact in (*view.rheumatology_facts, *view.shared_clinical_facts)
+    ]
+
+
+def _build_agent(
+    model: Model,
+    *,
+    valid_fact_ids: Sequence[str],
+) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
     agent = Agent(
         model=model,
         deps_type=SpecialistRagDeps,
@@ -105,13 +118,20 @@ def _build_agent(model: Model) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
         system_prompt=build_system_prompt("initial"),
     )
     _register_rag_tool(agent)
+    fact_id_pool = list(valid_fact_ids)
 
     @agent.output_validator
-    def _validate_guideline_citations(
+    def _validate_outputs(
         ctx: RunContext[SpecialistRagDeps],
         output: SpecialistOpinion,
     ) -> SpecialistOpinion:
-        return validate_guideline_citations(output, ctx.deps.retrieval_trace)
+        validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
+        validate_fact_ids(
+            collect_opinion_fact_ids(validated),
+            fact_id_pool,
+            context_label="风湿免疫科视图",
+        )
+        return validated
 
     return agent
 
@@ -129,7 +149,7 @@ def run_rheumatology_review(
     resolved_model, params = resolve_specialist_model("rheumatology", model, config)
     effective_max_steps = resolve_effective_max_steps("rheumatology", params, max_steps)
 
-    agent = _build_agent(resolved_model)
+    agent = _build_agent(resolved_model, valid_fact_ids=_rheumatology_fact_ids(view))
     user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
     population_group = infer_population_group(view.base_anchors.age)
 
@@ -177,6 +197,7 @@ def run_rheumatology_recheck(
         queries=queries,
         system_prompt=build_system_prompt("recheck"),
         register_tools=_register_rag_tool,
+        valid_fact_ids=_rheumatology_fact_ids(view),
         prior_retrieval_trace=prior_retrieval_trace,
         model=model,
         config=config,

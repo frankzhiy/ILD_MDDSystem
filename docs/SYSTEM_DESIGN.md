@@ -79,10 +79,10 @@ ILD_MDDSystem/
 
 | 节点 | 职责 | 主要产物 |
 | :--- | :--- | :--- |
-| `intake` | 5 袋分袋、视角隔离投影 | `IntakeRecord`、`CaseViews` |
+| `intake` | 6 袋分袋、视角隔离投影 | `IntakeRecord`、`CaseViews` |
 | `specialist_review` | 各专科并行独立初评；病理为**条件入边**而非固定一段 | 各科 `SpecialistOpinion` |
 | `chair_arbitration` | 共享板维护、机制 B 跨学科证伪、定向质询与影像 Pass 2 | 冲突记录、复核结果 |
-| `evidence_merge` | 全局合并，核销局部「假缺失」，锁定全局真缺失 | 合并后证据集与缺口清单 |
+| `evidence_merge` | 全局合并，核销局部「假缺失」，锁定全局真缺失并同步收口分歧状态 | 合并后证据集、缺口清单与更新后分歧状态 |
 | `evidence_gating` | 机制 C 最小充分证据门控 | `GatingDecision`（Stage 1 / 2 / 3） |
 | `emit_decision` | 双层输出与 Trace 落盘 | `MDDDecision`、叙述报告、运行留痕 |
 
@@ -95,19 +95,19 @@ ILD_MDDSystem/
 ### 3.1 信息解析与视角隔离路由层（Intake & View Isolation）
 * **T0 预处理前提**：输入系统的病例文本均由离线人工预处理完成（已剥离本次住院定性拟诊/出院诊断/会诊结论、末尾 MDT 讨论指令与本次待讨论胸部 CT 文字描述，仅保留 T0 之前客观临床记录）；`intake` 只负责将干净的 T0 文本无损分袋与视角隔离投影。
 * **防角色同质化**：不将完整原始大病历原封不动群发给所有 Agent，而是解析为结构化临床视图，按专科职责做主视图分配与受控解封流转。
-* **详细规范**：多模态输入边界、Intake 5 袋分装规则、`tools/ct_reader/` 隔离边界及全生命周期信息流转权限，见 [DATA_AND_VIEW_ISOLATION.md](./DATA_AND_VIEW_ISOLATION.md)。
+* **详细规范**：多模态输入边界、Intake 6 袋分装规则、`tools/ct_reader/` 隔离边界及全生命周期信息流转权限，见 [DATA_AND_VIEW_ISOLATION.md](./DATA_AND_VIEW_ISOLATION.md)。
 
 ### 3.2 专科 Agent 与领域认知框架（Domain Mental Models）
 各专科 Agent 的通用定位、提示词标准、RAG 挂载护栏与工程验收要求见 [SPECIALIST_AGENT_SPEC.md](./SPECIALIST_AGENT_SPEC.md)。总体遵循**「硬边界 + 原则驱动」**：视角隔离、专科知识库可见池与诊断阶段边界由代码与工具护栏物理锁定；红线之内不写死线性推理脚本或候选数量配额，由专科医生围绕当前病例实际线索与矛盾自适应推理和查证，并通过**强 Schema 与事实/指南溯源校验**约束输出，禁止跳过证据链直接猜测诊断名称：
 
 1. **影像 Agent（Radiology）**
    * **工具挂载**：`tools/ct_reader/`（纯英文基线观察 `CT1` 与聚焦英文追问 `CT2`…）+ 影像学指南 RAG（开放全部 11 个诊断域）。
-   * **输入视图**：HRCT 影像 + 最基础人口学锚点（年龄、性别、BMI）（Pass 1 无偏盲读，避免被临床拟诊及暴露史先入为主；缺图时如实收口并留空候选方向）。
-   * **认知关注点**：扫描技术与局限评估、解剖分布（上/下叶、胸膜下/支气管血管束）、优势征象（网格/蜂窝/磨玻璃/结节）、纤维化特征、伴随胸内线索、影像模式归类（UIP / NSIP / HP 等）及不确定点标注，所有推论严格绑定真实返回的 `CT*` 编号。
-   * **二次复核能力（Pass 2）**：支持接收其他专科或主持人发起的定向征象核查请求，带着具体医学假设重新调用阅片工具。
+   * **输入视图**：HRCT 影像 + 最基础人口学锚点（年龄、性别、BMI）+ 带时间的既往历史影像客观文字（`CT1` 仍为纯 3D DICOM 无偏盲读，随后 Pass 1 内部自我追问与初评结合既往历史影像文字对照，全程隔离临床拟诊、暴露史、风湿抗体及本次 CT 文字报告；缺图时如实收口并留空候选方向）。
+   * **认知关注点**：扫描技术与局限评估、解剖分布（上/下叶、胸膜下/支气管血管束）、优势征象（网格/蜂窝/磨玻璃/结节）、纤维化特征、伴随胸内线索、影像模式归类（UIP / NSIP / HP 等）及不确定点标注，所有推论严格绑定真实返回的 `CT*` 编号与既往历史影像 `I*` 编号。
+   * **二次复核能力（Pass 2）**：支持接收其他专科或主持人发起的定向征象核查请求，带着具体医学假设重新调用阅片工具；针对本次 CT 征象给出证实或排除答复时须基于本轮新增定向追问编号（纯核对既往历史影像文字或受限改判除外）。
 2. **呼吸 Agent（Pulmonology）**
    * **工具挂载**：呼吸/ILD 综合指南 RAG（物理排除风湿专属域）。
-   * **输入视图**：主诉、病程急缓、吸烟及职业/环境/药物暴露史、肺功能（FVC/DLCO）、血气、支气管镜/BALF 及共享全身基线。
+   * **输入视图**：主诉、病程急缓、带时间的既往历史影像客观文字、吸烟及职业/环境/药物暴露史、肺功能（FVC/DLCO）、血气、支气管镜/BALF 及共享全身基线。
    * **认知关注点**：起病急缓与病程时间轴意识、急性可逆及已知继发病因优先于特发性排他归类、呼吸生理与支气管镜/BALF 综合判读及指标分离警惕、具体标准按需查指南与去偏置跨科核查。
 3. **风湿 Agent（Rheumatology）**
    * **工具挂载**：风湿免疫相关 ILD 与通用规范指南 RAG（可见池锁定 `风湿免疫相关ILD` 与 `通用ILD`）。
@@ -145,7 +145,7 @@ ILD_MDDSystem/
 ```text
 CaseInput（大病历文本 + HRCT）
    │
-   ▼  node: intake ────────── 5 袋分袋 → IntakeRecord → 视角隔离投影 → CaseViews
+   ▼  node: intake ────────── 6 袋分袋 → IntakeRecord → 视角隔离投影 → CaseViews
    ▼  node: specialist_review  各科并行初评（病理为条件入边，不是固定的一段）
    │      · 影像 Pass 1：ct_reader 原始盲读 → raw_ct_observation
    │      · 各科产出 SpecialistOpinion
@@ -153,7 +153,7 @@ CaseInput（大病历文本 + HRCT）
    │      · 未消解且未达轮次上限 → 定向质询 / 影像 Pass 2 ──┐
    │      · 已消解或达上限 → 继续                            │
    │      ▲──────────────────────────────────────────────────┘
-   ▼  node: evidence_merge      全局合并，核销局部假缺失，锁定全局真缺失
+   ▼  node: evidence_merge      全局合并，核销局部假缺失，锁定全局真缺失并收口分歧状态
    ▼  node: evidence_gating     机制 C 最小充分证据门控 → GatingDecision（Stage 1 / 2 / 3）
    ▼  node: emit_decision       双层输出：MDDDecision(JSON) + 叙述性 MDD 报告 + Trace
 ```
@@ -175,7 +175,7 @@ CaseInput（大病历文本 + HRCT）
 ## 5. 决策深度定义（Stage 1–3）
 
 系统必须根据当前全局证据完备度，严格收敛到以下三个离散状态之一：
-* **Stage 1（证据不足，拒绝诊断）**：核心基线缺失或跨模态存在无法消解的根本矛盾 → 明确拒诊，仅输出**最小必要补查清单**。
+* **Stage 1（证据不足，拒绝诊断）**：核心基线缺失或跨模态存在无法消解的根本矛盾 → 明确拒诊，给出至少包含 `essential` 最小必要补查的清单（可保留 `secondary` 待排方向或空结论，禁止 `primary` 主诊断）。
 * **Stage 2（初步鉴别 + 下一步检查建议）**：已有明确候选方向，但指南要求的确诊/排他关键证据缺失 → 输出 Top-K 鉴别诊断排序 + **针对性下一步检查建议及指南依据**。
 * **Stage 3（MDD 明确诊断）**：多学科证据闭环、无未解决的核心冲突，已满足最小充分诊断条件 → 输出**明确 ILD 亚型诊断**及可追溯证据链。
 
@@ -219,9 +219,9 @@ CaseInput（大病历文本 + HRCT）
 * `A + B + C`：完整双向校准系统（叠加 B + 切入 C）。
 
 ### 7.2 双层输出（Dual-Layer Output）与离线交互报告
-* **结构化层（`decision.json`）**：用于自动化客观指标与消融评测，包含 `ablation_mode`、`final_stage (1-3)`、`stage_rationale`、`conclusions`（区分 `primary` 主结论与 `secondary` 次要观点，每条均附支持专科、限制点与指南引用）、`recommended_workups`（含优先级与指南依据）、`resolved_conflicts`、`unresolved_conflicts`、`resolved_false_gaps`、`pending_gaps`、`true_gaps`、`cited_guideline_ids` 与 `MDDRunMetrics`。
-* **叙述层（`report.md`）**：由独立 `reporter` 模型基于定稿 `MDDDecision`（经防漂移校验）撰写的临床医生盲评会诊纪要，清晰呈现各专科核心发现、分歧核查与消解过程、以及最终 `Stage` 判定的临床理由。
-* **离线交互产物报告（`report.html`）**：单文件零外部依赖 HTML，支持**「临床盲评视图」**（隐藏消融模式与审计元数据）与**「科研审计视图」**一键切换，可展开查看主次结论逐点指南原文片段、各专科初评与复核前后对比、每轮仲裁质询记录、假缺失核销及 `raw_ct_observation`。
+* **结构化层（`decision.json`）**：用于自动化客观指标与消融评测，包含 `ablation_mode`、`final_stage (1-3)`、`stage_rationale`、`conclusions`（区分 `primary` 主结论与 `secondary` 次要观点，每条均附**跨专科事实/CT 观察编号 `supporting_fact_ids`**、参会白名单内支持专科、限制点与真实一致的指南引用）、`recommended_workups`（含优先级与指南依据）、`resolved_conflicts`、`unresolved_conflicts`、`resolved_false_gaps`、`pending_gaps`、`true_gaps`、`cited_guideline_ids` 与 `MDDRunMetrics`。
+* **叙述层（`report.md`）**：采用**「骨架代码锁定 + 逐段临床润色」**，由 `reporter` 模型逐段产出流畅临床叙述后，由代码确定性锁定 `Stage`、主次结论名称与定位、参会专科列表、检查项目与优先级及全量去重采信指南书名拼装成文，并拦截结论极性反转与治疗越界。
+* **离线交互产物报告（`report.html`）**：单文件零外部依赖 HTML，支持**「临床盲评视图」**（隐藏消融模式与审计元数据）与**「科研审计视图」**一键切换，可展开查看主次结论逐点事实/CT 观察原文溯源与指南原文片段、各专科初评与复核前后对比、每轮仲裁质询记录、假缺失核销及 `raw_ct_observation`。
 
 ### 7.3 可复现与 Trace 日志
 每次病例运行在 `outputs/mdd/<case_id>_<ablation_mode>_<timestamp>/` 下完整落盘 `decision.json`、`report.md`、`report.html` 与 `trace.json`（含 `run_id`、时间戳、消融模式、各角色模型非敏感参数、各专科初评与复核前后 `SpecialistOpinion`、仲裁轮次记录、RAGFlow 召回片段原文、`tools/ct_reader` 原始返回 `raw_ct_observation`、`MDDRunMetrics` 与最终 `MDDDecision`）。
