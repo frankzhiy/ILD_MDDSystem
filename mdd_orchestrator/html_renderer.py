@@ -15,6 +15,8 @@ from schemas.mdd_state import (
     RecommendedWorkup,
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
+from tools.ct_metadata import format_scan_metadata
+from tools.ct_quant.schema import format_quant_for_prompt
 from tools.ragflow.retrieve import RetrievedChunk
 
 _SPECIALTY_LABELS: dict[Specialty, str] = {
@@ -192,6 +194,8 @@ def _build_fact_lookup(trace: MDDTrace) -> dict[str, str]:
             lookup.setdefault(fact.fact_id, fact.content)
     for obs in trace.raw_ct_observations:
         lookup.setdefault(obs.obs_id, obs.text)
+    if trace.ct_quant is not None:
+        lookup.setdefault(trace.ct_quant.obs_id, format_quant_for_prompt(trace.ct_quant))
     return lookup
 
 
@@ -524,11 +528,16 @@ def render_mdd_html(trace: MDDTrace) -> str:
         or '<p class="muted">本次无胸部 CT 原始视觉观察记录。</p>'
     )
     ct_series_html = (
-        f"<p><strong>选中序列：</strong>{_esc(trace.ct_series.label)} ｜ "
-        f"层厚 {_esc(trace.ct_series.thickness or '未标注')} mm ｜ "
-        f"层数 {trace.ct_series.frames} ｜ 重建核 {_esc(trace.ct_series.kernel or '未标注')}</p>"
-        if trace.ct_series is not None
-        else '<p class="muted">未提供 DICOM 序列信息。</p>'
+        '<pre class="cite-raw">'
+        + _esc(format_scan_metadata(trace.ct_series, trace.raw_ct_observations, trace.ct_quant))
+        + "</pre>"
+    )
+    ct_quant_html = (
+        f'<details class="cite-item"><summary><span class="code-pill">{_esc(trace.ct_quant.obs_id)}</span> '
+        "3D CT 全分辨率定量测量清单</summary>"
+        f'<pre class="cite-raw">{_esc(format_quant_for_prompt(trace.ct_quant))}</pre></details>'
+        if trace.ct_quant is not None
+        else '<p class="muted">本次无 3D CT 定量测量记录。</p>'
     )
 
     rag_trace_html_parts: list[str] = []
@@ -881,8 +890,9 @@ def render_mdd_html(trace: MDDTrace) -> str:
     </details>
 
     <details class="cite-item">
-      <summary>胸部 CT 序列信息与原始视觉观察（raw_ct_observation，共 {len(trace.raw_ct_observations)} 条）</summary>
+      <summary>胸部 CT 序列信息、定量测量与原始视觉观察（{len(trace.raw_ct_observations)} 条视觉观察）</summary>
       {ct_series_html}
+      {ct_quant_html}
       {ct_obs_html}
     </details>
 

@@ -32,6 +32,7 @@
 
 ## 3. 提示词与静态团队规约规范
 
+* **提示词设计原则**：保留模型自身的专业能力和自主判断空间，同时规范其工作方式。按职责明确任务目标、评估维度与输出要求。视觉工具负责描述客观所见与观察局限，影像科 Agent 负责综合证据与判断影像模式。
 * **模块化组装**：系统提示词由全队唯一的 [shared_mental_model.md](../agents/shared_mental_model.md) 拼接本专科模块化提示词（领域临床评估要点、工具使用纪律、当前任务要求），便于后续跨任务复用。
 * **唯一静态团队规约（防封闭世界假设误判）**：
   * `specialist_review` 实行视角隔离，LLM 默认遵循封闭世界假设，若不说明团队视角设定，容易将己方视图未呈现的他科资料误判为“阴性/不存在”或“患者未查”；
@@ -63,7 +64,7 @@
 
 * **目录与配置**：
   * 共用基座：静态规约 [shared_mental_model.md](../agents/shared_mental_model.md)（经 `agents/__init__.py` 读取）与共用运行时 [specialist_runtime.py](../agents/specialist_runtime.py)（模型解析、人群护栏、指南检索与引用校验）。
-  * 专科目录：落位 `agents/<specialty>_agent/`，保持单文件单职责（`agent.py`、`cli.py`、`prompts/`）；影像科另配面向医生现场核对的独立交互演示脚本 [demo.py](../agents/radiology_agent/demo.py)（不纳入编排流水线）。
+  * 专科目录：落位 `agents/<specialty>_agent/`，保持单文件单职责（`agent.py`、`cli.py`、`prompts/`）；影像科另配面向医生现场核对的独立交互演示脚本 [demo.py](../agents/radiology_agent/demo.py)（不纳入编排流水线）。演示中可独立选择是否复用视觉和定量缓存，默认复用，传入 `--no-ct-cache` 时直接禁用两者。运行时分别显示实际命中情况。
   * 模型配置：客户端统一经由 [client.py](../llm/client.py) 构建，在 [llm.yaml](../configs/llm.yaml) 独立配置该角色参数，并通过 `UsageLimits(request_limit=max_steps)` 强制限制单次请求轮次上限。
 * **绝不吞异常与兜底**：模型调用失败、工具报错、配置缺失或越权过滤一律直接抛出，严禁静默降级或默认兜底。
 * **验证标准**：每个专科 Agent 均须配备对应单测文件 `tests/test_agents_<specialty>_agent.py`（覆盖静态规约拼接、输入视图隔离、工具 Schema 与硬护栏、引用防编造重试、`max_steps` 上限与异常透传）以及 `cli.py` 本地端到端试跑。

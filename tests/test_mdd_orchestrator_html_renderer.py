@@ -19,6 +19,14 @@ from schemas.mdd_state import (
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion
 from tests.factories import make_intake
+from tools.ct_quant import (
+    CTQuantRecord,
+    EsophagusMetrics,
+    EsophagusSegmentMetrics,
+    LungLobeMetrics,
+    LungMetrics,
+    VesselMetrics,
+)
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ragflow.retrieve import DocumentMeta, RetrievalResult, RetrievedChunk
 
@@ -169,6 +177,57 @@ def test_render_mdd_html_contains_required_sections_and_escapes_html() -> None:
                 cached=False,
             )
         ],
+        ct_quant=CTQuantRecord(
+            obs_id="Q1",
+            spacing_mm=(0.88, 0.88, 1.0),
+            shape_xyz=(512, 512, 329),
+            lung=LungMetrics(
+                total_volume_ml=4066.0,
+                right_volume_ml=2182.6,
+                left_volume_ml=1883.4,
+                lower_lobes_volume_ml=994.7,
+                lower_lobes_ratio_pct=24.5,
+                lobes=[
+                    LungLobeMetrics(
+                        lobe="lung_upper_lobe_right",
+                        lobe_zh="右上叶",
+                        volume_ml=1380.9,
+                        mean_hu=-811.3,
+                        emphysema_pct=0.13,
+                        high_attenuation_pct=10.99,
+                    )
+                ],
+            ),
+            vessels=VesselMetrics(
+                mpa_diameter_3d_mm=31.8,
+                mpa_diameter_2d_mm=33.0,
+                aao_diameter_3d_mm=34.7,
+                aao_diameter_2d_mm=34.7,
+                pa_ao_ratio_3d=0.92,
+                pa_ao_ratio_2d=0.95,
+                slice_z=197,
+                mpa_center_xy=(223.0, 238.0),
+                aao_center_xy=(240.0, 290.0),
+            ),
+            esophagus=EsophagusMetrics(
+                upper_mid=EsophagusSegmentMetrics(
+                    inscribed_median_mm=9.5,
+                    inscribed_p90_mm=12.0,
+                    inscribed_max_mm=15.2,
+                    equiv_max_mm=18.8,
+                    max_slice_z=210,
+                    max_center_xy=(250.0, 210.0),
+                ),
+                lower_third=EsophagusSegmentMetrics(
+                    inscribed_median_mm=15.2,
+                    inscribed_p90_mm=20.1,
+                    inscribed_max_mm=23.0,
+                    equiv_max_mm=29.0,
+                    max_slice_z=75,
+                    max_center_xy=(252.0, 205.0),
+                ),
+            ),
+        ),
         retrieval_traces_by_role={"pulmonology": [rag_res]},
         decision=decision,
         metrics=MDDRunMetrics(
@@ -203,5 +262,7 @@ def test_render_mdd_html_contains_required_sections_and_escapes_html() -> None:
     assert "抗 EJ 阳性" in html_out
     assert "支撑客观事实与影像编号" in html_out
     assert "Subpleural reticulation" in html_out
+    assert "3D CT 全分辨率定量测量清单" in html_out
+    assert "31.8 mm" in html_out
     assert "DLCO占预计值33.8%" in html_out
     assert html_out.index("一、临床会诊纪要") < html_out.index("二、结构化主次结论、检查建议与指南原文溯源")

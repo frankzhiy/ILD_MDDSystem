@@ -23,6 +23,7 @@ from schemas.mdd_state import (
     WorkupPriority,
 )
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
+from tools.ct_metadata import format_scan_metadata
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_OUTPUT_ROOT = _REPO_ROOT / "outputs" / "mdd"
@@ -641,8 +642,13 @@ def save_mdd_outputs(
         trace.decision.model_dump_json(indent=2),
         encoding="utf-8",
     )
+    report = trace.decision.narrative_report_md
+    if trace.ct_series is not None:
+        report += "\n\n## CT 输入与选片记录\n\n" + format_scan_metadata(
+            trace.ct_series, trace.raw_ct_observations, trace.ct_quant
+        )
     (run_dir / "report.md").write_text(
-        trace.decision.narrative_report_md + "\n",
+        report + "\n",
         encoding="utf-8",
     )
     (run_dir / "trace.json").write_text(

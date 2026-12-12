@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_ai import UsageLimitExceeded
+from pydantic_ai import UsageLimitExceeded, UsageLimits
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -27,6 +27,14 @@ from configs.llm_config import LLMParams
 from schemas.case_views import BaseAnchors, ClinicalFact, RadiologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
+from tools.ct_quant import (
+    CTQuantRecord,
+    EsophagusMetrics,
+    EsophagusSegmentMetrics,
+    LungLobeMetrics,
+    LungMetrics,
+    VesselMetrics,
+)
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ragflow.retrieve import (
@@ -240,7 +248,7 @@ def test_system_prompt_composition_with_and_without_ct() -> None:
     )
 
 
-def test_tool_schema_allows_all_eleven_domains_and_inspect_ct() -> None:
+def test_tool_schema_allows_all_eleven_domains_without_initial_ct_probes() -> None:
     seen_tools: dict[str, dict[str, Any]] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -266,7 +274,7 @@ def test_tool_schema_allows_all_eleven_domains_and_inspect_ct() -> None:
         ct_session=ct_session,
     )
     assert isinstance(result.opinion, SpecialistOpinion)
-    assert "inspect_ct" in seen_tools
+    assert "inspect_ct" not in seen_tools
     assert "search_guidelines" in seen_tools
 
     rag_schema = seen_tools["search_guidelines"]
@@ -288,7 +296,7 @@ def test_tool_schema_allows_all_eleven_domains_and_inspect_ct() -> None:
         assert domain in schema_text
 
 
-def test_ct_probe_rag_loop_blind_isolation_and_alignment() -> None:
+def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
     captured_prompts: list[str] = []
     step = 0
 
@@ -297,15 +305,6 @@ def test_ct_probe_rag_loop_blind_isolation_and_alignment() -> None:
         captured_prompts.append(_collect_user_prompt(messages))
         step += 1
         if step == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="inspect_ct",
-                        args={"question": "Is clustered honeycombing present in the lower lobes?"},
-                    )
-                ]
-            )
-        if step == 2:
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -324,7 +323,7 @@ def test_ct_probe_rag_loop_blind_isolation_and_alignment() -> None:
                     args=_opinion_payload(
                         case_id="tampered",
                         specialty="pathology",
-                        fact_ids=["CT1", "CT2"],
+                        fact_ids=["CT1"],
                         chunk_id="chk-rad-01",
                     ),
                 )
@@ -344,10 +343,9 @@ def test_ct_probe_rag_loop_blind_isolation_and_alignment() -> None:
 
     assert run_result.opinion.case_id == "case_03"
     assert run_result.opinion.specialty == "radiology"
-    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2"]
-    assert ct_session.asked_questions == [
-        "Is clustered honeycombing present in the lower lobes?"
-    ]
+    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1"]
+    assert ct_session.asked_questions == []
+    assert len(ct_session.observations) == 1
     assert len(run_result.retrieval_trace) == 1
     assert retriever.calls[0][1] is not None
     assert retriever.calls[0][1].population_group == "pediatric"
@@ -397,51 +395,6 @@ def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
     )
     assert attempts == 2
     assert result.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1"]
-
-
-def test_max_ct_probes_enforced_with_retry() -> None:
-    step = 0
-    tool_returns: list[str] = []
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal step
-        for msg in messages:
-            for part in getattr(msg, "parts", []):
-                if isinstance(part, ToolReturnPart) and isinstance(part.content, str):
-                    tool_returns.append(part.content)
-        step += 1
-        if step <= 2:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="inspect_ct",
-                        args={"question": f"Probe question {step}?"},
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_opinion_payload(fact_ids=["CT1", "CT2"], include_citation=False),
-                )
-            ]
-        )
-
-    ct_session = _StubCTSession()
-    retriever = _StubRetriever(_make_retrieval_result())
-    run_result = run_radiology_review(
-        "case_03",
-        RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
-        model=FunctionModel(respond),
-        config=LLMParams(max_steps=6),
-        retriever=retriever,
-        ct_session=ct_session,
-        max_ct_probes=1,
-    )
-    assert len(ct_session.asked_questions) == 1
-    assert len(run_result.ct_trace) == 2
-    assert any("已达到本轮影像追问上限" in text for text in tool_returns)
 
 
 def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
@@ -500,8 +453,8 @@ def test_max_steps_and_errors_propagate_without_swallowing() -> None:
         return ModelResponse(
             parts=[
                 ToolCallPart(
-                    tool_name="inspect_ct",
-                    args={"question": "Check mosaic attenuation?"},
+                    tool_name="search_guidelines",
+                    args={"query": "HRCT", "disease_domains": ["通用ILD"]},
                 )
             ]
         )
@@ -545,16 +498,17 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
     ]
 
     attempts = 0
+    probe_limit_seen = False
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
+        nonlocal attempts, probe_limit_seen
         attempts += 1
-        has_tool_return = any(
-            isinstance(part, ToolReturnPart)
+        probe_limit_seen = any(
+            isinstance(part, ToolReturnPart) and "已达到本轮影像追问上限" in str(part.content)
             for msg in messages
             for part in getattr(msg, "parts", [])
         )
-        if not has_tool_return:
+        if attempts <= 2:
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -564,7 +518,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
                 ]
             )
         # 故意先漏答 Q1 触发 ModelRetry
-        if attempts == 2:
+        if attempts == 3:
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -612,9 +566,12 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
         config=LLMParams(max_steps=6),
         retriever=_StubRetriever(_make_retrieval_result("chk-rad-new")),
         ct_session=ct_session,
+        max_ct_probes=1,
     )
 
-    assert attempts == 3
+    assert attempts == 4
+    assert probe_limit_seen
+    assert len(ct_session.asked_questions) == 1
     assert len(recheck_res.ct_trace) == 1
     assert recheck_res.ct_trace[0].obs_id == "CT2"
     assert recheck_res.result.responses[0].target_specialty == "radiology"
@@ -647,6 +604,9 @@ def test_prior_imaging_facts_blind_read_order_prompt_injection_and_id_validation
         prior_imaging_facts=[prior_fact],
     )
 
+    overview_prompt = (
+        Path(__file__).resolve().parents[1] / "agents" / "radiology_agent" / "prompts" / "ct_overview.md"
+    ).read_text(encoding="utf-8").strip()
     overview_calls: list[str | None] = []
 
     class _TrackingCTSession(_StubCTSession):
@@ -664,7 +624,7 @@ def test_prior_imaging_facts_blind_read_order_prompt_injection_and_id_validation
         captured_prompts.append(_collect_user_prompt(messages))
         if attempts == 1:
             # 确认调用 agent 时已完成盲看 CT1，再尝试引用伪造编号 I99 触发 ModelRetry
-            assert overview_calls == [None]
+            assert overview_calls == [overview_prompt]
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -693,7 +653,7 @@ def test_prior_imaging_facts_blind_read_order_prompt_injection_and_id_validation
     )
 
     assert attempts == 2
-    assert overview_calls == [None]
+    assert overview_calls == [overview_prompt]
     assert "I1" in captured_prompts[0]
     assert "2023-05 外院胸部CT" in captured_prompts[0]
     assert pass1.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1", "I1"]
@@ -961,3 +921,263 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
     assert res_no_probe.ct_trace == []
     assert res_no_probe.result.responses[0].status == "confirmed"
     assert res_no_probe.result.responses[1].status == "limited_by_exam"
+
+
+def _make_quant_record() -> CTQuantRecord:
+    return CTQuantRecord(
+        obs_id="Q1",
+        spacing_mm=(0.88, 0.88, 1.0),
+        shape_xyz=(512, 512, 329),
+        lung=LungMetrics(
+            total_volume_ml=4066.0,
+            right_volume_ml=2182.6,
+            left_volume_ml=1883.4,
+            lower_lobes_volume_ml=994.7,
+            lower_lobes_ratio_pct=24.5,
+            lobes=[
+                LungLobeMetrics(
+                    lobe="lung_upper_lobe_right",
+                    lobe_zh="右上叶",
+                    volume_ml=1380.9,
+                    mean_hu=-811.3,
+                    emphysema_pct=0.13,
+                    high_attenuation_pct=10.99,
+                ),
+                LungLobeMetrics(
+                    lobe="lung_lower_lobe_right",
+                    lobe_zh="右下叶",
+                    volume_ml=503.0,
+                    mean_hu=-636.6,
+                    emphysema_pct=0.4,
+                    high_attenuation_pct=41.11,
+                ),
+            ],
+        ),
+        vessels=VesselMetrics(
+            mpa_diameter_3d_mm=31.8,
+            mpa_diameter_2d_mm=33.0,
+            aao_diameter_3d_mm=34.7,
+            aao_diameter_2d_mm=34.7,
+            pa_ao_ratio_3d=0.92,
+            pa_ao_ratio_2d=0.95,
+            slice_z=197,
+            mpa_center_xy=(223.0, 238.0),
+            aao_center_xy=(240.0, 290.0),
+        ),
+        esophagus=EsophagusMetrics(
+            upper_mid=EsophagusSegmentMetrics(
+                inscribed_median_mm=9.5,
+                inscribed_p90_mm=12.0,
+                inscribed_max_mm=15.2,
+                equiv_max_mm=18.8,
+                max_slice_z=210,
+                max_center_xy=(250.0, 210.0),
+            ),
+            lower_third=EsophagusSegmentMetrics(
+                inscribed_median_mm=15.2,
+                inscribed_p90_mm=20.1,
+                inscribed_max_mm=23.0,
+                equiv_max_mm=29.0,
+                max_slice_z=75,
+                max_center_xy=(252.0, 205.0),
+            ),
+        ),
+    )
+
+
+def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
+    quant = _make_quant_record()
+    captured_prompts: list[str] = []
+
+    def respond_initial(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        captured_prompts.append(
+            " ".join(
+                str(part.content)
+                for msg in messages
+                for part in msg.parts
+                if isinstance(part, UserPromptPart)
+            )
+        )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_opinion_payload(
+                        case_id="case_03", fact_ids=["CT1", "Q1"], include_citation=False
+                    ),
+                )
+            ]
+        )
+
+    ct_session = _StubCTSession()
+    retriever = _StubRetriever(_make_retrieval_result())
+    view = RadiologyView(base_anchors=BaseAnchors(age="71岁", sex="男"), hrct_dicom_path="/fake")
+
+    run_res = run_radiology_review(
+        "case_03",
+        view,
+        model=FunctionModel(respond_initial),
+        config=LLMParams(max_steps=4),
+        retriever=retriever,
+        ct_session=ct_session,
+        quant_record=quant,
+    )
+    assert run_res.ct_quant is quant
+    assert "31.8 mm" in captured_prompts[0]
+    assert "[Q1]" in captured_prompts[0]
+    assert "Q1" in run_res.opinion.reasoning_chain[0].supporting_fact_ids
+
+    # Pass 2 针对纯定量问题的核查可直接凭 Q1 作答，无需强制重查 inspect_ct
+    q_quant = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            question="请核实主肺动脉直径与 PA/Ao 比值。",
+            source_specialties=["pulmonology"],
+        )
+    ]
+
+    def respond_recheck(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "confirmed",
+                                "answer": "定量测量显示主肺动脉31.8mm，升主动脉34.7mm，PA/Ao为0.92。",
+                                "supporting_fact_ids": ["Q1"],
+                                "cited_chunk_ids": [],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="case_03", fact_ids=["CT1", "Q1"], include_citation=False
+                        ),
+                    },
+                )
+            ]
+        )
+
+    recheck_res = run_radiology_recheck(
+        "case_03",
+        view,
+        prior_opinion=run_res.opinion,
+        prior_ct_trace=run_res.ct_trace,
+        queries=q_quant,
+        quant_record=quant,
+        model=FunctionModel(respond_recheck),
+        config=LLMParams(max_steps=4),
+        retriever=retriever,
+        ct_session=ct_session,
+    )
+    assert recheck_res.ct_trace == []
+    assert recheck_res.result.responses[0].supporting_fact_ids == ["Q1"]
+
+
+def test_demo_markdown_renders_quant_table_qc_images_and_followup_probe_cap(
+    tmp_path: Path,
+) -> None:
+    from agents.radiology_agent.agent import RadiologyRunResult
+    from agents.radiology_agent.demo import (
+        DemoFollowupDeps,
+        _build_followup_agent,
+        _save_demo_artifacts,
+        format_demo_markdown,
+    )
+
+    quant = _make_quant_record()
+    src_vessels = tmp_path / "src_vessels.png"
+    src_esoph = tmp_path / "src_esoph.png"
+    src_vessels.write_bytes(b"PNG_V")
+    src_esoph.write_bytes(b"PNG_E")
+    quant = quant.model_copy(
+        update={
+            "qc_images": quant.qc_images.model_copy(
+                update={
+                    "vessels_png": str(src_vessels),
+                    "esophagus_png": str(src_esoph),
+                }
+            )
+        }
+    )
+
+    ct_session = _StubCTSession()
+    ct_rec = ct_session.read_overview()
+    run_result = RadiologyRunResult(
+        opinion=SpecialistOpinion.model_validate(
+            _opinion_payload(case_id="case_03", fact_ids=["CT1", "Q1"], include_citation=False)
+        ),
+        series=ct_session.series_info,
+        ct_trace=[ct_rec],
+        ct_quant=quant,
+    )
+    md = format_demo_markdown(
+        run_result,
+        patient_label="CHEN QUAN ZHONG",
+        qa_turns=[("主肺动脉宽不宽？", "PA/Ao为0.92，临界。")],
+        qc_image_relpaths={"vessels": "qc_vessels.png", "esophagus": "qc_esophagus.png"},
+    )
+    assert "三维 CT 定量测量清单（Q1）" in md
+    assert "31.8 mm" in md
+    assert "![大血管定量测量质控图](qc_vessels.png)" in md
+    assert "![胸段食管定量测量质控图](qc_esophagus.png)" in md
+
+    out_dir = tmp_path / "demo_out"
+    report_path = _save_demo_artifacts(
+        out_dir,
+        run_result,
+        patient_label="CHEN QUAN ZHONG",
+        qa_turns=[],
+        retrieval_trace=[],
+    )
+    assert report_path.is_file()
+    assert (out_dir / "qc_vessels.png").is_file()
+    assert (out_dir / "qc_esophagus.png").is_file()
+
+    # 验证单轮追问 5 次上限拦截
+    probe_call_count = 0
+
+    def greedy_followup_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal probe_call_count
+        del info
+        has_limit_retry = any(
+            isinstance(part, ToolReturnPart) and "已达到本轮现场追问三维复核上限" in str(part.content)
+            for msg in messages
+            for part in msg.parts
+        )
+        if has_limit_retry:
+            from pydantic_ai.messages import TextPart
+
+            return ModelResponse(parts=[TextPart(content="已完成5次上限内复核并总结。")])
+        probe_call_count += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="inspect_ct",
+                    args={"question": f"Check region {probe_call_count}"},
+                )
+            ]
+        )
+
+    followup_agent = _build_followup_agent(FunctionModel(greedy_followup_text))
+    deps = DemoFollowupDeps(
+        retriever=_StubRetriever(_make_retrieval_result()),
+        population_group="成人",
+        ct_session=ct_session,
+        ct_trace=[ct_rec],
+        quant_record=quant,
+        max_ct_probes_per_turn=5,
+    )
+    out = followup_agent.run_sync(
+        "请全面检查胸内多个区域",
+        deps=deps,
+        usage_limits=UsageLimits(request_limit=10),
+    )
+    assert "已完成5次上限内复核" in out.output
+    assert deps.turn_ct_probe_count == 5
+    assert len(ct_session.asked_questions) == 5

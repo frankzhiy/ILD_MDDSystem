@@ -8,6 +8,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 
 # 支持直接点击或 python agents/radiology_agent/demo.py 运行
@@ -32,16 +33,24 @@ from agents.specialist_runtime import (
     resolve_effective_max_steps,
     resolve_specialist_model,
 )
+from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import LLMParams, load_llm_config
 from schemas.case_views import BaseAnchors, RadiologyView
+from tools.ct_input import DicomSeriesInfo, scan_unique_series, select_visual_series
+from tools.ct_metadata import format_scan_metadata
+from tools.ct_quant import (
+    CTQuantRecord,
+    format_quant_for_prompt,
+    format_quant_markdown,
+    run_ct_quant,
+    select_quant_series,
+)
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import (
     CTSeriesInfo,
     StudyEntry,
     group_studies,
-    scan_series,
-    select_best_series,
 )
 from tools.ct_reader.session import CTReadSession
 from tools.ragflow.retrieve import (
@@ -62,22 +71,24 @@ _FOLLOWUP_SYSTEM_PROMPT = """你正在协助临床医生现场审阅并讨论一
 
 工作原则：
 1. 必须全程使用清晰、专业的临床中文回答医生的提问，不得在回答正文夹杂大段英文观察原文。
-2. 严格基于已有 CT 观察记录、补充影像追问结果与权威 ILD 指南回答，禁止编造未观察到的征象或未检出的文献。
-3. 当医生询问具体影像细节、征象分布、伴随结构改变或已有观察未覆盖的部位时，主动调用 inspect_ct，用简短、聚焦且不带病名诱导的英文客观问句向 3D CT 视觉工具核查，再结合返回的新观察编号用中文向医生解释结果。
-4. 当医生询问影像模式分级标准、指南门槛或定义依据时，调用 search_guidelines 查证。
-5. 若因非增强扫描、缺呼气相或层厚分辨率限制无法确认细微征象，如实向医生说明限制条件。
-6. 回答聚焦影像发现、模式依据与进一步影像检查建议，不使用系统内部开发术语。
+2. 严格基于已有 CT 观察记录、三维定量测量清单（Q1）、补充影像追问结果与权威 ILD 指南回答，禁止编造未观察到的征象或未检出的文献。
+3. 涉及主肺动脉/升主动脉径线与 PA/Ao 比值、五肺叶容积与萎缩、肺气肿比例（%LAA-950）、各肺叶非特异性高密度负荷及胸段食管（上中段 vs 近膈肌段）口径时，直接依据定量测量清单 Q1 作答，不得再调用 inspect_ct 去目测猜测尺寸。
+4. 当医生询问上腹部脏器（如肝、胆）或 ≤5 mm 独立微小结节等超出本次胸腔定量视野与 2 mm 视觉缩略图分辨率的问题时，如实向医生说明检查视野与分辨率边界，不硬猜、不强行调用 inspect_ct。
+5. 仅当医生询问具体胸部形态学细节、分布或已有观察未覆盖的胸内形态疑点时，才调用 inspect_ct（单轮追问最多核查 5 次）；每处疑点用 1 次简短、聚焦且不带病名诱导的英文客观问句向 3D CT 视觉工具核查（必要时至多补问 1 次）。
+6. 当医生询问影像模式分级标准、指南门槛或定义依据时，调用 search_guidelines 查证。
+7. 回答聚焦影像发现、定量边界、模式依据与进一步影像检查建议，不使用系统内部开发术语。
 """
 
 _SUGGEST_SYSTEM_PROMPT = """你正在为临床医生准备针对当前胸部 CT 影像 AI 的现场追问菜单。
-请严格围绕“能通过复看当前 3D CT 或结合权威影像指南回答”的问题，生成 3 到 4 个有增量价值的简短中文问题。
+请严格围绕“能通过复看当前 3D CT 胸部形态细节或结合权威影像指南回答”的问题，生成 3 到 4 个有增量价值的简短中文问题。
 要求：
 1. 全程使用简明中文，每题不超过 28 个字，不带序号。
 2. 优先覆盖两类问题：
-   - 初评尚未细查的其他客观 CT 细节（如对侧/膈面胸膜病变、肺气肿亚型与范围、食管/纵隔及腋窝淋巴结或主肺动脉细节）；
+   - 初评尚未细查的客观胸部形态细节（如对侧/膈面胸膜病变、小气道征象、纵隔及腋窝淋巴结或某肺叶纤维化形态细节）；
    - 结合 ILD 指南的影像模式解释或假设推演（如为何本例不直接归为典型或很可能 UIP、若临床证实某种暴露或自身抗体阳性时影像应如何重新解读）。
-3. 严格禁止以下三类无效问题：
-   - 不得重复初评已经追问过、或已明确因扫描条件/分辨率限制而无法确认的问题；
+3. 严格禁止以下四类无效问题：
+   - 不得重复初评已经明确回答、或已明确因扫描条件/分辨率限制（如 ≤5 mm 独立结节、上腹脏器）而无法确认的问题；
+   - 不得询问定量清单 Q1 已明确测出的尺寸类问题（如主肺动脉增不增宽、肺叶萎缩或食管口径）；
    - 不得询问患者临床病史（如是否有粉尘/石棉接触史、症状或血清抗体结果等 CT 图像看不到的信息）；
    - 不得询问机房或技师操作层面的问题（如原始扫描数据是否保留、能否补做重建等）。
 """
@@ -95,6 +106,9 @@ class DemoFollowupDeps(SpecialistRagDeps):
 
     ct_session: CTReadSession | None = None
     ct_trace: list[CTObservationRecord] = field(default_factory=list)
+    quant_record: CTQuantRecord | None = None
+    max_ct_probes_per_turn: int = 5
+    turn_ct_probe_count: int = 0
 
 
 def _choose_index(prompt: str, count: int) -> int:
@@ -103,6 +117,16 @@ def _choose_index(prompt: str, count: int) -> int:
         if choice.isdecimal() and 1 <= int(choice) <= count:
             return int(choice) - 1
         print(f"请输入 1 到 {count} 之间的数字编号。")
+
+
+def _prompt_cache_reuse(model_name: str) -> bool:
+    while True:
+        choice = input(f"是否复用 {model_name} 的缓存？[Y/n] > ").strip().lower()
+        if choice in {"", "y", "yes", "是"}:
+            return True
+        if choice in {"n", "no", "否"}:
+            return False
+        print("请输入 y 或 n，直接回车默认复用。")
 
 
 def _prompt_optional_anchors() -> BaseAnchors:
@@ -114,7 +138,7 @@ def _prompt_optional_anchors() -> BaseAnchors:
 
 
 def _select_study(images_dir: Path) -> StudyEntry:
-    stacks = scan_series(images_dir)
+    stacks = scan_unique_series(images_dir)
     studies = group_studies(stacks)
     if not studies:
         raise ValueError(f"未在 {images_dir} 中找到可用的 3D CT 序列。")
@@ -152,12 +176,16 @@ def _sanitize_case_id(name: str) -> str:
 def _format_series_line(series: CTSeriesInfo | None) -> str:
     if series is None:
         return "无影像序列"
+    number = f"序列 {series.parameters.number} | " if isinstance(series, DicomSeriesInfo) else ""
     thickness = f"{series.thickness} mm" if series.thickness else "未标注"
     kernel = series.kernel or "未标注"
     return (
-        f"检查日期 {series.study_date} | {series.label} | "
+        f"检查日期 {series.study_date} | {number}{series.label}（默认显示） | "
         f"层厚 {thickness} | {series.frames} 层 | 重建核 {kernel}"
     )
+
+
+_ZH_NUMERALS = ("一", "二", "三", "四", "五", "六", "七", "八", "九")
 
 
 def format_demo_markdown(
@@ -165,24 +193,40 @@ def format_demo_markdown(
     *,
     patient_label: str,
     qa_turns: list[tuple[str, str]],
+    qc_image_relpaths: dict[str, str] | None = None,
 ) -> str:
-    """将影像初评与现场追问记录排版为医生易读的 Markdown 纪要。"""
+    """将影像初评、定量清单与现场追问记录排版为医生易读的 Markdown 纪要。"""
     op = result.opinion
+    quant_line = (
+        f"已完成 TotalSegmentator 3D 定量测量（编号 `{result.ct_quant.obs_id}`）"
+        if result.ct_quant is not None
+        else "未运行定量测量"
+    )
     lines: list[str] = [
         f"# 影像科 ILD 辅助评估演示报告（{patient_label}）",
         "",
         f"- **病例标识**：`{op.case_id}`",
-        f"- **选用序列**：{_format_series_line(result.series)}",
+        f"- **检查日期**：{result.series.study_date if result.series else '未提供'}",
+        format_scan_metadata(result.series, result.ct_trace, result.ct_quant),
+        f"- **三维 CT 定量测量**：{quant_line}",
         f"- **三维 CT 视觉观察**：已完成 {len(result.ct_trace)} 次观察与核查（原始英文视觉留痕见同目录 `result.json`）",
         "",
-        "## 一、影像核心结论摘要",
-        op.clinical_summary,
-        "",
-        "## 二、分维度影像推理链",
     ]
 
+    sections: list[tuple[str, list[str]]] = [
+        ("影像核心结论摘要", [op.clinical_summary]),
+    ]
+    if result.ct_quant is not None:
+        sections.append(
+            (
+                f"三维 CT 定量测量清单（{result.ct_quant.obs_id}）",
+                [format_quant_markdown(result.ct_quant, qc_image_relpaths=qc_image_relpaths)],
+            )
+        )
+
+    reasoning_lines: list[str] = []
     if not op.reasoning_chain:
-        lines.append("- （无）")
+        reasoning_lines.append("- （无）")
     else:
         for idx, item in enumerate(op.reasoning_chain, start=1):
             refs: list[str] = []
@@ -191,52 +235,64 @@ def format_demo_markdown(
             if item.cited_chunk_ids:
                 refs.append("指南片段: " + ", ".join(item.cited_chunk_ids))
             suffix = f"（{'；'.join(refs)}）" if refs else ""
-            lines.append(f"{idx}. **{item.dimension}**：{item.finding}{suffix}")
+            reasoning_lines.append(f"{idx}. **{item.dimension}**：{item.finding}{suffix}")
+    sections.append(("分维度影像推理链", reasoning_lines))
 
-    lines.extend(["", "## 三、影像形态学模式及鉴别方向"])
+    diff_lines: list[str] = []
     if not op.differential_diagnoses:
-        lines.append("- 当前证据不足以形成明确的影像形态学鉴别方向。")
+        diff_lines.append("- 当前证据不足以形成明确的影像形态学鉴别方向。")
     else:
         for idx, cand in enumerate(op.differential_diagnoses, start=1):
             strength = _SUPPORT_LABELS.get(cand.support_strength, cand.support_strength)
-            lines.append(f"### {idx}. {cand.diagnosis}（{strength}）")
-            lines.append(f"- **综合依据**：{cand.rationale}")
+            diff_lines.append(f"### {idx}. {cand.diagnosis}（{strength}）")
+            diff_lines.append(f"- **综合依据**：{cand.rationale}")
             if cand.supporting_fact_ids:
-                lines.append(f"- **对应 CT 观察**：{', '.join(cand.supporting_fact_ids)}")
+                diff_lines.append(f"- **对应 CT 观察**：{', '.join(cand.supporting_fact_ids)}")
             if cand.against_or_limiting_points:
-                lines.append(f"- **限制或不支持点**：{'；'.join(cand.against_or_limiting_points)}")
+                diff_lines.append(f"- **限制或不支持点**：{'；'.join(cand.against_or_limiting_points)}")
             if cand.cross_specialty_dependencies:
-                lines.append(f"- **需他科验证条件**：{'；'.join(cand.cross_specialty_dependencies)}")
-            lines.append("")
+                diff_lines.append(f"- **需他科验证条件**：{'；'.join(cand.cross_specialty_dependencies)}")
+            diff_lines.append("")
+    sections.append(("影像形态学模式及鉴别方向", diff_lines))
 
-    lines.extend(["## 四、影像科待补检查与技术局限"])
+    gap_lines: list[str] = []
     if not op.evidence_gaps:
-        lines.append("- 无额外影像检查缺口。")
+        gap_lines.append("- 无额外影像检查缺口。")
     else:
         for gap in op.evidence_gaps:
             status = "已开待回报" if gap.is_pending else "待补/受限"
-            lines.append(f"- **[{status}] {gap.item}**：{gap.reason_needed}")
+            gap_lines.append(f"- **[{status}] {gap.item}**：{gap.reason_needed}")
+    sections.append(("影像科待补检查与技术局限", gap_lines))
 
-    lines.extend(["", "## 五、建议临床专科核查的问题"])
+    query_lines: list[str] = []
     if not op.cross_specialty_queries:
-        lines.append("- 暂无。")
+        query_lines.append("- 暂无。")
     else:
         for q in op.cross_specialty_queries:
-            lines.append(f"- **向 {q.target_specialty} 核查**：{q.question}（线索：{q.clinical_context}）")
+            query_lines.append(f"- **向 {q.target_specialty} 核查**：{q.question}（线索：{q.clinical_context}）")
+    sections.append(("建议临床专科核查的问题", query_lines))
 
-    lines.extend(["", "## 六、参考指南依据"])
+    guide_lines: list[str] = []
     if not op.cited_guidelines:
-        lines.append("- 本次未引用特定指南片段。")
+        guide_lines.append("- 本次未引用特定指南片段。")
     else:
         for cite in op.cited_guidelines:
-            lines.append(f"- `{cite.chunk_id}` 《{cite.document_name}》：{cite.key_point}")
+            guide_lines.append(f"- `{cite.chunk_id}` 《{cite.document_name}》：{cite.key_point}")
+    sections.append(("参考指南依据", guide_lines))
 
     if qa_turns:
-        lines.extend(["", "## 七、医生现场追问记录", ""])
+        qa_lines: list[str] = [""]
         for idx, (question, answer) in enumerate(qa_turns, start=1):
-            lines.append(f"### 追问 {idx}：{question}")
-            lines.append(answer)
-            lines.append("")
+            qa_lines.append(f"### 追问 {idx}：{question}")
+            qa_lines.append(answer)
+            qa_lines.append("")
+        sections.append(("医生现场追问记录", qa_lines))
+
+    for sec_idx, (title, body_lines) in enumerate(sections):
+        num = _ZH_NUMERALS[sec_idx] if sec_idx < len(_ZH_NUMERALS) else str(sec_idx + 1)
+        lines.append(f"## {num}、{title}")
+        lines.extend(body_lines)
+        lines.append("")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -255,9 +311,15 @@ def _build_followup_agent(model: Model) -> Agent[DemoFollowupDeps, str]:
         clean_question = question.strip()
         if not clean_question:
             raise ModelRetry("追问内容不能为空，请提供聚焦的英文客观影像征象问句。")
+        if ctx.deps.turn_ct_probe_count >= ctx.deps.max_ct_probes_per_turn:
+            raise ModelRetry(
+                f"已达到本轮现场追问三维复核上限（{ctx.deps.max_ct_probes_per_turn} 次），"
+                "请结合已有 Q1 定量清单与 CT 观察直接回复医生；超出视野或分辨率限制之处如实说明。"
+            )
         assert ctx.deps.ct_session is not None
         print("  [复核 3D CT] 正在复核三维影像细节……", flush=True)
         record = ctx.deps.ct_session.ask(clean_question)
+        ctx.deps.turn_ct_probe_count += 1
         ctx.deps.ct_trace.append(record)
         return f"[{record.obs_id}]\n{record.text}"
 
@@ -295,16 +357,14 @@ def _generate_suggested_followups(
         output_type=SuggestedFollowups,
         system_prompt=_SUGGEST_SYSTEM_PROMPT,
     )
-    initial_probes = [
-        obs.prompt for obs in result.ct_trace if obs.kind == "probe"
-    ]
-    probes_block = (
-        "\n".join(f"- {q}" for q in initial_probes)
-        if initial_probes
-        else "无"
+    quant_block = (
+        format_quant_for_prompt(result.ct_quant)
+        if result.ct_quant is not None
+        else "无定量清单"
     )
     prompt = (
-        f"初评已经向 3D CT 追问并核查过的问题（请勿重复）：\n{probes_block}\n\n"
+        f"序列参数：\n{format_scan_metadata(result.series, result.ct_trace, result.ct_quant)}\n\n"
+        f"三维 CT 定量测量清单（已测出项请勿再作为疑点推荐）：\n{quant_block}\n\n"
         f"影像科初评结构化结论：\n{result.opinion.model_dump_json(indent=2)}\n\n"
         "请生成 3 到 4 个适合医生现场向影像 AI 追问的中文问题。"
     )
@@ -317,11 +377,32 @@ def _generate_suggested_followups(
 
 
 def _format_progress_zh(message: str) -> str:
-    if message.startswith("影像追问："):
-        return "正在复核三维 CT 影像细节……"
     if message.startswith("指南检索："):
         return "正在检索 ILD 影像指南依据……"
     return message
+
+
+def _ensure_demo_qc_images(
+    output_dir: Path,
+    quant_record: CTQuantRecord | None,
+) -> dict[str, str]:
+    if quant_record is None:
+        return {}
+    relpaths: dict[str, str] = {}
+    for key, src_str, filename in (
+        ("vessels", quant_record.qc_images.vessels_png, "qc_vessels.png"),
+        ("esophagus", quant_record.qc_images.esophagus_png, "qc_esophagus.png"),
+    ):
+        if not src_str:
+            continue
+        src = Path(src_str)
+        if not src.is_file():
+            continue
+        dst = output_dir / filename
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        relpaths[key] = filename
+    return relpaths
 
 
 def _save_demo_artifacts(
@@ -335,15 +416,22 @@ def _save_demo_artifacts(
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "report.md"
     json_path = output_dir / "result.json"
+    qc_relpaths = _ensure_demo_qc_images(output_dir, result.ct_quant)
 
     report_path.write_text(
-        format_demo_markdown(result, patient_label=patient_label, qa_turns=qa_turns),
+        format_demo_markdown(
+            result,
+            patient_label=patient_label,
+            qa_turns=qa_turns,
+            qc_image_relpaths=qc_relpaths,
+        ),
         encoding="utf-8",
     )
     payload = {
         "patient_label": patient_label,
         "initial_review": result.opinion.model_dump(),
         "series": result.series.model_dump() if result.series is not None else None,
+        "ct_quant": result.ct_quant.model_dump() if result.ct_quant is not None else None,
         "ct_trace": [obs.model_dump() for obs in result.ct_trace],
         "retrieval_trace": [item.model_dump() for item in retrieval_trace],
         "followup_qa": [{"question": q, "answer": a} for q, a in qa_turns],
@@ -373,36 +461,54 @@ def main() -> None:
     )
     parser.add_argument("--config", type=Path, default=None, help="Path to llm.yaml config.")
     parser.add_argument("--ct-config", type=Path, default=None, help="Path to ct_reader.yaml config.")
-    parser.add_argument("--no-ct-cache", action="store_true", help="Disable ct_reader disk cache.")
-    parser.add_argument("--max-ct-probes", type=int, default=3, help="Max CT probes during initial review.")
+    parser.add_argument("--quant-config", type=Path, default=None, help="Path to ct_quant.yaml config.")
+    parser.add_argument("--no-ct-cache", action="store_true", help="Disable ct_reader and ct_quant disk cache.")
     args = parser.parse_args()
 
     print("=== ILD-MDD 影像科智能体独立临床演示 ===")
     study = _select_study(args.images_dir)
-    selected_stack = select_best_series(study.series)
-    print(f"\n已自动优选序列：{_format_series_line(selected_stack.info)}")
+    selected_stack = select_visual_series(study.series)
+    selected_quant_stack = select_quant_series(study.series)
+    if selected_stack.paths == selected_quant_stack.paths:
+        print(f"\n已自动优选序列（视觉与定量共用）：{_format_series_line(selected_stack.info)}")
+    else:
+        print(f"\n已自动优选视觉序列：{_format_series_line(selected_stack.info)}")
+        print(f"已自动优选定量序列：{_format_series_line(selected_quant_stack.info)}")
 
+    use_ct_cache = not args.no_ct_cache and _prompt_cache_reuse("NV-Reason-CT（视觉阅片）")
+    use_quant_cache = not args.no_ct_cache and _prompt_cache_reuse("TotalSegmentator（定量测量）")
     anchors = _prompt_optional_anchors()
     case_id = _sanitize_case_id(study.patient_name)
     view = RadiologyView(base_anchors=anchors, hrct_dicom_path=str(args.images_dir))
 
     llm_cfg = load_llm_config("radiology", config_path=args.config)
     ct_cfg = load_ct_reader_config(config_path=args.ct_config)
+    quant_cfg = load_ct_quant_config(config_path=args.quant_config)
     resolved_model, params = resolve_specialist_model("radiology", None, llm_cfg)
     effective_max_steps = resolve_effective_max_steps("radiology", params, None)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = args.output_dir / f"{stamp}_{case_id}"
 
+    print("\n开始运行影像科独立评估……", flush=True)
+    print("  [进展] 正在进行 3D CT 定量分割与几何测量（Q1）……", flush=True)
+    quant_record = run_ct_quant(
+        series_stack=selected_quant_stack,
+        config=quant_cfg,
+        use_cache=use_quant_cache,
+        qc_output_dir=run_dir,
+    )
+
+    print(f"  [Q1] {'已复用缓存' if quant_record.cached else '已重新计算'}", flush=True)
+
     with (
         CTReadSession(
             series_stack=selected_stack,
             config=ct_cfg,
-            use_cache=not args.no_ct_cache,
+            use_cache=use_ct_cache,
         ) as ct_session,
         RagFlowRetriever() as retriever,
     ):
-        print("\n开始运行影像科独立评估……", flush=True)
         result = run_radiology_review(
             case_id,
             view,
@@ -410,17 +516,21 @@ def main() -> None:
             config=params,
             retriever=retriever,
             ct_session=ct_session,
+            quant_record=quant_record,
             max_steps=effective_max_steps,
-            max_ct_probes=args.max_ct_probes,
             on_progress=lambda msg: print(f"  [进展] {_format_progress_zh(msg)}", flush=True),
         )
 
+        print(f"  [CT1] {'已复用缓存' if result.ct_trace[0].cached else '已重新阅片'}", flush=True)
+
         qa_turns: list[tuple[str, str]] = []
         all_retrieval_trace = list(result.retrieval_trace)
+        qc_relpaths = _ensure_demo_qc_images(run_dir, result.ct_quant)
         report_text = format_demo_markdown(
             result,
             patient_label=study.patient_name,
             qa_turns=qa_turns,
+            qc_image_relpaths=qc_relpaths,
         )
         print("\n" + "=" * 72)
         print(report_text)
@@ -434,6 +544,9 @@ def main() -> None:
             retrieval_trace=all_retrieval_trace,
         )
         print(f"\n评估结果已保存至：{report_path}")
+        for key, label in (("vessels", "大血管测量质控图"), ("esophagus", "胸段食管测量质控图")):
+            if key in qc_relpaths:
+                print(f"  {label}：{(run_dir / qc_relpaths[key])}")
 
         print("\n正在整理本例推荐追问……", flush=True)
         suggestions = _generate_suggested_followups(resolved_model, params, result)
@@ -447,6 +560,8 @@ def main() -> None:
             population_group=infer_population_group(anchors.age),
             ct_session=ct_session,
             ct_trace=list(result.ct_trace),
+            quant_record=result.ct_quant,
+            max_ct_probes_per_turn=5,
         )
 
         while True:
@@ -470,6 +585,11 @@ def main() -> None:
             obs_block = "\n\n".join(
                 f"[{obs.obs_id}]\n{obs.text}" for obs in deps.ct_trace
             )
+            quant_block = (
+                format_quant_for_prompt(deps.quant_record)
+                if deps.quant_record is not None
+                else "无"
+            )
             history_block = (
                 "\n\n".join(
                     f"Q: {q}\nA: {a}" for q, a in qa_turns[-4:]
@@ -479,12 +599,14 @@ def main() -> None:
             )
             followup_prompt = (
                 f"患者基础信息：{anchors.model_dump_json()}\n"
-                f"序列参数：{_format_series_line(result.series)}\n\n"
+                f"序列参数：\n{format_scan_metadata(result.series, result.ct_trace, result.ct_quant)}\n\n"
+                f"三维 CT 定量测量清单：\n{quant_block}\n\n"
                 f"影像科初评结构化结论：\n{result.opinion.model_dump_json(indent=2)}\n\n"
                 f"已有 CT 视觉观察记录：\n{obs_block}\n\n"
                 f"此前演示问答：\n{history_block}\n\n"
                 f"医生最新提问：{question}"
             )
+            deps.turn_ct_probe_count = 0
             trace_start = len(deps.retrieval_trace)
             response = followup_agent.run_sync(
                 followup_prompt,

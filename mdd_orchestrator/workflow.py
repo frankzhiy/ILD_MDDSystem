@@ -25,6 +25,7 @@ from agents.specialist_runtime import (
     SpecialistRecheckRunResult,
     collect_valid_chunk_ids,
 )
+from configs.ct_quant_config import CTQuantConfig
 from configs.ct_reader_config import CTReaderConfig
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
 from intake.run import run_intake
@@ -44,6 +45,8 @@ from schemas.mdd_state import (
     TargetedQuery,
 )
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
+from tools.ct_input import open_ct_session
+from tools.ct_quant import CTQuantRecord, run_ct_quant
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ct_reader.session import CTReadSession
@@ -66,10 +69,10 @@ class _GraphState(TypedDict, total=False):
     shared_state: SharedMDDState
     last_round_dispatched: bool
     ct_series: CTSeriesInfo | None
+    ct_quant: CTQuantRecord | None
     raw_ct_observations: list[CTObservationRecord]
     retrieval_traces_by_role: dict[str, list[RetrievalResult]]
     recheck_calls_by_specialty: dict[Specialty, int]
-    ct_probes_pass1: int
     ct_probes_pass2: int
     elapsed_seconds_by_node: dict[str, float]
     decision: MDDDecision
@@ -139,6 +142,7 @@ def _run_recheck_for_specialty(
     prior_retrieval_trace: Sequence[RetrievalResult],
     queries: Sequence[TargetedQuery],
     ct_series: CTSeriesInfo | None,
+    ct_quant: CTQuantRecord | None,
     ct_session: CTReaderSession | None,
     retriever: GuidelineRetriever,
     max_ct_probes: int,
@@ -157,6 +161,7 @@ def _run_recheck_for_specialty(
             queries=queries,
             prior_retrieval_trace=prior_retrieval_trace,
             series=ct_series,
+            quant_record=ct_quant,
             model=model,
             config=config,
             retriever=retriever,
@@ -215,9 +220,11 @@ def run_mdd_workflow(
     use_ct_cache: bool = True,
     force_refresh_intake: bool = False,
     ct_config: CTReaderConfig | None = None,
+    ct_quant_config: CTQuantConfig | None = None,
     on_progress: Callable[[str], None] | None = None,
     retriever: GuidelineRetriever | None = None,
     ct_session: CTReaderSession | None = None,
+    ct_quant_record: CTQuantRecord | None = None,
     role_models: dict[str, Model] | None = None,
     role_configs: dict[str, LLMConfig | LLMParams] | None = None,
 ) -> tuple[MDDTrace, Path | None]:
@@ -255,7 +262,7 @@ def run_mdd_workflow(
                 return owned_ct_session
             dicom_path = views.radiology_view.hrct_dicom_path
             if dicom_path is not None and dicom_path.strip():
-                owned_ct_session = CTReadSession(
+                owned_ct_session = open_ct_session(
                     dicom_path,
                     config=ct_config,
                     use_cache=use_ct_cache,
@@ -301,7 +308,6 @@ def run_mdd_workflow(
                 "raw_ct_observations": [],
                 "retrieval_traces_by_role": {},
                 "recheck_calls_by_specialty": {},
-                "ct_probes_pass1": 0,
                 "ct_probes_pass2": 0,
                 "elapsed_seconds_by_node": elapsed,
             }
@@ -320,21 +326,36 @@ def run_mdd_workflow(
             if isinstance(active_retriever, RagFlowRetriever):
                 active_retriever.load_catalog()
 
-            active_ct = _ensure_ct_session(views)
+            def _run_radiology_initial() -> Any:
+                active_quant = ct_quant_record
+                dicom_path = views.radiology_view.hrct_dicom_path
+                if (
+                    active_quant is None
+                    and ct_session is None
+                    and dicom_path is not None
+                    and dicom_path.strip()
+                ):
+                    _notify(on_progress, "正在进行 3D CT 定量分割与几何测量（Q1）……")
+                    active_quant = run_ct_quant(
+                        dicom_path,
+                        config=ct_quant_config,
+                        use_cache=use_ct_cache,
+                    )
+                active_ct = _ensure_ct_session(views)
+                return run_radiology_review(
+                    views.case_id,
+                    views.radiology_view,
+                    model=models_map.get("radiology"),
+                    config=configs_map.get("radiology"),
+                    retriever=active_retriever,
+                    ct_session=active_ct,
+                    quant_record=active_quant,
+                    on_progress=on_progress,
+                )
 
             with ThreadPoolExecutor(max_workers=len(shared.active_specialties)) as pool:
                 futures: dict[Specialty, Any] = {
-                    "radiology": pool.submit(
-                        run_radiology_review,
-                        views.case_id,
-                        views.radiology_view,
-                        model=models_map.get("radiology"),
-                        config=configs_map.get("radiology"),
-                        retriever=active_retriever,
-                        ct_session=active_ct,
-                        max_ct_probes=max_ct_probes,
-                        on_progress=on_progress,
-                    ),
+                    "radiology": pool.submit(_run_radiology_initial),
                     "pulmonology": pool.submit(
                         run_pulmonology_review,
                         views.case_id,
@@ -365,8 +386,8 @@ def run_mdd_workflow(
                 initial_opinions: dict[Specialty, SpecialistOpinion] = {}
                 retrieval_traces = dict(state.get("retrieval_traces_by_role", {}))
                 ct_series: CTSeriesInfo | None = None
+                ct_quant: CTQuantRecord | None = None
                 raw_ct_obs: list[CTObservationRecord] = []
-                pass1_probes = 0
 
                 for spec in shared.active_specialties:
                     res = futures[spec].result()
@@ -374,10 +395,8 @@ def run_mdd_workflow(
                     retrieval_traces[spec] = list(res.retrieval_trace)
                     if spec == "radiology":
                         ct_series = res.series
+                        ct_quant = res.ct_quant
                         raw_ct_obs = list(res.ct_trace)
-                        pass1_probes = sum(
-                            1 for rec in res.ct_trace if rec.kind == "probe"
-                        )
 
             updated_shared = shared.model_copy(
                 update={
@@ -390,9 +409,9 @@ def run_mdd_workflow(
             return {
                 "shared_state": updated_shared,
                 "ct_series": ct_series,
+                "ct_quant": ct_quant,
                 "raw_ct_observations": raw_ct_obs,
                 "retrieval_traces_by_role": retrieval_traces,
-                "ct_probes_pass1": pass1_probes,
                 "elapsed_seconds_by_node": elapsed,
             }
 
@@ -438,6 +457,7 @@ def run_mdd_workflow(
             recheck_calls = dict(state.get("recheck_calls_by_specialty", {}))
             pass2_probes = state.get("ct_probes_pass2", 0)
             ct_series = state.get("ct_series")
+            ct_quant = state.get("ct_quant")
             all_responses: list[QueryResponse] = []
 
             if dispatched:
@@ -463,6 +483,7 @@ def run_mdd_workflow(
                             prior_retrieval_trace=retrieval_traces.get(spec, ()),
                             queries=spec_queries,
                             ct_series=ct_series,
+                            ct_quant=ct_quant,
                             ct_session=active_ct,
                             retriever=active_retriever,
                             max_ct_probes=max_ct_probes,
@@ -642,7 +663,6 @@ def run_mdd_workflow(
                 recheck_calls_by_specialty=dict(
                     state.get("recheck_calls_by_specialty", {})
                 ),
-                ct_probes_pass1=state.get("ct_probes_pass1", 0),
                 ct_probes_pass2=state.get("ct_probes_pass2", 0),
                 rag_calls_by_role={
                     role: len(traces) for role, traces in retrieval_traces.items()
@@ -666,6 +686,7 @@ def run_mdd_workflow(
                 ablation_mode=shared.ablation_mode,
                 llm_metadata=llm_metadata,
                 ct_series=state.get("ct_series"),
+                ct_quant=state.get("ct_quant"),
                 case_views=views,
                 initial_opinions=shared.initial_opinions,
                 latest_opinions=shared.latest_opinions,

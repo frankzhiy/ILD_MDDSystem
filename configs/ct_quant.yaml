@@ -1,0 +1,7 @@
+# 本地 TotalSegmentator 3D CT 定量测量工具运行参数（独立 conda 环境隔离，非敏感参数唯一来源）
+
+totalseg_python: /opt/anaconda3/envs/totalseg/bin/python
+device: mps
+enable_mps_fallback: true
+timeout_seconds: 600
+cache_dir: outputs/ct_quant_cache

@@ -21,6 +21,14 @@ from mdd_orchestrator.workflow import run_mdd_workflow
 from schemas.case_views import CaseInput, CaseViews
 from schemas.mdd_state import AblationMode
 from tests.factories import make_intake
+from tools.ct_quant import (
+    CTQuantRecord,
+    EsophagusMetrics,
+    EsophagusSegmentMetrics,
+    LungLobeMetrics,
+    LungMetrics,
+    VesselMetrics,
+)
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ragflow.retrieve import (
@@ -463,11 +471,14 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     assert (out_dir / "report.md").is_file()
     assert (out_dir / "trace.json").is_file()
     assert (out_dir / "report.html").is_file()
+    for filename in ("report.md", "report.html"):
+        assert "视觉原始输入" in (out_dir / filename).read_text(encoding="utf-8")
 
     assert trace.metrics.active_specialties == ["radiology", "pulmonology", "rheumatology"]
     assert "pathology" not in trace.initial_opinions
     assert trace.metrics.arbitration_rounds_used == 2
     assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1}
+    assert trace.metrics.ct_probes_pass1 == 0
     assert trace.metrics.ct_probes_pass2 == 1
     assert [r.obs_id for r in trace.raw_ct_observations] == ["CT1", "CT2"]
     assert trace.decision.final_stage == 2
@@ -613,3 +624,75 @@ def test_workflow_propagates_tool_errors_without_swallowing() -> None:
                 "reporter": _reporter_model(),
             },
         )
+
+
+def test_workflow_propagates_ct_quant_to_trace() -> None:
+    quant = CTQuantRecord(
+        obs_id="Q1",
+        spacing_mm=(0.88, 0.88, 1.0),
+        shape_xyz=(512, 512, 329),
+        lung=LungMetrics(
+            total_volume_ml=4066.0,
+            right_volume_ml=2182.6,
+            left_volume_ml=1883.4,
+            lower_lobes_volume_ml=994.7,
+            lower_lobes_ratio_pct=24.5,
+            lobes=[
+                LungLobeMetrics(
+                    lobe="lung_upper_lobe_right",
+                    lobe_zh="右上叶",
+                    volume_ml=1380.9,
+                    mean_hu=-811.3,
+                    emphysema_pct=0.13,
+                    high_attenuation_pct=10.99,
+                )
+            ],
+        ),
+        vessels=VesselMetrics(
+            mpa_diameter_3d_mm=31.8,
+            mpa_diameter_2d_mm=33.0,
+            aao_diameter_3d_mm=34.7,
+            aao_diameter_2d_mm=34.7,
+            pa_ao_ratio_3d=0.92,
+            pa_ao_ratio_2d=0.95,
+            slice_z=197,
+            mpa_center_xy=(223.0, 238.0),
+            aao_center_xy=(240.0, 290.0),
+        ),
+        esophagus=EsophagusMetrics(
+            upper_mid=EsophagusSegmentMetrics(
+                inscribed_median_mm=9.5,
+                inscribed_p90_mm=12.0,
+                inscribed_max_mm=15.2,
+                equiv_max_mm=18.8,
+                max_slice_z=210,
+                max_center_xy=(250.0, 210.0),
+            ),
+            lower_third=EsophagusSegmentMetrics(
+                inscribed_median_mm=15.2,
+                inscribed_p90_mm=20.1,
+                inscribed_max_mm=23.0,
+                equiv_max_mm=29.0,
+                max_slice_z=75,
+                max_center_xy=(252.0, 205.0),
+            ),
+        ),
+    )
+    trace, _ = run_mdd_workflow(
+        case_views=_make_views(has_hrct=True),
+        ablation_mode="A",
+        max_rounds=1,
+        save_outputs=False,
+        retriever=_StubRetriever(),
+        ct_session=_StubCTSession(),
+        ct_quant_record=quant,
+        role_configs=_role_configs(),
+        role_models={
+            "radiology": _specialist_model("radiology", has_hrct=True),
+            "pulmonology": _specialist_model("pulmonology"),
+            "rheumatology": _specialist_model("rheumatology"),
+            "chair": _chair_model_for_workflow(dispatch_round1=[]),
+            "reporter": _reporter_model(),
+        },
+    )
+    assert trace.ct_quant is quant

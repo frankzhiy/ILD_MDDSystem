@@ -6,10 +6,13 @@ import argparse
 from pathlib import Path
 
 from agents.radiology_agent.agent import run_radiology_review
+from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import load_llm_config
 from intake.run import run_intake
 from schemas.case_views import BaseAnchors, CaseInput, CaseViews, RadiologyView
+from tools.ct_metadata import format_scan_metadata
+from tools.ct_quant import format_quant_for_prompt
 
 
 def _load_radiology_view(
@@ -79,6 +82,7 @@ def main() -> None:
     parser.add_argument("--bmi", default=None, help="Optional patient BMI anchor (used when input_file is omitted).")
     parser.add_argument("--config", type=Path, default=None, help="Path to llm.yaml config.")
     parser.add_argument("--ct-config", type=Path, default=None, help="Path to ct_reader.yaml config.")
+    parser.add_argument("--quant-config", type=Path, default=None, help="Path to ct_quant.yaml config.")
     parser.add_argument("--model", default=None, help="Override APIYI model name.")
     parser.add_argument("--temperature", type=float, default=None, help="Override sampling temperature.")
     parser.add_argument(
@@ -89,7 +93,6 @@ def main() -> None:
     )
     parser.add_argument("--max-tokens", type=int, default=None, help="Override max output tokens.")
     parser.add_argument("--max-steps", type=int, default=None, help="Override max request steps.")
-    parser.add_argument("--max-ct-probes", type=int, default=3, help="Max CT visual follow-up probes.")
     parser.add_argument("--no-ct-cache", action="store_true", help="Disable ct_reader disk cache.")
     parser.add_argument(
         "--intake-cache-dir",
@@ -128,21 +131,28 @@ def main() -> None:
         max_steps=args.max_steps,
     )
     ct_cfg = load_ct_reader_config(config_path=args.ct_config)
+    quant_cfg = load_ct_quant_config(config_path=args.quant_config)
     run_result = run_radiology_review(
         case_id,
         view,
         config=cfg,
         ct_config=ct_cfg,
         use_ct_cache=not args.no_ct_cache,
-        max_ct_probes=args.max_ct_probes,
+        quant_config=quant_cfg,
+        use_quant_cache=not args.no_ct_cache,
     )
 
     if args.json:
         print(run_result.model_dump_json(indent=2))
         return
 
+    if run_result.series is not None:
+        print(format_scan_metadata(run_result.series, run_result.ct_trace, run_result.ct_quant))
     print("=== Radiology SpecialistOpinion ===")
     print(run_result.opinion.model_dump_json(indent=2))
+    if run_result.ct_quant is not None:
+        print("\n=== CT Quantitative Measurements (Q1) ===")
+        print(format_quant_for_prompt(run_result.ct_quant))
     print(f"\n=== CT Observation Trace ({len(run_result.ct_trace)} calls) ===")
     for obs in run_result.ct_trace:
         print(

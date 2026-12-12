@@ -19,6 +19,8 @@ from schemas.mdd_state import (
     ResolvedFalseGap,
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
+from tools.ct_input import DicomSeriesInfo
+from tools.ct_quant.schema import CTQuantRecord
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ragflow.retrieve import RetrievalResult
@@ -73,7 +75,8 @@ class MDDTrace(BaseModel):
     case_id: str
     ablation_mode: AblationMode
     llm_metadata: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    ct_series: CTSeriesInfo | None = None
+    ct_series: DicomSeriesInfo | CTSeriesInfo | None = None
+    ct_quant: CTQuantRecord | None = None
     case_views: CaseViews
     initial_opinions: dict[Specialty, SpecialistOpinion]
     latest_opinions: dict[Specialty, SpecialistOpinion]

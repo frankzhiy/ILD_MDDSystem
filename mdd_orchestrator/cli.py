@@ -100,7 +100,7 @@ def _interactive_select() -> tuple[Path, Path | None, AblationMode, int, int, bo
     mode = _ABLATION_MODES[mode_idx]
 
     max_rounds = _prompt_int("最大仲裁讨论轮次 max_rounds", 2)
-    max_ct_probes = _prompt_int("影像单轮 CT 追问上限 max_ct_probes", 3)
+    max_ct_probes = _prompt_int("影像 Pass 2 单轮 CT 追问上限 max_ct_probes", 3)
     reuse_cache = _prompt_yes_no("是否复用已有 intake / CT 缓存？", default=True)
     return case_path, dicom_path, mode, max_rounds, max_ct_probes, reuse_cache
 
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> None:
         help="Ablation mode (default: A).",
     )
     parser.add_argument("--max-rounds", type=int, default=2, help="Max arbitration rounds (default: 2).")
-    parser.add_argument("--max-ct-probes", type=int, default=3, help="Max CT probes per radiology run (default: 3).")
+    parser.add_argument("--max-ct-probes", type=int, default=3, help="Max CT probes per radiology recheck (default: 3).")
     parser.add_argument("--output-dir", type=Path, default=None, help="Output root directory (default: outputs/mdd).")
     parser.add_argument("--intake-cache-dir", type=Path, default=None, help="Optional intake cache directory.")
     parser.add_argument("--force-refresh-intake", action="store_true", help="Ignore existing intake cache.")

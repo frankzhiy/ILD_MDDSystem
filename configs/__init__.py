@@ -1,5 +1,9 @@
 """全局实验配置与各角色 LLM / 工具参数。"""
 
+from configs.ct_quant_config import (
+    CTQuantConfig,
+    load_ct_quant_config,
+)
 from configs.ct_reader_config import (
     CTReaderConfig,
     load_ct_reader_config,
@@ -20,6 +24,7 @@ from configs.ragflow_config import (
 )
 
 __all__ = [
+    "CTQuantConfig",
     "CTReaderConfig",
     "DEFAULT_APIYI_BASE_URL",
     "DEFAULT_CONFIG_PATH",
@@ -27,6 +32,7 @@ __all__ = [
     "LLMParams",
     "RagFlowConfig",
     "RagFlowParams",
+    "load_ct_quant_config",
     "load_ct_reader_config",
     "load_llm_config",
     "load_llm_params",
