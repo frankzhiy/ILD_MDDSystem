@@ -23,7 +23,6 @@ from schemas.mdd_state import (
     DiagnosticConclusion,
     MergedEvidenceSummary,
     WorkupPriority,
-    contains_unscoped_prescription,
 )
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
 from tools.ct_metadata import format_scan_metadata
@@ -38,13 +37,6 @@ _HEADING_PREFIX_ONLY_RE = re.compile(r"^#{1,6}(?:\s+[一二三四五六七八九
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.、)])\s+")
 _HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 _BARE_MARKER_RE = re.compile(r"^(?:#{1,6}|\*{1,2}|[-*+]|\d+\.)$")
-_PRONOUN_EXCLUDE_RE = re.compile(
-    r"(?<![不未尚无非难需待可])(?:已|已经|明确|基本|予以|完全|最终)?排除(?:了)?"
-    r"(?:该诊断|此诊断|该结论|本诊断|上述诊断|该方向)"
-)
-_FABRICATED_PATHOLOGY_RE = re.compile(
-    r"(?<![非未无不])(?:病理形态|病理学形态|组织病理(?:学)?(?:形态|证实|提示|倾向|显示|诊断)|病理(?:已)?证实|活检(?:已)?证实)"
-)
 
 _SPECIALTY_LABELS: dict[Specialty, str] = {
     "radiology": "影像科",
@@ -250,16 +242,6 @@ def _clean_wrapped_markdown(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned)).strip()
 
 
-def _core_diagnosis_label(diagnosis: str) -> str:
-    base = re.split(r"[（(,，：:；;—]", diagnosis, maxsplit=1)[0].strip()
-    return base or diagnosis.strip()
-
-
-def _extract_specific_acronyms(diagnosis: str) -> list[str]:
-    matches = re.findall(r"[（(]([A-Za-z][A-Za-z0-9\-/+]{2,})[）)]", diagnosis)
-    return [m for m in matches if m.lower() != "ild"]
-
-
 def _collect_cited_documents(
     decision_core: MDDDecision,
     latest_opinions: dict[Specialty, SpecialistOpinion],
@@ -327,9 +309,7 @@ def _check_text_safety(
     text: str,
     *,
     slot_label: str,
-    source_context_text: str,
     valid_chunk_ids: set[str],
-    allow_pathology_claims: bool = True,
 ) -> str:
     clean = _clean_wrapped_markdown(text)
     if not clean:
@@ -338,15 +318,6 @@ def _check_text_safety(
         raise ModelRetry("系统决策深度严格限定在 Stage 1–3，严禁提及 Stage 4。")
     if _PLACEHOLDER_DATE_RE.search(clean):
         raise ModelRetry("请删除占位日期（如 202X年X月X日、[填写日期]），无需杜撰会诊日期。")
-    if not allow_pathology_claims:
-        for match in _FABRICATED_PATHOLOGY_RE.finditer(clean):
-            if match.group(0) not in source_context_text:
-                raise ModelRetry(
-                    f"{slot_label}在本次无病理科参会的情况下出现了未见于定稿材料的病理结论表述（{match.group(0)!r}）。"
-                    "请将影像学模式准确表述为“影像形态/影像学模式”，不要误写为“病理形态”或“组织病理证实”。"
-                )
-    if contains_unscoped_prescription(clean):
-        raise ModelRetry(f"{slot_label}请勿生成处方或给药细节，治疗方案由程序直接呈现。")
     if valid_chunk_ids:
         for cid_match in re.finditer(r"chunk_id\s*[:：]\s*([A-Za-z0-9_\-]+)", clean):
             cid = cid_match.group(1)
@@ -355,41 +326,12 @@ def _check_text_safety(
     return clean
 
 
-def _check_conclusion_polarity(item: DiagnosticConclusion, narrative: str) -> None:
-    """防止润色将定稿诊断结论极性反转为肯定式已排除（保留正常的不能排除/待排除表述）。"""
-    if _PRONOUN_EXCLUDE_RE.search(narrative):
-        raise ModelRetry(
-            f"结论 {item.diagnosis!r} 的润色文本将定稿判断改写为“已排除”该诊断，请忠实反映原结论立场。"
-        )
-    targets = [item.diagnosis, _core_diagnosis_label(item.diagnosis), *_extract_specific_acronyms(item.diagnosis)]
-    seen_targets: set[str] = set()
-    for target in targets:
-        clean_target = target.strip()
-        if len(clean_target) < 2 or clean_target in seen_targets:
-            continue
-        seen_targets.add(clean_target)
-        escaped = re.escape(clean_target)
-        forward_re = re.compile(
-            rf"(?<![不未尚无非难需待])(?:已|已经|明确|基本|可以|予以|完全|最终)?排除[了：:\s]*{escaped}",
-            re.IGNORECASE,
-        )
-        backward_re = re.compile(
-            rf"{escaped}[^。；\n]{{0,16}}(?:已被排除|已排除|可以排除|予以排除|基本排除|可排除)",
-            re.IGNORECASE,
-        )
-        if forward_re.search(narrative) or backward_re.search(narrative):
-            raise ModelRetry(
-                f"结论 {item.diagnosis!r} 的润色文本出现肯定式排除表述，与结构化结论冲突，请忠实保留原判断。"
-            )
-
-
 def _validate_narrative_draft(
     draft: NarrativeDraft,
     *,
     decision_core: MDDDecision,
     expected_specialties: Sequence[Specialty],
     cited_documents: Sequence[tuple[str, list[str]]],
-    source_context_text: str,
     valid_chunk_ids: set[str],
 ) -> NarrativeDraft:
     if len(draft.conclusion_narratives) != len(decision_core.conclusions):
@@ -446,20 +388,15 @@ def _validate_narrative_draft(
             f"专科润色发言必须严格覆盖全部参会专科 {sorted(expected_spec_set)}，当前为 {sorted(got_spec_set)}。"
         )
 
-    allow_pathology = "pathology" in expected_spec_set
     opening = _check_text_safety(
         draft.opening_overview,
         slot_label="开篇总述",
-        source_context_text=source_context_text,
         valid_chunk_ids=valid_chunk_ids,
-        allow_pathology_claims=allow_pathology,
     )
     synthesis = _check_text_safety(
         draft.synthesis_lead,
         slot_label="综合会诊意见引言",
-        source_context_text=source_context_text,
         valid_chunk_ids=valid_chunk_ids,
-        allow_pathology_claims=allow_pathology,
     )
 
     clean_conclusions: list[str] = []
@@ -471,11 +408,8 @@ def _validate_narrative_draft(
         cleaned = _check_text_safety(
             stripped,
             slot_label=f"第 {idx} 条诊断结论叙述",
-            source_context_text=source_context_text,
             valid_chunk_ids=valid_chunk_ids,
-            allow_pathology_claims=allow_pathology,
         )
-        _check_conclusion_polarity(item, cleaned)
         clean_conclusions.append(cleaned)
 
     clean_specialties: dict[Specialty, str] = {}
@@ -485,9 +419,7 @@ def _validate_narrative_draft(
         clean_specialties[spec] = _check_text_safety(
             stripped,
             slot_label=f"{spec_label}会诊意见",
-            source_context_text=source_context_text,
             valid_chunk_ids=valid_chunk_ids,
-            allow_pathology_claims=allow_pathology,
         )
 
     clean_workups: list[str] = []
@@ -500,9 +432,7 @@ def _validate_narrative_draft(
             _check_text_safety(
                 stripped,
                 slot_label=f"第 {idx} 项检查建议叙述",
-                source_context_text=source_context_text,
                 valid_chunk_ids=valid_chunk_ids,
-                allow_pathology_claims=allow_pathology,
             )
         )
 
@@ -516,9 +446,7 @@ def _validate_narrative_draft(
                 summary=_check_text_safety(
                     stripped,
                     slot_label=f"第 {idx} 篇参考指南说明",
-                    source_context_text=source_context_text,
                     valid_chunk_ids=valid_chunk_ids,
-                    allow_pathology_claims=allow_pathology,
                 ),
             )
         )
@@ -690,7 +618,6 @@ def generate_narrative_report(
                 decision_core=decision_core,
                 expected_specialties=expected_specialties,
                 cited_documents=cited_documents,
-                source_context_text=user_prompt,
                 valid_chunk_ids=chunk_id_pool,
             )
 

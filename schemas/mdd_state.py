@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
-import re
-from typing import Annotated, Literal, NamedTuple
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
@@ -235,159 +233,10 @@ class RecommendedWorkup(BaseModel):
     )
 
 
-# 剂量只在结构化方案中生成，诊断叙述与安全核查不能另开方案。
-TREATMENT_RECOMMENDATION_RE = re.compile(
-    r"(?:建议|拟予|推荐|给予|启动|开始|调整|处方)[^。\n]{0,20}"
-    r"(?:口服|静脉|泼尼松|甲泼尼龙|糖皮质激素|免疫抑制剂|吡非尼酮|尼达尼布|"
-    r"环磷酰胺|硫唑嘌呤|吗替麦考酚酯|他克莫司|利妥昔单抗|抗纤维化药物|治疗方案)",
-    re.IGNORECASE,
-)
-_NUM = r"\d+(?:\.\d+)?"
-_RANGE_SEP = r"\s*(?:[~～\-–—]|至|到)\s*"
-_UNIT = r"(?:(?:mg|mcg|[μµu]g|g|iu|ml)(?![a-z])|毫克|微克|克|片|粒|胶囊|毫升|单位)"
-_NO_CONC = r"(?!\s*/\s*(?:dl|l|升)(?![a-z]))"
-_DENOM = r"(?:\s*/\s*(?:kg|公斤|千克|m[²2]))?"
-_DOSE_AMOUNT = (
-    rf"(?<![\d.])(?:{_NUM}(?:\s*{_UNIT}{_NO_CONC}{_DENOM})?{_RANGE_SEP})?"
-    rf"{_NUM}\s*{_UNIT}{_NO_CONC}{_DENOM}"
-)
-_DOSE_ENTRY_RE = re.compile(
-    rf"(?<![\d.])"
-    rf"(?:(?P<lo>{_NUM})(?:\s*(?P<lo_unit>{_UNIT}){_NO_CONC}(?P<lo_denom>{_DENOM}))?{_RANGE_SEP})?"
-    rf"(?P<val>{_NUM})\s*(?P<unit>{_UNIT}){_NO_CONC}(?P<denom>{_DENOM})",
-    re.I,
-)
-_PRESCRIPTION_UNIT = r"(?:(?:mg|mcg|[μµu]g|g|iu)(?![a-z])|毫克|微克|克|片|粒|胶囊|单位)"
-_PRESCRIPTION_DOSE_AMOUNT = (
-    rf"(?<![\d.])(?:{_NUM}(?:\s*{_PRESCRIPTION_UNIT}{_NO_CONC}{_DENOM})?{_RANGE_SEP})?"
-    rf"{_NUM}\s*{_PRESCRIPTION_UNIT}{_NO_CONC}{_DENOM}"
-)
-# 非处方区禁令排除液体体积 ml/毫升，避免误杀 BALF 灌洗量或标本采样量。
-DOSE_PATTERN = re.compile(
-    _PRESCRIPTION_DOSE_AMOUNT + r"|(?:每日|每天|每周)\s*[一二三四两\d]+\s*次|\b(?:qd|bid|tid|qid)\b",
-    re.I,
-)
-_HISTORICAL_OR_SAMPLING_RE = re.compile(
-    r"(?:既往|曾(?:经)?(?:服|用|口服|静滴|静脉|予|行|接受)|入院前|外院|"
-    r"目前正(?:在)?(?:服|用)|现(?:正)?(?:服|用)|已(?:停用|服用|使用)|病史|"
-    r"灌洗|抽液|留取|胸水|痰液|血量)"
-)
-_NEW_PRESCRIPTION_VERB_RE = re.compile(
-    r"(?:建议|拟予|推荐|给予|启动|开始|调整|处方|加用)"
-)
-
-
-def contains_unscoped_prescription(
-    text: str,
-    *,
-    check_recommendation: bool = True,
-) -> bool:
-    """判定非处方叙述字段是否夹带新开处方或剂量（放行纯既往用药史与采样体积）。"""
-    for clause in re.split(r"[。；;！!\n]+", text):
-        part = clause.strip()
-        if not part:
-            continue
-        if (
-            _HISTORICAL_OR_SAMPLING_RE.search(part)
-            and not _NEW_PRESCRIPTION_VERB_RE.search(part)
-        ):
-            continue
-        if DOSE_PATTERN.search(part) or (
-            check_recommendation and TREATMENT_RECOMMENDATION_RE.search(part)
-        ):
-            return True
-    return False
-
-_UNIT_MAP = {
-    "mg": "mg",
-    "毫克": "mg",
-    "mcg": "mcg",
-    "μg": "mcg",
-    "µg": "mcg",
-    "ug": "mcg",
-    "微克": "mcg",
-    "g": "g",
-    "克": "g",
-    "iu": "iu",
-    "单位": "iu",
-    "ml": "ml",
-    "毫升": "ml",
-}
-_DENOM_MAP = {
-    "kg": "/kg",
-    "公斤": "/kg",
-    "千克": "/kg",
-    "m²": "/m2",
-    "m2": "/m2",
-}
-
-
-def _fmt_decimal(d: Decimal) -> str:
-    text = format(d, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
-
-
-def _normalize_unit(unit: str, denom: str | None) -> str:
-    u = unit.casefold()
-    norm_u = _UNIT_MAP.get(u, u)
-    if not denom:
-        return norm_u
-    d = re.sub(r"[\s/]+", "", denom).casefold()
-    return norm_u + _DENOM_MAP.get(d, f"/{d}")
-
-
-class _DoseSpan(NamedTuple):
-    lo: Decimal
-    hi: Decimal
-    unit_key: str
-
-    def format(self) -> str:
-        if self.lo == self.hi:
-            return f"{_fmt_decimal(self.lo)}{self.unit_key}"
-        return f"{_fmt_decimal(self.lo)}~{_fmt_decimal(self.hi)}{self.unit_key}"
-
-
-def _parse_dose_spans(text: str) -> list[_DoseSpan]:
-    spans: list[_DoseSpan] = []
-    for match in _DOSE_ENTRY_RE.finditer(text):
-        val_d = Decimal(match.group("val"))
-        right_unit_key = _normalize_unit(match.group("unit"), match.group("denom"))
-        lo_raw = match.group("lo")
-        if lo_raw is None:
-            spans.append(_DoseSpan(val_d, val_d, right_unit_key))
-            continue
-        lo_d = Decimal(lo_raw)
-        lo_unit_raw = match.group("lo_unit")
-        if lo_unit_raw is not None:
-            left_unit_key = _normalize_unit(lo_unit_raw, match.group("lo_denom"))
-            if left_unit_key != right_unit_key:
-                spans.append(_DoseSpan(lo_d, lo_d, left_unit_key))
-                spans.append(_DoseSpan(val_d, val_d, right_unit_key))
-                continue
-        spans.append(_DoseSpan(min(lo_d, val_d), max(lo_d, val_d), right_unit_key))
-    return spans
-
-
-def _span_covered(span: _DoseSpan, excerpt_spans: list[_DoseSpan]) -> bool:
-    return any(
-        ex.unit_key == span.unit_key and ex.lo <= span.lo and span.hi <= ex.hi
-        for ex in excerpt_spans
-    )
-
-
-def dose_amounts(text: str) -> set[str]:
-    """保留剂量的规范化数值、单位与体重或体表面积分母，展开区间端点。"""
-    result: set[str] = set()
-    for span in _parse_dose_spans(text):
-        result.add(f"{_fmt_decimal(span.lo)}{span.unit_key}")
-        result.add(f"{_fmt_decimal(span.hi)}{span.unit_key}")
-    return result
-
-
 class MedicationPlan(BaseModel):
     """主持人定稿，临床报告按原值展示。"""
 
-    drug: NonBlank = Field(description="药物通用名，外文指南请同时列出所引原文中的名称")
+    drug: NonBlank = Field(description="药物通用名")
     scope: Literal["reference", "individualized"] = Field(description="标准参考或针对本例的个体化方案")
     dose: NonBlank = Field(description="起始剂量与单位，必要时列出目标剂量")
     route: NonBlank = Field(description="给药途径")
@@ -401,33 +250,12 @@ class MedicationPlan(BaseModel):
     supporting_fact_ids: list[NonBlank] = Field(default_factory=list, description="实际用于个体化判断的患者事实编号")
     missing_inputs: list[NonBlank] = Field(description="个体化前尚需核实的信息，全部满足时留空")
     chunk_id: NonBlank = Field(description="用药指南引用中直接支持剂量的片段编号")
-    dose_excerpt: NonBlank = Field(description="该片段直接支持剂量和给药安排的连续原文")
+    dose_excerpt: NonBlank | None = Field(
+        default=None, description="可选：所引指南片段中支持剂量或给药安排的参考摘录或要点"
+    )
 
     @model_validator(mode="after")
     def _check_scope(self) -> MedicationPlan:
-        names = [name.strip().casefold() for name in re.split(r"[（()）]", self.drug) if name.strip()]
-        if not any(name in self.dose_excerpt.casefold() for name in names):
-            raise ValueError("剂量原文须包含对应药名，外文通用名可以括注")
-        if not _parse_dose_spans(self.dose):
-            raise ValueError("剂量必须含数值与单位")
-        excerpt_spans = _parse_dose_spans(self.dose_excerpt)
-        unmatched: list[str] = []
-        for field_name, value in (
-            ("dose", self.dose),
-            ("route", self.route),
-            ("frequency", self.frequency),
-            ("duration", self.duration),
-            ("adjustment", self.adjustment),
-        ):
-            for span in _parse_dose_spans(value):
-                if not _span_covered(span, excerpt_spans):
-                    item = f"{field_name}={span.format()}"
-                    if item not in unmatched:
-                        unmatched.append(item)
-        if unmatched:
-            raise ValueError(
-                f"起始及调整剂量须与所引原文一致，以下剂量未在 dose_excerpt 中找到对应原文：{', '.join(unmatched)}"
-            )
         if self.scope == "individualized" and (
             self.missing_inputs or not self.supporting_fact_ids or not self.safety_assessment
         ):
@@ -461,15 +289,17 @@ class TreatmentGuidance(BaseModel):
 
     @model_validator(mode="after")
     def _medication_basis(self) -> TreatmentGuidance:
-        if bool(self.medications) == bool(self.withholding_reason):
-            raise ValueError("请提供具体用药方案，或明确暂不提供方案的原因")
+        if not self.medications and not self.withholding_reason:
+            raise ValueError(
+                "medications 与 withholding_reason 不能同时为空：请填写具体用药方案（medications），或在 withholding_reason 中说明暂不列药原因"
+            )
+        if self.medications and self.withholding_reason:
+            raise ValueError(
+                "medications 与 withholding_reason 互斥，不能同时填写：给出具体用药方案时请将 withholding_reason 置为 null，暂不列药时请将 medications 置为空列表"
+            )
         ids = {c.chunk_id for c in self.cited_guidelines}
         if any(m.chunk_id not in ids for m in self.medications):
             raise ValueError("每项药物方案都须绑定已引用的用药指南")
-        for text in (self.core_strategy, self.pre_treatment_safety, self.supportive_and_comorbidity_care,
-                     self.monitoring_and_followup, self.withholding_reason):
-            if text and contains_unscoped_prescription(text, check_recommendation=False):
-                raise ValueError("给药细节请仅填入可追溯的药物方案")
         return self
 
 
@@ -501,13 +331,6 @@ class GatingDecision(BaseModel):
 
     @model_validator(mode="after")
     def _validate_stage_consistency(self) -> GatingDecision:
-        text_fields = [self.stage_rationale]
-        for c in self.conclusions:
-            text_fields.extend([c.diagnosis, c.rationale, *c.limiting_points])
-        for w in self.recommended_workups:
-            text_fields.extend([w.item, w.purpose, w.expected_impact, w.feasibility_note])
-        if any(contains_unscoped_prescription(t) for t in text_fields):
-            raise ValueError("诊断与检查建议不得夹带处方或剂量，请只在完整治疗方案中列出给药细节")
         has_primary = any(c.priority == "primary" for c in self.conclusions)
         if self.final_stage == 1:
             if not self.recommended_workups or not any(

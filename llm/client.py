@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 import time
 from typing import Any, TypeVar
 import warnings
@@ -24,9 +27,73 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from configs.llm_config import LLMConfig, load_llm_config
+from schemas.mdd_decision import LLMCallMetrics
 
 OutputT = TypeVar("OutputT")
 ProgressCallback = Callable[[str], None]
+
+
+class _LLMUsageRecorder:
+    def __init__(self, sink: list[LLMCallMetrics]) -> None:
+        self._sink = sink
+        self._lock = Lock()
+
+    def record(self, item: LLMCallMetrics) -> None:
+        with self._lock:
+            self._sink.append(item)
+
+
+_ACTIVE_USAGE_RECORDER: ContextVar[_LLMUsageRecorder | None] = ContextVar(
+    "_ACTIVE_USAGE_RECORDER",
+    default=None,
+)
+
+
+@contextmanager
+def capture_llm_usage() -> Iterator[list[LLMCallMetrics]]:
+    """在当前上下文（及 copy_context 派生的子线程）中线程安全地收集 LLM 调用指标。"""
+    records: list[LLMCallMetrics] = []
+    token = _ACTIVE_USAGE_RECORDER.set(_LLMUsageRecorder(records))
+    try:
+        yield records
+    finally:
+        _ACTIVE_USAGE_RECORDER.reset(token)
+
+
+def _record_run_metrics(
+    run_result: AgentRunResult[Any],
+    *,
+    label: str | None,
+    elapsed_seconds: float,
+    on_progress: ProgressCallback | None,
+) -> None:
+    usage = run_result.usage
+    retries = sum(
+        1
+        for msg in run_result.all_messages()
+        for part in getattr(msg, "parts", ())
+        if getattr(part, "outcome", None) == "retried"
+    )
+    metrics = LLMCallMetrics(
+        label=label or "agent",
+        elapsed_seconds=round(elapsed_seconds, 3),
+        requests=int(usage.requests or 0),
+        tool_calls=int(usage.tool_calls or 0),
+        retries=retries,
+        input_tokens=int(usage.input_tokens or 0),
+        output_tokens=int(usage.output_tokens or 0),
+        reasoning_tokens=int(usage.output_reasoning_tokens or 0),
+        cache_read_tokens=int(usage.cache_read_tokens or 0),
+    )
+    recorder = _ACTIVE_USAGE_RECORDER.get()
+    if recorder is not None:
+        recorder.record(metrics)
+    if on_progress is not None and label:
+        on_progress(
+            f"[{label}] 完成（{metrics.elapsed_seconds:.1f}s | {metrics.requests}步 | "
+            f"工具{metrics.tool_calls}次 | 重试{metrics.retries}次 | "
+            f"in={metrics.input_tokens} out={metrics.output_tokens} think={metrics.reasoning_tokens}）"
+        )
 
 
 def create_model(
@@ -87,13 +154,21 @@ def run_agent_sync(
     label: str | None = None,
 ) -> AgentRunResult[OutputT]:
     """统一同步执行 Agent：支持流式的模型自动启用 SSE 流式接收与轻度进度回调。"""
+    run_t0 = time.perf_counter()
     if not _supports_streaming(agent.model):
-        return agent.run_sync(
+        run_result = agent.run_sync(
             user_prompt,
             deps=deps,
             model_settings=model_settings,
             usage_limits=usage_limits,
         )
+        _record_run_metrics(
+            run_result,
+            label=label,
+            elapsed_seconds=time.perf_counter() - run_t0,
+            on_progress=on_progress,
+        )
+        return run_result
 
     tag = f"[{label}] " if label else ""
     step = 0
@@ -130,13 +205,20 @@ def run_agent_sync(
         if got_first_part:
             step_t0 = time.perf_counter()
 
-    return agent.run_sync(
+    run_result = agent.run_sync(
         user_prompt,
         deps=deps,
         model_settings=model_settings,
         usage_limits=usage_limits,
         event_stream_handler=_handle_stream_events,
     )
+    _record_run_metrics(
+        run_result,
+        label=label,
+        elapsed_seconds=time.perf_counter() - run_t0,
+        on_progress=on_progress,
+    )
+    return run_result
 
 
 def close_model(model: object) -> None:

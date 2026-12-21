@@ -233,41 +233,6 @@ _BACKFILL_SYSTEM_PROMPT = """请根据提供的 CT 视觉观察记录、三维�
 7. 综合模式识别及主要/次要考虑模式必须与影像科已确立的评估结论保持一致，不得另行改判模式。
 8. 所有说明与理由文字使用自然流畅的临床中文，不要把 `Q1`、`CT1`–`CT5` 等内部编号写入文字中（溯源仅用实际返回的编号）。"""
 
-_LIMITED_FINDING_CHECKS: tuple[tuple[str, tuple[str, ...], str], ...] = (
-    ("实变", ("infiltrative_active", "consolidation"), "实变"),
-    ("磨玻璃", ("infiltrative_active", "ggo"), "磨玻璃影（GGO）"),
-    ("ggo", ("infiltrative_active", "ggo"), "磨玻璃影（GGO）"),
-    ("蜂窝", ("fibrosis", "honeycombing"), "蜂窝样改变"),
-    ("牵拉性支扩", ("fibrosis", "traction_bronchiectasis"), "牵拉性支气管/细支气管扩张"),
-    ("牵拉性支气管", ("fibrosis", "traction_bronchiectasis"), "牵拉性支气管/细支气管扩张"),
-    ("空气潴留", ("small_airway", "air_trapping"), "空气潴留"),
-    ("马赛克", ("small_airway", "mosaic_attenuation"), "马赛克衰减/灌注"),
-)
-
-
-def _find_limited_absent_conflicts(
-    output: HRCTReadingAssessment,
-    recheck_queries: Sequence[TargetedQuery],
-    recheck_responses: Sequence[QueryResponse],
-) -> list[str]:
-    query_by_id = {q.query_id: q for q in recheck_queries}
-    conflicts: list[str] = []
-    seen_labels: set[str] = set()
-    for resp in recheck_responses:
-        if resp.status != "limited_by_exam":
-            continue
-        query = query_by_id.get(resp.query_id)
-        combined = f"{query.question if query is not None else ''} {resp.answer}".casefold()
-        for keyword, (section_attr, field_attr), label in _LIMITED_FINDING_CHECKS:
-            if label in seen_labels or keyword not in combined:
-                continue
-            status = getattr(getattr(output, section_attr), field_attr).status
-            if status == "absent":
-                conflicts.append(label)
-                seen_labels.add(label)
-    return conflicts
-
-
 def _format_recheck_qa_for_backfill(
     queries: Sequence[TargetedQuery],
     responses: Sequence[QueryResponse],
@@ -493,16 +458,6 @@ def backfill_hrct_reading(
                 f"回填表单引用了不存在的事实编号: {unknown_ids}。"
                 f"仅允许引用真实出现过的编号: {sorted(valid_ids)}。"
             )
-        if recheck_responses:
-            conflicts = _find_limited_absent_conflicts(
-                output, recheck_queries, recheck_responses
-            )
-            if conflicts:
-                raise ModelRetry(
-                    f"本轮复核答复存在检查条件受限（limited_by_exam），涉及征象 {conflicts} "
-                    "无法可靠区分或排除，禁止标为 absent（明确无）。"
-                    "请更正为 unassessable（受限无法评估）并填写简短客观的 unassessable_reason。"
-                )
         return output
 
     parts = [

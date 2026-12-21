@@ -557,6 +557,7 @@ def run_radiology_recheck(
     ct_session: CTReaderSession | None = None,
     max_steps: int | None = None,
     max_ct_probes: int | None = None,
+    run_backfill: bool = True,
     on_progress: Callable[[str], None] | None = None,
 ) -> RadiologyRecheckRunResult:
     """执行影像专科 Pass 2 定向复核，复用现有 CT 会话与定量测量结果并更新影像评估意见与后置表单。"""
@@ -627,7 +628,7 @@ def run_radiology_recheck(
             specialty="radiology",
         )
         reading_record = prior_reading
-        if has_ct:
+        if has_ct and run_backfill:
             if on_progress is not None:
                 on_progress("正在同步更新医生审阅结构化阅片表单……")
             reading_record = backfill_hrct_reading(

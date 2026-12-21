@@ -25,6 +25,20 @@ from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ragflow.retrieve import RetrievalResult
 
 
+class LLMCallMetrics(BaseModel):
+    """单次 Agent LLM 调用的耗时、步数、重试与 Token 用量统计。"""
+
+    label: str
+    elapsed_seconds: float = 0.0
+    requests: int = 0
+    tool_calls: int = 0
+    retries: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
 class MDDRunMetrics(BaseModel):
     """四组消融模式统一口径的运行效率与证据收敛指标。"""
 
@@ -45,6 +59,12 @@ class MDDRunMetrics(BaseModel):
     true_gaps_count: int = 0
     elapsed_seconds_by_node: dict[str, float] = Field(default_factory=dict)
     total_elapsed_seconds: float = 0.0
+    llm_calls: list[LLMCallMetrics] = Field(default_factory=list)
+    total_llm_requests: int = 0
+    total_llm_retries: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_reasoning_tokens: int = 0
 
 
 class MDDDecision(GatingDecision):

@@ -12,7 +12,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from configs.llm_config import DEFAULT_APIYI_BASE_URL, load_llm_config
-from llm import close_model, create_model, run_agent_sync
+from llm import capture_llm_usage, close_model, create_model, run_agent_sync
 
 
 def test_create_model_uses_apiyi_credentials_without_openai_env(
@@ -152,3 +152,45 @@ def test_run_agent_sync_falls_back_for_non_streaming_function_model() -> None:
     agent = Agent(FunctionModel(respond))
     res = run_agent_sync(agent, "hi", label="nonstream")
     assert res.output == "ok"
+
+
+def test_capture_llm_usage_records_steps_retries_and_threads() -> None:
+    from contextvars import copy_context
+
+    class Out(BaseModel):
+        value: int
+
+    attempts = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        nonlocal attempts
+        del messages, info
+        attempts += 1
+        args = '{"value": 0}' if attempts == 1 else '{"value": 3}'
+        yield {0: DeltaToolCall(name="final_result", json_args=args)}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=Out, retries=2)
+
+    @agent.output_validator
+    def _validate(ctx: RunContext[None], out: Out) -> Out:
+        del ctx
+        if out.value == 0:
+            raise ModelRetry("不能为零")
+        return out
+
+    with capture_llm_usage() as records:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            res = pool.submit(
+                copy_context().run,
+                run_agent_sync,
+                agent,
+                "go",
+                label="worker-agent",
+            ).result()
+
+    assert res.output.value == 3
+    assert len(records) == 1
+    assert records[0].label == "worker-agent"
+    assert records[0].requests == 2
+    assert records[0].retries == 1
+    assert records[0].elapsed_seconds >= 0.0

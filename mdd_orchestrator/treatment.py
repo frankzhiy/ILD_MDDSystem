@@ -20,7 +20,10 @@ def treatment_lines(guidance: TreatmentGuidance) -> list[str]:
             lines.append("待核实　" + "、".join(med.missing_inputs))
         if med.supporting_fact_ids:
             lines.append("患者依据　" + "、".join(med.supporting_fact_ids))
-        lines.append(f"剂量依据　[{med.chunk_id}] {med.dose_excerpt}")
+        if med.dose_excerpt:
+            lines.append(f"剂量依据　[{med.chunk_id}] {med.dose_excerpt}")
+        else:
+            lines.append(f"指南依据　[{med.chunk_id}]")
     lines.extend([
         f"支持与合并症管理　{guidance.supportive_and_comorbidity_care}",
         f"监测与随访　{guidance.monitoring_and_followup}",

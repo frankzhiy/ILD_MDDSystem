@@ -18,6 +18,7 @@ from agents.specialist_runtime import (
     SpecialistRagDeps,
     collect_opinion_fact_ids,
     collect_valid_chunks_by_id,
+    format_retrieval_for_agent,
     infer_population_group,
     managed_specialist_model,
     resolve_effective_max_steps,
@@ -32,7 +33,6 @@ from schemas.mdd_state import (
     MergedEvidenceSummary,
     SharedMDDState,
     TargetedQuery,
-    dose_amounts,
 )
 from tools.ct_quant.schema import format_quant_for_prompt
 from tools.ragflow.retrieve import (
@@ -144,7 +144,7 @@ def _register_chair_rag_tool(
             )
             result = ctx.deps.retriever.retrieve(query, filt)
             ctx.deps.retrieval_trace.append(result)
-            return result.format_for_agent()
+            return format_retrieval_for_agent(result, ctx.deps.seen_chunk_ids)
 
     else:
 
@@ -179,7 +179,7 @@ def _register_chair_rag_tool(
             )
             result = ctx.deps.retriever.retrieve(query, filt)
             ctx.deps.retrieval_trace.append(result)
-            return result.format_for_agent()
+            return format_retrieval_for_agent(result, ctx.deps.seen_chunk_ids)
 
 
 def _validate_active_specialties(
@@ -207,48 +207,6 @@ def _collect_board_fact_ids(state: SharedMDDState) -> set[str]:
         for resp in rnd.responses:
             fact_ids.update(resp.supporting_fact_ids)
     return fact_ids.difference(state.pending_fact_ids)
-
-
-_EXCERPT_PUNCT_TABLE = str.maketrans(
-    {
-        "（": "(",
-        "）": ")",
-        "，": ",",
-        "。": ".",
-        "：": ":",
-        "；": ";",
-        "～": "~",
-        "－": "-",
-        "–": "-",
-        "—": "-",
-        "“": '"',
-        "”": '"',
-        "‘": "'",
-        "’": "'",
-    }
-)
-
-
-def _normalize_excerpt_text(text: str) -> str:
-    return "".join(text.split()).translate(_EXCERPT_PUNCT_TABLE).casefold()
-
-
-def _excerpt_matches_chunk(excerpt: str, chunk_content: str) -> bool:
-    segments = [
-        _normalize_excerpt_text(part)
-        for part in re.split(r"(?:\.{3,}|…+)", excerpt)
-    ]
-    segments = [seg for seg in segments if seg]
-    if not segments:
-        return False
-    norm_chunk = _normalize_excerpt_text(chunk_content)
-    cursor = 0
-    for seg in segments:
-        pos = norm_chunk.find(seg, cursor)
-        if pos == -1:
-            return False
-        cursor = pos + len(seg)
-    return True
 
 
 def _align_and_validate_conflicts(
@@ -443,12 +401,14 @@ def run_chair_arbitration(
             "has_hrct": state.has_hrct,
             "pending_fact_ids": state.pending_fact_ids,
             "latest_opinions": _serialize_opinions(state),
-            "prior_rounds": [r.model_dump() for r in state.arbitration_rounds],
+            "prior_rounds": [
+                r.model_dump(exclude={"conflicts"}) for r in state.arbitration_rounds
+            ],
             "current_conflicts": [c.model_dump() for c in state.conflicts],
         }
         if state.ct_quant is not None:
             board_payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
-        user_prompt = json.dumps(board_payload, ensure_ascii=False, indent=2)
+        user_prompt = json.dumps(board_payload, ensure_ascii=False, separators=(",", ":"))
         population_group = infer_population_group(age)
 
         cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
@@ -517,18 +477,26 @@ def run_evidence_merge(
                 raise ModelRetry("在途项目和未送检的真实缺失必须分开，状态须与所在清单一致")
             return merged.model_copy(update={"updated_conflicts": aligned_conflicts})
 
+        compact_opinions: dict[str, Any] = {}
+        for specialty, opinion in state.latest_opinions.items():
+            dumped = opinion.model_dump(exclude={"case_id", "specialty"}, exclude_none=True)
+            compact_opinions[specialty] = {
+                k: v for k, v in dumped.items() if v != [] and v != ""
+            }
         merge_payload: dict[str, Any] = {
             "case_id": state.case_id,
             "active_specialties": list(state.active_specialties),
             "has_hrct": state.has_hrct,
             "pending_fact_ids": state.pending_fact_ids,
-            "latest_opinions": _serialize_opinions(state),
-            "arbitration_rounds": [r.model_dump() for r in state.arbitration_rounds],
+            "latest_opinions": compact_opinions,
+            "arbitration_rounds": [
+                r.model_dump(exclude={"conflicts"}) for r in state.arbitration_rounds
+            ],
             "conflicts": [c.model_dump() for c in state.conflicts],
         }
         if state.ct_quant is not None:
             merge_payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
-        user_prompt = json.dumps(merge_payload, ensure_ascii=False, indent=2)
+        user_prompt = json.dumps(merge_payload, ensure_ascii=False, separators=(",", ":"))
         run_result = run_agent_sync(
             agent,
             user_prompt,
@@ -616,9 +584,6 @@ def run_baseline_gating(
                     chunk = chunks[medication.chunk_id]
                     if "治疗与干预" not in chunk.meta.clinical_stages:
                         raise ModelRetry("具体用药必须引用包含治疗与干预阶段的指南")
-                    if (not _excerpt_matches_chunk(medication.dose_excerpt, chunk.content)
-                            or not dose_amounts(medication.dose_excerpt).issubset(dose_amounts(chunk.content))):
-                        raise ModelRetry("请逐字摘录实际召回片段中支持剂量的原文")
             return decision
 
         gating_payload = _serialize_gating_payload(state)

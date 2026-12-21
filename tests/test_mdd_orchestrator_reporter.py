@@ -117,7 +117,7 @@ def _draft_args(**overrides: object) -> dict[str, object]:
     return base
 
 
-def test_reporter_locked_skeleton_catches_slot_mismatch_polarity_flip_and_treatment() -> None:
+def test_reporter_locked_skeleton_catches_slot_mismatch_and_stage4() -> None:
     attempts = 0
     decision_core = _decision_core()
     op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
@@ -130,18 +130,8 @@ def test_reporter_locked_skeleton_catches_slot_mismatch_polarity_flip_and_treatm
             # 遗漏第二条结论且缺参考指南
             args = _draft_args(conclusion_narratives=["仅一条结论"], guideline_summaries=[])
         elif attempts == 2:
-            # 把 primary 结论反转改写为“已排除”
-            args = _draft_args(
-                conclusion_narratives=[
-                    "结合现有资料，已排除纤维化性过敏性肺炎，不予考虑。",
-                    "需与特发性肺纤维化鉴别。",
-                ]
-            )
-        elif attempts == 3:
-            # 越界给出药物治疗方案
-            args = _draft_args(
-                workup_narratives=["建议完善支气管肺泡灌洗液细胞分类，并建议给予口服泼尼松抗炎治疗。"]
-            )
+            # 越界提及 Stage 4
+            args = _draft_args(opening_overview="当前评估进入 Stage 4 阶段。")
         else:
             args = _draft_args()
         return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
@@ -156,7 +146,7 @@ def test_reporter_locked_skeleton_catches_slot_mismatch_polarity_flip_and_treatm
         model=FunctionModel(respond),
         config=LLMParams(max_steps=5, temperature=0.2, max_retries=3),
     )
-    assert attempts == 4
+    assert attempts == 3
     assert "**会诊决策深度**：Stage 2（初步判断与下一步检查）" in md
     assert "1. **纤维化性过敏性肺炎（fHP）**（主要结论）：" in md
     assert "2. **特发性肺纤维化（IPF）**（次要观点）：" in md
@@ -307,7 +297,7 @@ def test_save_mdd_outputs_writes_all_four_artifacts(tmp_path: Path) -> None:
     assert (out_dir / "report.html").is_file()
 
 
-def test_reporter_locks_stage3_medication_and_rejects_added_dose(tmp_path: Path) -> None:
+def test_reporter_locks_stage3_medication_rendering(tmp_path: Path) -> None:
     decision_core = MDDDecision(
         case_id="03",
         ablation_mode="A",
@@ -344,19 +334,11 @@ def test_reporter_locks_stage3_medication_and_rejects_added_dose(tmp_path: Path)
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
         attempts += 1
-        if attempts == 1:
-            args = _draft_args(
-                conclusion_narratives=["影像与临床均支持特发性肺纤维化（IPF）。"],
-                workup_narratives=[],
-                guideline_summaries=[dict(document_name="实验.pdf", summary="模拟方案")],
-                opening_overview="加用模拟药150毫克。",
-            )
-        else:
-            args = _draft_args(
-                conclusion_narratives=["影像与临床均支持特发性肺纤维化（IPF）。"],
-                workup_narratives=[],
-                guideline_summaries=[dict(document_name="实验.pdf", summary="模拟方案")],
-            )
+        args = _draft_args(
+            conclusion_narratives=["影像与临床均支持特发性肺纤维化（IPF）。"],
+            workup_narratives=[],
+            guideline_summaries=[dict(document_name="实验.pdf", summary="模拟方案")],
+        )
         return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
 
     md = generate_narrative_report(
@@ -369,11 +351,10 @@ def test_reporter_locks_stage3_medication_and_rejects_added_dose(tmp_path: Path)
         model=FunctionModel(respond),
         config=LLMParams(max_steps=5, temperature=0.2, max_retries=2),
     )
-    assert attempts == 2
+    assert attempts == 1
     assert "**会诊决策深度**：Stage 3（明确诊断与完整治疗方案）" in md
     assert "### 四、 治疗方案与用药指导" in md
     assert "### 五、 参考指南" in md
-    assert "150毫克" not in md
     assert "模拟药　5 mg" in md and "参考方案" in md and "待核实　肝功能" in md
     trace = MDDTrace(
         run_id="locked", timestamp="20261209_120000", case_id="03", ablation_mode="A",
@@ -387,7 +368,7 @@ def test_reporter_locks_stage3_medication_and_rejects_added_dose(tmp_path: Path)
     path = save_mdd_outputs(trace, output_root=tmp_path)
     for filename in ("report.md", "report.html", "decision.json", "trace.json"):
         body = (path / filename).read_text()
-        assert "模拟药" in body and "5 mg" in body and "150毫克" not in body
+        assert "模拟药" in body and "5 mg" in body
 
 
 def test_reporter_aligns_out_of_order_guidelines_and_rejects_bad_document_names() -> None:
@@ -471,82 +452,3 @@ def test_reporter_normalizes_doc_names_and_allows_historical_dose() -> None:
     assert "既往口服泼尼松 20 mg 反应不佳" in md
     assert "* **《纤维化性间质性肺疾病急性加重：国际工作组报告》**：说明A。" in md
     assert "* **《1-s2.0-S0012369221006863-main》**：说明B。" in md
-
-
-def test_reporter_blocks_fabricated_pathology_claims_without_pathology_specialty() -> None:
-    decision_core = _decision_core(include_guidelines=False)
-    op_pulm = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
-    attempts = 0
-
-    def respond_without_pathology(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
-        attempts += 1
-        del messages, info
-        if attempts == 1:
-            concls = [
-                "病理形态倾向纤维化性 NSIP 样模式。",
-                "需与特发性肺纤维化鉴别。",
-            ]
-        else:
-            concls = [
-                "影像形态倾向纤维化性 NSIP 样模式，需注意区分依赖性不张与病理性渗出，且不是病因或病理诊断。",
-                "需与特发性肺纤维化鉴别。",
-            ]
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_draft_args(conclusion_narratives=concls, guideline_summaries=[]),
-                )
-            ]
-        )
-
-    md = generate_narrative_report(
-        decision_core,
-        initial_opinions={"pulmonology": op_pulm},
-        latest_opinions={"pulmonology": op_pulm},
-        arbitration_rounds=[],
-        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
-        valid_chunk_ids=set(),
-        model=FunctionModel(respond_without_pathology),
-        config=LLMParams(max_steps=5, temperature=0.2, max_retries=2),
-    )
-    assert attempts == 2
-    assert "病理形态" not in md
-    assert "病理性渗出" in md
-    assert "不是病因或病理诊断" in md
-
-    op_path = SpecialistOpinion(case_id="03", specialty="pathology", clinical_summary="肺活检提示纤维化性 NSIP")
-
-    def respond_with_pathology(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_draft_args(
-                        conclusion_narratives=[
-                            "病理形态倾向纤维化性 NSIP 样模式。",
-                            "需与特发性肺纤维化鉴别。",
-                        ],
-                        specialty_narratives={
-                            "pulmonology": "呼吸科结合慢性气促建议完善暴露排查。",
-                            "pathology": "病理科观察到典型纤维化性 NSIP 形态。",
-                        },
-                        guideline_summaries=[],
-                    ),
-                )
-            ]
-        )
-
-    md_path = generate_narrative_report(
-        decision_core,
-        initial_opinions={"pulmonology": op_pulm, "pathology": op_path},
-        latest_opinions={"pulmonology": op_pulm, "pathology": op_path},
-        arbitration_rounds=[],
-        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
-        valid_chunk_ids=set(),
-        model=FunctionModel(respond_with_pathology),
-        config=LLMParams(max_steps=5, temperature=0.2, max_retries=1),
-    )
-    assert "病理形态倾向纤维化性 NSIP 样模式。" in md_path

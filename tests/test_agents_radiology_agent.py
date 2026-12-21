@@ -1327,7 +1327,7 @@ def test_zero_probe_budget_cannot_confirm_morphology_or_duplicate_an_answer(dupl
     assert result.result.responses[0].status == "limited_by_exam"
 
 
-def test_recheck_backfill_receives_qa_and_blocks_limited_by_exam_marked_absent() -> None:
+def test_recheck_backfill_receives_qa_without_keyword_collision() -> None:
     session = _StubCTSession()
     initial = session.read_overview()
     payload = _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
@@ -1345,14 +1345,8 @@ def test_recheck_backfill_receives_qa_and_blocks_limited_by_exam_marked_absent()
                 if hasattr(part, "content")
             )
             reading = _reading_payload(fact_ids=["CT1"])
-            if backfill_attempts == 1:
-                reading["infiltrative_active"]["consolidation"]["status"] = "absent"
-                reading["infiltrative_active"]["consolidation"]["unassessable_reason"] = None
-            else:
-                reading["infiltrative_active"]["consolidation"]["status"] = "unassessable"
-                reading["infiltrative_active"]["consolidation"]["unassessable_reason"] = (
-                    "层厚受限无法可靠区分坠积影与小范围实变。"
-                )
+            reading["infiltrative_active"]["consolidation"]["status"] = "absent"
+            reading["infiltrative_active"]["consolidation"]["unassessable_reason"] = None
             return ModelResponse(parts=[ToolCallPart("final_result", reading)])
         return ModelResponse(
             parts=[
@@ -1364,7 +1358,7 @@ def test_recheck_backfill_receives_qa_and_blocks_limited_by_exam_marked_absent()
                                 "query_id": "Q1",
                                 "target_specialty": "radiology",
                                 "status": "limited_by_exam",
-                                "answer": "现有 5 mm 图像不能可靠区分坠积性密度增高与小范围实变。",
+                                "answer": "因缺呼气相无法评估空气潴留，本次吸气相未见实变。",
                                 "supporting_fact_ids": ["CT1"],
                                 "cited_chunk_ids": [],
                             }
@@ -1385,7 +1379,7 @@ def test_recheck_backfill_receives_qa_and_blocks_limited_by_exam_marked_absent()
                 query_id="Q1",
                 target_specialty="radiology",
                 intent="verify_conflict",
-                question="请复核双下叶是否存在实变。",
+                question="请复核双下叶是否存在实变及空气潴留。",
             )
         ],
         max_ct_probes=0,
@@ -1396,9 +1390,9 @@ def test_recheck_backfill_receives_qa_and_blocks_limited_by_exam_marked_absent()
     )
     assert "recheck_qa:" in seen_backfill_prompt
     assert "limited_by_exam" in seen_backfill_prompt
-    assert backfill_attempts == 2
+    assert backfill_attempts == 1
     assert result.reading_record is not None
-    assert result.reading_record.infiltrative_active.consolidation.status == "unassessable"
+    assert result.reading_record.infiltrative_active.consolidation.status == "absent"
 
 
 def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> None:
@@ -1480,3 +1474,91 @@ def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> 
     assert len(session.asked_questions) == 4
     assert len(res.ct_trace) == 4
     assert [rec.obs_id for rec in res.ct_trace] == ["CT2", "CT3", "CT4", "CT5"]
+
+
+def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None:
+    from agents.specialist_runtime import format_retrieval_for_agent
+
+    initial = CTObservationRecord(
+        obs_id="CT1",
+        kind="overview",
+        prompt="overview",
+        text="Basal reticulation.",
+        cached=False,
+        elapsed_s=0.1,
+    )
+    prior_reading = finalize_reading_record(
+        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1"])),
+        case_id="case_04",
+        view=RadiologyView(base_anchors=BaseAnchors(age="60岁")),
+        series=None,
+        quant_record=None,
+    )
+    prior_opinion = SpecialistOpinion.model_validate(
+        _opinion_payload(case_id="case_04", chunk_id="chk-rad-01", fact_ids=["CT1"])
+    )
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            intent="consult",
+            question="请说明胸膜下保留区情况。",
+            objective_context="气促。",
+            source_specialties=["pulmonology"],
+        )
+    ]
+    seen_backfill = False
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal seen_backfill
+        del messages
+        final_tool = next(t for t in info.output_tools if t.name == "final_result")
+        if "pattern_synthesis" in str(final_tool.parameters_json_schema):
+            seen_backfill = True
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "not_recorded",
+                                "answer": "初读未记录胸膜下保留区。",
+                                "supporting_fact_ids": ["CT1"],
+                                "cited_chunk_ids": [],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="case_04", chunk_id="chk-rad-01", fact_ids=["CT1"]
+                        ),
+                    },
+                )
+            ]
+        )
+
+    res = run_radiology_recheck(
+        "case_04",
+        RadiologyView(base_anchors=BaseAnchors(age="60岁")),
+        prior_opinion=prior_opinion,
+        prior_reading=prior_reading,
+        prior_ct_trace=[initial],
+        queries=queries,
+        prior_retrieval_trace=[_make_retrieval_result("chk-rad-01")],
+        ct_session=_StubCTSession(),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result("chk-rad-01")),
+        run_backfill=False,
+    )
+    assert seen_backfill is False
+    assert res.reading_record == prior_reading
+
+    seen_ids: set[str] = set()
+    first = format_retrieval_for_agent(_make_retrieval_result("chk-rad-01"), seen_ids)
+    second = format_retrieval_for_agent(_make_retrieval_result("chk-rad-01"), seen_ids)
+    assert "片段正文:" in first
+    assert "片段正文:" not in second
+    assert "chk-rad-01" in second
+    assert "已返回完整原文" in second

@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import copy_context
 from datetime import datetime
 from pathlib import Path
 import time
@@ -19,17 +20,20 @@ from agents.pathology_agent import run_pathology_recheck, run_pathology_review
 from agents.pulmonology_agent import run_pulmonology_recheck, run_pulmonology_review
 from agents.radiology_agent import run_radiology_recheck, run_radiology_review
 from agents.radiology_agent.agent import CTReaderSession
+from agents.radiology_agent.reading_sheet import backfill_hrct_reading
 from agents.rheumatology_agent import run_rheumatology_recheck, run_rheumatology_review
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRecheckRunResult,
     collect_valid_chunk_ids,
+    managed_specialist_model,
 )
 from configs.ct_quant_config import CTQuantConfig, load_ct_quant_config
 from configs.ct_reader_config import CTReaderConfig, load_ct_reader_config
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
 from configs.ragflow_config import load_ragflow_params
 from intake.run import run_intake
+from llm.client import capture_llm_usage
 from mdd_orchestrator.chair import (
     run_baseline_gating,
     run_chair_arbitration,
@@ -71,6 +75,8 @@ class _GraphState(TypedDict, total=False):
     last_round_dispatched: bool
     radiology_reading_initial: HRCTReadingRecord | None
     radiology_reading_latest: HRCTReadingRecord | None
+    radiology_recheck_queries: list[TargetedQuery]
+    radiology_recheck_responses: list[QueryResponse]
     ct_series: CTSeriesInfo | None
     ct_quant: CTQuantRecord | None
     raw_ct_observations: list[CTObservationRecord]
@@ -203,6 +209,7 @@ def _run_recheck_for_specialty(
             retriever=retriever,
             ct_session=ct_session,
             max_ct_probes=max_ct_probes,
+            run_backfill=False,
             on_progress=on_progress,
         )
     if specialty == "pulmonology":
@@ -340,6 +347,8 @@ def run_mdd_workflow(
                 "shared_state": shared,
                 "radiology_reading_initial": None,
                 "radiology_reading_latest": None,
+                "radiology_recheck_queries": [],
+                "radiology_recheck_responses": [],
                 "raw_ct_observations": [],
                 "retrieval_traces_by_role": {},
                 "recheck_calls_by_specialty": {},
@@ -390,8 +399,9 @@ def run_mdd_workflow(
 
             with ThreadPoolExecutor(max_workers=len(shared.active_specialties)) as pool:
                 futures: dict[Specialty, Any] = {
-                    "radiology": pool.submit(_run_radiology_initial),
+                    "radiology": pool.submit(copy_context().run, _run_radiology_initial),
                     "pulmonology": pool.submit(
+                        copy_context().run,
                         run_pulmonology_review,
                         views.case_id,
                         views.pulmonology_view,
@@ -401,6 +411,7 @@ def run_mdd_workflow(
                         on_progress=on_progress,
                     ),
                     "rheumatology": pool.submit(
+                        copy_context().run,
                         run_rheumatology_review,
                         views.case_id,
                         views.rheumatology_view,
@@ -412,6 +423,7 @@ def run_mdd_workflow(
                 }
                 if views.pathology_view is not None:
                     futures["pathology"] = pool.submit(
+                        copy_context().run,
                         run_pathology_review,
                         views.case_id,
                         views.pathology_view,
@@ -506,12 +518,14 @@ def run_mdd_workflow(
             )}
             dispatched = [
                 q.model_copy(update={"objective_context": "\n".join(
-                    f"[{fid}] {clinical[fid]}" for fid in q.context_fact_ids
+                    clinical[fid] for fid in q.context_fact_ids
                 )}) if q.target_specialty == "radiology" else q
                 for q in dispatched
             ]
             latest_opinions = dict(shared.latest_opinions)
             radiology_reading_latest = state.get("radiology_reading_latest")
+            radiology_recheck_queries = list(state.get("radiology_recheck_queries", []))
+            radiology_recheck_responses = list(state.get("radiology_recheck_responses", []))
             raw_ct_obs = list(state.get("raw_ct_observations", []))
             recheck_calls = dict(state.get("recheck_calls_by_specialty", {}))
             pass2_probes = state.get("ct_probes_pass2", 0)
@@ -534,6 +548,7 @@ def run_mdd_workflow(
                 with ThreadPoolExecutor(max_workers=len(grouped)) as pool:
                     recheck_futures = {
                         spec: pool.submit(
+                            copy_context().run,
                             _run_recheck_for_specialty,
                             spec,
                             case_views=views,
@@ -562,9 +577,8 @@ def run_mdd_workflow(
                         retrieval_traces.setdefault(spec, []).extend(rec_res.retrieval_trace)
                         recheck_calls[spec] = recheck_calls.get(spec, 0) + 1
                         if spec == "radiology":
-                            radiology_reading_latest = getattr(
-                                rec_res, "reading_record", radiology_reading_latest
-                            )
+                            radiology_recheck_queries.extend(grouped[spec])
+                            radiology_recheck_responses.extend(rec_res.result.responses)
                             new_ct_records = getattr(rec_res, "ct_trace", [])
                             raw_ct_obs.extend(new_ct_records)
                             pass2_probes += sum(
@@ -598,6 +612,8 @@ def run_mdd_workflow(
                 "shared_state": updated_shared,
                 "last_round_dispatched": bool(dispatched),
                 "radiology_reading_latest": radiology_reading_latest,
+                "radiology_recheck_queries": radiology_recheck_queries,
+                "radiology_recheck_responses": radiology_recheck_responses,
                 "raw_ct_observations": raw_ct_obs,
                 "retrieval_traces_by_role": retrieval_traces,
                 "recheck_calls_by_specialty": recheck_calls,
@@ -615,14 +631,62 @@ def run_mdd_workflow(
 
         def _node_evidence_merge(state: _GraphState) -> dict[str, Any]:
             t0 = time.perf_counter()
+            views = state["case_views"]
+            assert views is not None
             shared = state["shared_state"]
-            _notify(on_progress, "[evidence_merge] 正在合并全局证据并核销假缺失……")
-            merge_res = run_evidence_merge(
-                shared,
-                model=models_map.get("chair"),
-                config=configs_map.get("chair"),
-                on_progress=on_progress,
+            radiology_reading_latest = state.get("radiology_reading_latest")
+            need_reading_backfill = (
+                state.get("recheck_calls_by_specialty", {}).get("radiology", 0) > 0
+                and bool(state.get("raw_ct_observations"))
+                and "radiology" in shared.latest_opinions
             )
+
+            def _run_final_reading_backfill() -> HRCTReadingRecord:
+                _notify(on_progress, "正在同步更新医生审阅最终结构化阅片表单……")
+                with managed_specialist_model(
+                    "radiology",
+                    models_map.get("radiology"),
+                    configs_map.get("radiology"),
+                ) as (resolved_model, rad_params):
+                    return backfill_hrct_reading(
+                        case_id=views.case_id,
+                        view=views.radiology_view,
+                        series=state.get("ct_series"),
+                        ct_trace=state.get("raw_ct_observations", []),
+                        quant_record=state.get("ct_quant"),
+                        opinion=shared.latest_opinions["radiology"],
+                        model=resolved_model,
+                        params=rad_params,
+                        prior_reading=state.get("radiology_reading_initial"),
+                        recheck_queries=state.get("radiology_recheck_queries", ()),
+                        recheck_responses=state.get("radiology_recheck_responses", ()),
+                        on_progress=on_progress,
+                    )
+
+            _notify(on_progress, "[evidence_merge] 正在合并全局证据并核销假缺失……")
+            if need_reading_backfill:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    merge_fut = pool.submit(
+                        copy_context().run,
+                        run_evidence_merge,
+                        shared,
+                        model=models_map.get("chair"),
+                        config=configs_map.get("chair"),
+                        on_progress=on_progress,
+                    )
+                    backfill_fut = pool.submit(
+                        copy_context().run,
+                        _run_final_reading_backfill,
+                    )
+                    merge_res = merge_fut.result()
+                    radiology_reading_latest = backfill_fut.result()
+            else:
+                merge_res = run_evidence_merge(
+                    shared,
+                    model=models_map.get("chair"),
+                    config=configs_map.get("chair"),
+                    on_progress=on_progress,
+                )
             updated_shared = shared.model_copy(
                 update={
                     "merged_evidence": merge_res.merged,
@@ -633,6 +697,7 @@ def run_mdd_workflow(
             elapsed["evidence_merge"] = round(time.perf_counter() - t0, 3)
             return {
                 "shared_state": updated_shared,
+                "radiology_reading_latest": radiology_reading_latest,
                 "elapsed_seconds_by_node": elapsed,
             }
 
@@ -814,17 +879,34 @@ def run_mdd_workflow(
 
         compiled = graph.compile()
         try:
-            final_state = compiled.invoke(
-                {
-                    "case_input": case_input,
-                    "case_views": case_views,
-                }
-            )
+            with capture_llm_usage() as llm_calls:
+                final_state = compiled.invoke(
+                    {
+                        "case_input": case_input,
+                        "case_views": case_views,
+                    }
+                )
         finally:
             if owned_ct_session is not None:
                 owned_ct_session.close()
 
     trace_result: MDDTrace = final_state["trace"]
+    updated_metrics = trace_result.metrics.model_copy(
+        update={
+            "llm_calls": list(llm_calls),
+            "total_llm_requests": sum(c.requests for c in llm_calls),
+            "total_llm_retries": sum(c.retries for c in llm_calls),
+            "total_input_tokens": sum(c.input_tokens for c in llm_calls),
+            "total_output_tokens": sum(c.output_tokens for c in llm_calls),
+            "total_reasoning_tokens": sum(c.reasoning_tokens for c in llm_calls),
+        }
+    )
+    trace_result = trace_result.model_copy(
+        update={
+            "metrics": updated_metrics,
+            "decision": trace_result.decision.model_copy(update={"metrics": updated_metrics}),
+        }
+    )
     saved_dir: Path | None = None
     if save_outputs:
         saved_dir = save_mdd_outputs(trace_result, output_root=output_dir)

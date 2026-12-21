@@ -63,6 +63,7 @@ class SpecialistRagDeps:
     retriever: GuidelineRetriever
     population_group: PopulationGroup
     retrieval_trace: list[RetrievalResult] = field(default_factory=list)
+    seen_chunk_ids: set[str] = field(default_factory=set)
 
 
 def infer_population_group(age: str | None) -> PopulationGroup:
@@ -127,6 +128,29 @@ def resolve_effective_max_steps(
     return effective
 
 
+def format_retrieval_for_agent(
+    result: RetrievalResult,
+    seen_chunk_ids: set[str],
+) -> str:
+    """格式化检索结果给 Agent 阅读；同会话内已返回过的片段仅回传短引用提示以节省上下文。"""
+    if not result.chunks:
+        return result.format_for_agent()
+
+    parts: list[str] = []
+    if result.note:
+        parts.append(f"[检索说明] {result.note}")
+    for chunk in result.chunks:
+        if chunk.chunk_id in seen_chunk_ids:
+            parts.append(
+                f"[chunk_id: {chunk.chunk_id}]（本轮前序检索已返回完整原文，可直接沿用引用）\n"
+                f"文档: {chunk.document_name} | 相关性: {chunk.similarity:.3f}"
+            )
+        else:
+            seen_chunk_ids.add(chunk.chunk_id)
+            parts.append(chunk.format_for_agent())
+    return "\n\n---\n\n".join(parts)
+
+
 def execute_guideline_search(
     deps: SpecialistRagDeps,
     *,
@@ -149,7 +173,7 @@ def execute_guideline_search(
     )
     result = deps.retriever.retrieve(query, filt)
     deps.retrieval_trace.append(result)
-    return result.format_for_agent()
+    return format_retrieval_for_agent(result, deps.seen_chunk_ids)
 
 
 def collect_valid_chunks_by_id(

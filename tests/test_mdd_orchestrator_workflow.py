@@ -652,9 +652,11 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
         raw = path.read_text()
         assert "/fake/03" not in raw and "ANON" not in raw and '"1.2.3"' not in raw
     query = trace.arbitration_rounds[0].dispatched_queries[0]
-    assert query.objective_context == "[S1] " + next(
+    assert query.context_fact_ids == ["S1"]
+    assert query.objective_context == next(
         f.content for f in views.pulmonology_view.clinical_facts if f.fact_id == "S1"
     )
+    assert "[S1]" not in query.objective_context
     assert query.clinical_hypothesis
     assert ct_session.asked[-1].isascii()
     assert [rnd.conflicts[0].conflict_id for rnd in trace.arbitration_rounds] == ["D1", "D1"]
@@ -926,3 +928,141 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
     assert trace.radiology_reading_latest.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
     assert "31.8 mm" in (trace.radiology_reading_latest.other_findings.pulmonary_artery.mpa_measured_note or "")
     assert "Q1" in trace.radiology_reading_latest.other_findings.pulmonary_artery.supporting_fact_ids
+
+
+def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_llm_metrics() -> None:
+    backfill_calls = 0
+
+    def _counting_radiology_model() -> FunctionModel:
+        base = _specialist_model("radiology", has_hrct=True)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal backfill_calls
+            final_tool = next(t for t in info.output_tools if t.name == "final_result")
+            if "pattern_synthesis" in str(final_tool.parameters_json_schema):
+                backfill_calls += 1
+                is_after_recheck = any(
+                    "prior_hrct_reading_record:" in str(part.content)
+                    for msg in messages
+                    for part in getattr(msg, "parts", [])
+                )
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args=_reading_args(
+                                fact_ids=["CT1"],
+                                primary_pattern="NSIP型" if is_after_recheck else "可能UIP型",
+                            ),
+                        )
+                    ]
+                )
+            return base.function(messages, info)  # type: ignore[misc]
+
+        return FunctionModel(respond)
+
+    def _two_round_chair() -> FunctionModel:
+        round_num = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal round_num
+            final_tool = next(t for t in info.output_tools if t.name == "final_result")
+            schema_str = str(final_tool.parameters_json_schema)
+            if "dispatched_queries" in schema_str:
+                round_num += 1
+                qid = f"Q{round_num}"
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "consensus_points": ["一致"],
+                                "identified_conflicts": [],
+                                "auto_resolved_queries": [],
+                                "dispatched_queries": [
+                                    {
+                                        "query_id": qid,
+                                        "target_specialty": "radiology",
+                                        "intent": "consult",
+                                        "question": "请复核胸膜下分布。",
+                                        "context_fact_ids": ["S1"],
+                                        "source_specialties": ["pulmonology"],
+                                    }
+                                ],
+                                "conflicts": [],
+                                "chair_notes": f"第 {round_num} 轮",
+                            },
+                        )
+                    ]
+                )
+            return _chair_model_for_workflow(dispatch_round1=[]).function(messages, info)  # type: ignore[misc]
+
+        return FunctionModel(respond)
+
+    def _multi_q_rad_model() -> FunctionModel:
+        nonlocal backfill_calls
+        base = _counting_radiology_model()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            final_tool = next(t for t in info.output_tools if t.name == "final_result")
+            schema_str = str(final_tool.parameters_json_schema)
+            if "updated_opinion" in schema_str:
+                prompt_text = " ".join(
+                    str(part.content)
+                    for msg in messages
+                    for part in getattr(msg, "parts", [])
+                )
+                qid = "Q2" if '"query_id": "Q2"' in prompt_text else "Q1"
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "responses": [
+                                    {
+                                        "query_id": qid,
+                                        "target_specialty": "radiology",
+                                        "status": "not_recorded",
+                                        "answer": "未见额外记录。",
+                                        "supporting_fact_ids": ["CT1"],
+                                        "cited_chunk_ids": [],
+                                    }
+                                ],
+                                "updated_opinion": _opinion_args(
+                                    "radiology",
+                                    f"radiology {qid} 更新",
+                                    fact_ids=["CT1"],
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return base.function(messages, info)  # type: ignore[misc]
+
+        return FunctionModel(respond)
+
+    trace, _ = run_mdd_workflow(
+        case_views=_make_views(has_hrct=True),
+        ablation_mode="A",
+        max_rounds=2,
+        save_outputs=False,
+        retriever=_StubRetriever(),
+        ct_session=_StubCTSession(),
+        role_configs=_role_configs(),
+        role_models={
+            "radiology": _multi_q_rad_model(),
+            "pulmonology": _specialist_model("pulmonology"),
+            "rheumatology": _specialist_model("rheumatology"),
+            "chair": _two_round_chair(),
+            "reporter": _reporter_model(),
+        },
+    )
+    assert trace.metrics.recheck_calls_by_specialty == {"radiology": 2}
+    # 初评 1 次 + 仲裁结束后与 evidence_merge 并行更新最终表 1 次（跳过中间轮次多余回填）
+    assert backfill_calls == 2
+    assert trace.radiology_reading_initial is not None
+    assert trace.radiology_reading_latest is not None
+    assert trace.radiology_reading_initial.pattern_synthesis.primary_pattern == "可能UIP型"
+    assert trace.radiology_reading_latest.pattern_synthesis.primary_pattern == "NSIP型"
+    assert len(trace.metrics.llm_calls) >= 7
+    assert trace.metrics.total_llm_requests >= len(trace.metrics.llm_calls)

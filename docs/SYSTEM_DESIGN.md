@@ -107,7 +107,7 @@ ILD_MDDSystem/
    * **选片**：同次检查中优先原生轴位，避免优先使用明确标注的呼气、俯卧或有对比剂记录的序列。优先间距规则的序列，再取层厚与层间距两者较大值更小的序列。层间距取切片位置在法向上的相邻距离中位数，缺乏足够位置时保留标签来源。采样相当时，视觉优先肺核或锐利核，定量优先常规核，再按层厚、层间距、帧数及默认显示窗排序。常见核名按厂商及通用名称识别，未知核保持未分类。选择依据记录与次优序列的首个差异。
    * **参数留痕与推理脱敏**：DICOM 选片的 `parameters` 记录设备、重建核、层厚、实际层间距及标签、像素间距和默认显示窗。视觉序列的 `alternatives` 为同次检查的其他可用序列，其中可能含定量所用序列。视觉处理参数记录在 `CT1.ct_geometry` 并通过 `format_scan_metadata` 展示于演示、Markdown 与 HTML 审计视图；而通过 `format_scan_metadata_for_agent` 喂给影像 Agent 大脑的参数仅保留临床扫描参数（排除重采样 `2×2×2 mm`、`192×192×192` 裁剪及主动告警式缺失呼气/俯卧提示）。未标注时相不能判定未采集。
    * **工具挂载**：`tools/ct_quant/`（常驻全分辨率 3D 分割与几何测量清单 `Q1`）+ `tools/ct_reader/`（纯英文基线观察 `CT1`、固定 4 项 Pass 1 多维度预读 `CT2`–`CT5` 与 Pass 2 聚焦追问）+ 影像学指南 RAG（开放全部 11 个诊断域）。
-   * **独立初评（Pass 1）与后置回填**：有影像时先运行 `ct_quant`，待子进程退出释放显存后，使用 [英文盲读提示词](../agents/radiology_agent/prompts/ct_overview.md) 调用 `ct_reader` 一次（`CT1`），再顺序执行 [Pass 1 固定预读短问](../agents/radiology_agent/prompts/ct_pass1_probes.md)（`CT2`–`CT5`），仅提供图像。影像 Agent 主推理产出纯净 `SpecialistOpinion`（专注标准化 HRCT 影像模式识别与胸内伴随线索，不越界下临床终诊）；主推理完成后由独立的无工具后置步骤 `backfill_hrct_reading` 将 `CT1`–`CT5`、`Q1`、Pass 2 定向核查问答及结论中实际观察到的征象客观回填至 `HRCTReadingRecord`（扫描参数与 `Q1` 肺动脉 2D/3D 实测备注及差异提醒由代码直填，肺动脉四态判定交由影像科综合评估，不以固定阈值覆写；Pass 2 遇 `limited_by_exam` 受限征象严禁回填为 `absent`；四态征象 `明确无`/`未见报告`/`有`/`受限无法评估`，选受限无法评估时必填 `unassessable_reason`；分布项与吸气质量区分 `未明确`/`受限无法评估`，细分属性未描述标 `未细化`）供医生审阅与 Pass 2 记忆，且不写入共享板。初评不注册 `inspect_ct`。
+   * **独立初评（Pass 1）与后置回填**：有影像时先运行 `ct_quant`，待子进程退出释放显存后，使用 [英文盲读提示词](../agents/radiology_agent/prompts/ct_overview.md) 调用 `ct_reader` 一次（`CT1`），再顺序执行 [Pass 1 固定预读短问](../agents/radiology_agent/prompts/ct_pass1_probes.md)（`CT2`–`CT5`），仅提供图像。影像 Agent 主推理产出纯净 `SpecialistOpinion`（专注标准化 HRCT 影像模式识别与胸内伴随线索，不越界下临床终诊）；主推理完成后由独立的无工具后置步骤 `backfill_hrct_reading` 将 `CT1`–`CT5`、`Q1`、Pass 2 定向核查问答及结论中实际观察到的征象客观回填至 `HRCTReadingRecord`（团队编排中仅在初评结束产出 `radiology_reading_initial`，若发生 Pass 2 复核则在仲裁全部结束后与 `evidence_merge` 并行更新 `radiology_reading_latest`，跳过中间轮次重复回填；扫描参数与 `Q1` 肺动脉 2D/3D 实测备注及差异提醒由代码直填，肺动脉四态判定交由影像科综合评估，不以固定阈值覆写；Pass 2 遇 `limited_by_exam` 受限征象严禁回填为 `absent`；四态征象 `明确无`/`未见报告`/`有`/`受限无法评估`，选受限无法评估时必填 `unassessable_reason`；分布项与吸气质量区分 `未明确`/`受限无法评估`，细分属性未描述标 `未细化`）供医生审阅与 Pass 2 记忆，且不写入共享板。初评不注册 `inspect_ct`。
    * **初评输入**　仅本次影像及年龄、性别，不提供当次文字报告或临床背景。缺图时说明限制并留空候选。
    * **认知关注点**　从技术条件、分布、纤维化、实质、小气道、囊性病变及伴随征象综合判断模式。影像依据须对应实际观察或测量。
    * **Pass 2**　可结合定向事实和待验证的临床假设，回答影像是否支持鉴别方向，说明维持或修订意见的依据。原始视觉工具仍只接收客观征象请求。证据约束见[专科规范](SPECIALIST_AGENT_SPEC.md)。
@@ -185,7 +185,7 @@ CaseInput（ild-record/3.1 JSON + HRCT）
 * **Stage 2**　已有初步判断，关键鉴别仍待核实。至少列一项候选和一项分层检查。所有检查都须写明可行性与安全前提。Stage 1、2 不给新治疗方案。
 * **Stage 3**　明确诊断或高置信度工作诊断，至少一个主结论有中等或强支持，且无未解核心分歧。给出完整治疗方案。各阶段每条诊断均须引用已参会专科与真实病例证据。缺图本身不决定决策深度。
 
-治疗方案包括选择理由、安全核查、支持与合并症管理、监测随访。逐药列出剂量、途径、频次、疗程或复评节点和调整条件，引用实际召回的治疗指南片段及含药名的剂量原文。个体化建议须按药物列明安全核查结果和可追溯的临床事实，核实禁忌、相互作用和相关基线。条件未齐时仅给有依据的参考方案并列出缺项与启动条件。不宜用药或缺乏剂量依据时说明暂缓原因和复评条件。给药资料缺失本身不推翻诊断。程序校验结构、编号、原文与剂量，临床适用性仍需专业复核。
+治疗方案包括选择理由、安全核查、支持与合并症管理、监测随访。逐药列出剂量、途径、频次、疗程或复评节点和调整条件，引用实际召回的治疗指南片段（可附参考摘录）。个体化建议须按药物列明安全核查结果和可追溯的临床事实，核实禁忌、相互作用和相关基线。条件未齐时仅给有依据的参考方案并列出缺项与启动条件。不宜用药或缺乏剂量依据时说明暂缓原因和复评条件。给药资料缺失本身不推翻诊断。程序校验结构、指南与事实编号及个体化安全分层，具体剂量与临床适用性仍需专业复核。
 
 ---
 
@@ -232,4 +232,4 @@ CaseInput（ild-record/3.1 JSON + HRCT）
 * **离线交互产物报告（`report.html`）**：单文件零外部依赖 HTML，支持**「临床盲评视图」**（隐藏消融模式与审计元数据）与**「科研审计视图」**一键切换，在影像科评估附近独立展示**「三维定量影像分析」**（核心 KPI、五肺叶容积与三档 HU 衰减区间分布、SVG 密度分布直方图、大血管 2D/3D 差异提醒及 base64 内嵌的大血管/食管/五肺叶多平面质控图，盲评视图默认可见），并可展开查看主次结论逐点事实/CT 观察原文溯源与指南原文片段、各专科初评与复核前后对比、每轮仲裁质询记录（含 `consult` / `verify_conflict` 意图标识）、假缺失核销、影像科后置回填完整结构化阅片记录以及 `raw_ct_observation`。
 
 ### 7.3 可复现与 Trace 日志
-每次病例运行在 `outputs/mdd/<case_id>_<ablation_mode>_<timestamp>_<run_id>/` 下完整落盘 `decision.json`、`report.md`、`report.html` 与 `trace.json`（含 `run_id`、时间戳、消融模式、各角色模型非敏感参数 `llm_metadata`、外部工具非敏感运行配置 `tool_metadata`（`ragflow` / `ct_reader` / `ct_quant`）、各专科初评与复核前后 `SpecialistOpinion`、影像科初评与复核后 `HRCTReadingRecord`、仲裁轮次记录、RAGFlow 召回片段原文、`tools/ct_reader` 原始返回 `raw_ct_observation`、`MDDRunMetrics` 与最终 `MDDDecision`）。
+每次病例运行在 `outputs/mdd/<case_id>_<ablation_mode>_<timestamp>_<run_id>/` 下完整落盘 `decision.json`、`report.md`、`report.html` 与 `trace.json`（含 `run_id`、时间戳、消融模式、各角色模型非敏感参数 `llm_metadata`、外部工具非敏感运行配置 `tool_metadata`（`ragflow` / `ct_reader` / `ct_quant`）、各专科初评与复核前后 `SpecialistOpinion`、影像科初评与复核后 `HRCTReadingRecord`、仲裁轮次记录、RAGFlow 召回片段原文（同会话向模型返回时对重复片段去重提示，Trace 保留完整召回）、`tools/ct_reader` 原始返回 `raw_ct_observation`、`MDDRunMetrics`（含各节点耗时与逐次 LLM 步数/重试/Token/思考用量 `llm_calls`）与最终 `MDDDecision`）。

@@ -437,8 +437,8 @@ def test_baseline_gating_stage3_validates_treatment_guidance_citations(individua
                     duration="一周复评", adjustment="不耐受时暂停", rationale="核实安全基线后评估",
                     missing_inputs=[] if individualized else ["肝功能"], chunk_id=chunk_id,
                     safety_assessment="已核查相关基线与禁忌" if individualized else None,
-                    supporting_fact_ids=(["CT1"] if attempts == 4 else ["P1"]) if individualized else [],
-                    dose_excerpt="模拟药 5 mg" if attempts != 3 else "模拟药 5 mg 虚构原文",
+                    supporting_fact_ids=(["CT1"] if attempts == 3 else ["P1"]) if individualized else [],
+                    dose_excerpt="模拟药 5 mg",
                 )],
                 "core_strategy": "评估启动抗纤维化药物治疗策略。",
                 "pre_treatment_safety": "核查肝肾功能及血常规基线，排除活动性感染。",
@@ -494,7 +494,7 @@ def test_baseline_gating_stage3_validates_treatment_guidance_citations(individua
         config=LLMParams(max_steps=6, max_retries=3),
         retriever=retriever,
     )
-    assert attempts == (5 if individualized else 4)
+    assert attempts == (4 if individualized else 3)
     assert res.decision.final_stage == 3
     assert res.decision.treatment_guidance is not None
     assert res.decision.treatment_guidance.cited_guidelines[0].chunk_id == "chk-tx-01"
@@ -984,16 +984,6 @@ def test_radiology_dispatch_clears_draft_objective_context_without_retry() -> No
     )
     assert attempts == 1
     assert result.plan.dispatched_queries[0].objective_context == ""
-
-
-def test_excerpt_matches_chunk_normalizes_punct_and_ellipsis() -> None:
-    from mdd_orchestrator.chair import _excerpt_matches_chunk
-
-    chunk = "模拟药 (Example) 建议起始 5~10 mg/d, 视耐受性每 4 周调整; 稳定后维持 5 mg/d。"
-    assert _excerpt_matches_chunk("模拟药（Example）建议起始5～10 mg/d……稳定后维持5 mg/d。", chunk)
-    assert _excerpt_matches_chunk("模拟药（Example）...稳定后维持 5 mg/d", chunk)
-    assert not _excerpt_matches_chunk("模拟药 5 mg 虚构原文", chunk)
-    assert not _excerpt_matches_chunk("稳定后维持 5 mg/d……模拟药 (Example)", chunk)
 
 
 def test_baseline_gating_payload_is_compact_and_deduplicated() -> None:

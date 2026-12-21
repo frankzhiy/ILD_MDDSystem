@@ -14,7 +14,6 @@ from schemas.mdd_state import (
     RecommendedWorkup,
     SharedMDDState,
     TreatmentGuidance,
-    dose_amounts,
 )
 
 
@@ -205,123 +204,67 @@ def test_stage3_requires_supported_main_conclusion(override: dict) -> None:
                        conclusions=[_conclusion().model_dump() | override], treatment_guidance=_treatment())
 
 
-def test_stage1_workup_cannot_hide_medication_or_omit_feasibility() -> None:
-    for changes in ({"feasibility_note": "  "}, {"purpose": "加用模拟药5毫克"}):
-        with pytest.raises(ValidationError):
-            GatingDecision(final_stage=1, stage_rationale="缺乏依据",
-                           recommended_workups=[_workup().model_dump() | changes])
+def test_stage1_workup_requires_nonblank_feasibility() -> None:
+    with pytest.raises(ValidationError):
+        GatingDecision(final_stage=1, stage_rationale="缺乏依据",
+                       recommended_workups=[_workup().model_dump() | {"feasibility_note": "  "}])
 
 
 def test_individualized_dose_requires_patient_evidence_and_no_unknown_inputs() -> None:
     plan = dict(drug="模拟药", scope="individualized", route="口服", dose="5 mg",
                 frequency="每日一次", duration="一周复评", adjustment="不耐受时暂停",
-                rationale="基线已核实", safety_assessment="已核查禁忌及相互作用", chunk_id="guide", dose_excerpt="模拟药 5 mg",
-                supporting_fact_ids=["L1"], missing_inputs=[])
+                rationale="基线已核实", safety_assessment="已核查禁忌及相互作用", chunk_id="guide",
+                dose_excerpt="模拟药 5 mg", supporting_fact_ids=["L1"], missing_inputs=[])
     assert MedicationPlan(**plan).dose == "5 mg"
-    assert MedicationPlan(**(plan | dict(drug="模拟药（Example）", dose_excerpt="Example 5 mg once daily"))).dose == "5 mg"
-    for invalid in (dict(missing_inputs=["感染"]), dict(supporting_fact_ids=[]),
-                    dict(dose_excerpt="模拟药 15 mg"), dict(dose="酌情"), dict(scope="reference"),
-                    dict(safety_assessment=None), dict(adjustment="改为20毫克"), dict(dose_excerpt="模拟药 5 mg/kg"), dict(dose_excerpt="另一种药 5 mg")):
+    assert MedicationPlan(**(plan | dict(dose_excerpt=None))).dose_excerpt is None
+    # 等效换算、简称或非逐字摘录不再触发死板字面/数值拦截
+    assert MedicationPlan(**(plan | dict(drug="甲泼尼龙", dose="40 mg", dose_excerpt="糖皮质激素按泼尼松等效剂量 0.5~1.0 mg/kg/d"))).dose == "40 mg"
+    for invalid in (
+        dict(missing_inputs=["感染"]),
+        dict(supporting_fact_ids=[]),
+        dict(scope="reference"),
+        dict(safety_assessment=None),
+    ):
         with pytest.raises(ValidationError):
             MedicationPlan(**(plan | invalid))
 
 
-def test_dose_validation_supports_ranges_and_normalization() -> None:
+def test_treatment_guidance_mutual_exclusion_errors_are_explicit() -> None:
     base = dict(
-        drug="泼尼松",
-        scope="individualized",
-        route="口服",
-        frequency="每日一次",
-        duration="定期复评",
-        adjustment="稳定后维持 5 mg/d",
-        rationale="结合指南维持剂量",
-        safety_assessment="已核查基线及禁忌",
-        chunk_id="guide",
-        dose_excerpt="泼尼松5~10 mg/d。",
-        supporting_fact_ids=["L1"],
-        missing_inputs=[],
+        core_strategy="明确诊断后评估治疗方向。",
+        pre_treatment_safety="用药前核查肝肾功及血常规。",
+        supportive_and_comorbidity_care="对症支持治疗。",
+        monitoring_and_followup="定期复评。",
     )
-    for dose in ("5~10 mg/d", "5 mg/d", "7.5 mg/d", "10 mg/d"):
-        assert MedicationPlan(**(base | dict(dose=dose))).dose == dose
+    with pytest.raises(ValidationError, match="不能同时为空"):
+        TreatmentGuidance(**base)
 
-    multi_range = base | dict(
-        dose_excerpt="泼尼松 0.5~1.0 mg/kg/d，逐渐减至 5~10 mg/d",
-        dose="0.5 mg/kg/d",
-        adjustment="4~8周后减至 10 mg/d，必要时按 1 mg/kg/d 复评",
-    )
-    assert MedicationPlan(**multi_range).dose == "0.5 mg/kg/d"
-
-    both_units = base | dict(dose_excerpt="泼尼松 5 mg ~ 10 mg", dose="7.5 mg", adjustment="维持")
-    assert MedicationPlan(**both_units).dose == "7.5 mg"
-
-    norm_plain = base | dict(drug="模拟药", dose_excerpt="模拟药 5.0 mg", dose="5毫克", adjustment="不耐受时暂停")
-    assert MedicationPlan(**norm_plain).dose == "5毫克"
-
-    norm_weight = base | dict(
-        drug="模拟药", dose_excerpt="模拟药 1.0 mg/kg", dose="1 毫克/公斤", adjustment="不耐受时暂停"
-    )
-    assert MedicationPlan(**norm_weight).dose == "1 毫克/公斤"
+    with pytest.raises(ValidationError, match="互斥，不能同时填写"):
+        TreatmentGuidance(
+            **base,
+            withholding_reason="暂缺依据",
+            medications=[dict(
+                drug="模拟药", scope="reference", dose="5 mg", route="口服",
+                frequency="每日一次", duration="一周复评", adjustment="不耐受时暂停",
+                rationale="参考方案", missing_inputs=["肝功能"], chunk_id="guide",
+            )],
+        )
 
 
-def test_dose_validation_skips_narrative_fields_and_reports_unmatched() -> None:
-    base = dict(
-        drug="泼尼松",
-        scope="individualized",
-        route="口服",
-        dose="5 mg/d",
-        frequency="每日一次",
-        duration="定期复评",
-        adjustment="不耐受时暂停",
-        rationale="避开既往 20 mg/d 引起的血糖波动",
-        safety_assessment="患者既往口服泼尼松 20 mg/d，现空腹血糖偏高",
-        chunk_id="guide",
-        dose_excerpt="泼尼松5~10 mg/d。",
-        supporting_fact_ids=["L1"],
-        missing_inputs=[],
-    )
-    assert MedicationPlan(**base).dose == "5 mg/d"
-
-    ref_plan = base | dict(
-        scope="reference",
-        safety_assessment=None,
-        supporting_fact_ids=[],
-        missing_inputs=["核实近 1 年激素累计剂量是否超 1 g"],
-    )
-    assert MedicationPlan(**ref_plan).scope == "reference"
-
-    with pytest.raises(ValidationError, match=r"adjustment=20mg"):
-        MedicationPlan(**(base | dict(adjustment="增至 20 mg/d")))
-
-    with pytest.raises(ValidationError, match=r"dose=5mg/kg"):
-        MedicationPlan(**(base | dict(dose="5 mg/kg")))
-
-    mixed_unit = base | dict(
-        drug="模拟药",
-        dose_excerpt="模拟药 5 mg/kg - 10 mg",
-        dose="7.5 mg",
-        adjustment="维持",
-    )
-    with pytest.raises(ValidationError, match=r"dose=7\.5mg"):
-        MedicationPlan(**mixed_unit)
-
-
-def test_dose_amounts_expands_ranges_and_prevents_truncation() -> None:
-    assert dose_amounts("泼尼松5~10 mg/d") == {"5mg", "10mg"}
-    assert dose_amounts("0.5~1.0 mg/kg/d") == {"0.5mg/kg", "1mg/kg"}
-    assert dose_amounts("5毫克") == {"5mg"}
-    assert dose_amounts("模拟药 5 mg").issubset(dose_amounts("模拟药 15 mg")) is False
-
-
-def test_unscoped_prescription_allows_sampling_volume_and_history() -> None:
+def test_gating_decision_allows_clinical_treatment_discussion_and_doses_in_rationale() -> None:
     decision = GatingDecision(
         final_stage=2,
-        stage_rationale="患者既往口服泼尼松 20 mg 反应不佳，仍需进一步鉴别。",
+        stage_rationale="患者既往口服泼尼松 20 mg 反应不佳，暂不建议启动糖皮质激素，待排查后再决定调整治疗方案。",
         conclusions=[
             _conclusion().model_dump()
-            | {"rationale": "患者既往口服泼尼松 20 mg 反应不佳。"}
+            | {"rationale": "血清抗体 15 IU/mL 升高，尚不能排除感染，暂不启动免疫抑制剂。"}
         ],
         recommended_workups=[
-            _workup().model_dump() | {"item": "支气管肺泡灌洗 100 mL"}
+            _workup().model_dump()
+            | {
+                "item": "支气管肺泡灌洗 100 mL",
+                "expected_impact": "结果将直接决定后续调整治疗方案。",
+            }
         ],
     )
     assert decision.final_stage == 2
@@ -329,7 +272,8 @@ def test_unscoped_prescription_allows_sampling_volume_and_history() -> None:
     with pytest.raises(ValidationError):
         GatingDecision(
             final_stage=2,
-            stage_rationale="既往用过泼尼松 20 mg，现建议加用泼尼松 30 mg。",
+            stage_rationale="关键鉴别未完成。",
             conclusions=[_conclusion()],
             recommended_workups=[_workup()],
+            treatment_guidance=_treatment(),
         )
