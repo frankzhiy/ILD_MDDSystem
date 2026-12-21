@@ -25,10 +25,10 @@ from agents.rheumatology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, RheumatologyView
+from schemas.case_views import BaseAnchors, CaseInput, RheumatologyView, anonymous_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import make_intake
+from tests.factories import make_case_input
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -84,21 +84,13 @@ def _make_retrieval_result(chunk_id: str = "chk-ctd-01") -> RetrievalResult:
 
 
 def _sample_rheumatology_view(*, age: str | None = "47岁") -> RheumatologyView:
-    intake = make_intake("case_16")
-    intake = intake.model_copy(
+    case_views = build_case_views(make_case_input("case_16"))
+    view = case_views.rheumatology_view
+    return view.model_copy(
         update={
-            "base_anchors": BaseAnchors(
-                age=age,
-                sex="女",
-                bmi=None,
-            )
+            "base_anchors": BaseAnchors(age=age, sex="男"),
         }
     )
-    case_views = build_case_views(
-        CaseInput(case_id="case_16", raw_text="原始大病历文本"),
-        intake,
-    )
-    return case_views.rheumatology_view
 
 
 def _opinion_payload(
@@ -175,7 +167,7 @@ def _collect_user_prompt(messages: list[ModelMessage]) -> str:
 def test_shared_mental_model_and_system_prompt_composition() -> None:
     shared = load_shared_mental_model()
     assert 100 <= len(shared) <= 250
-    assert "不属于本专科的部分" in shared
+    assert "均不见本次 CT、病理及对方意见" in shared
 
     agent_dir = Path(__file__).resolve().parents[1] / "agents" / "rheumatology_agent"
     assert not (agent_dir / "prompt.md").exists()
@@ -276,7 +268,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == "case_16"
+    assert run_result.opinion.case_id == anonymous_case_id("case_16")
     assert run_result.opinion.specialty == "rheumatology"
     assert len(run_result.retrieval_trace) == 1
     assert run_result.retrieval_trace[0].chunks[0].chunk_id == "chk-ctd-01"
@@ -291,13 +283,13 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert filt.allowed_domains == ["风湿免疫相关ILD", "通用ILD"]
 
     prompt_text = captured_user_prompts[0]
-    assert "case_16" in prompt_text
-    assert "47岁女性，活动后胸闷气促半年，慢性起病" in prompt_text
-    assert "抗EJ阳性" in prompt_text
-    assert "雷诺现象" in prompt_text
-    assert "ESR 89 mm/1h" in prompt_text
-    assert "DLCO占预计值33.8%" not in prompt_text
-    assert "原始大病历文本" not in prompt_text
+    assert "case_16" not in prompt_text
+    assert anonymous_case_id("case_16") in prompt_text
+    assert "胸闷气短伴发烧1周" in prompt_text
+    assert "MPO阳性" in prompt_text
+    assert "无吸烟史" in prompt_text
+    assert "白元占" not in prompt_text
+    assert "05440934" not in prompt_text
 
 
 def test_fabricated_chunk_id_triggers_retry_and_recovers() -> None:
@@ -504,10 +496,10 @@ def test_empty_disease_domains_triggers_model_retry_without_calling_retriever() 
 
 def test_sparse_empty_rheumatology_facts_allows_empty_differentials() -> None:
     sparse_view = RheumatologyView(
-        base_anchors=BaseAnchors(age="62岁", sex="男", bmi=None),
-        chief_complaint_brief="62岁男性，干咳气促半年，慢性起病",
-        rheumatology_facts=[],
-        shared_clinical_facts=[],
+        base_anchors=BaseAnchors(age="62岁", sex="男"),
+        chief_complaint="62岁男性，干咳气促半年，慢性起病",
+        clinical_facts=[],
+        missing_fields=[],
     )
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -542,7 +534,7 @@ def test_sparse_empty_rheumatology_facts_allows_empty_differentials() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == "case_sparse"
+    assert run_result.opinion.case_id == anonymous_case_id("case_sparse")
     assert run_result.opinion.specialty == "rheumatology"
     assert run_result.opinion.differential_diagnoses == []
     assert len(run_result.opinion.evidence_gaps) == 1
@@ -597,7 +589,7 @@ def test_rheumatology_recheck_verifies_prior_citations_and_aligns_specialty() ->
     )
 
     assert recheck_res.result.responses[0].target_specialty == "rheumatology"
-    assert recheck_res.result.updated_opinion.case_id == "case_16"
+    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_16")
     assert recheck_res.result.updated_opinion.specialty == "rheumatology"
 
 

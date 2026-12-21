@@ -31,7 +31,12 @@ def main() -> None:
         action="append",
         dest="clinical_stages",
         default=None,
-        help="Filter by diagnostic clinical_stages (repeatable).",
+        help="Filter by clinical_stages (repeatable; treatment/monitoring/support stages require --allow-treatment).",
+    )
+    parser.add_argument(
+        "--allow-treatment",
+        action="store_true",
+        help="Unlock treatment, monitoring, and support/referral guideline stages.",
     )
     parser.add_argument(
         "--population",
@@ -66,6 +71,7 @@ def main() -> None:
         disease_domains=args.disease_domains,
         special_scenarios=args.special_scenarios,
         clinical_stages=args.clinical_stages,
+        allow_treatment_stages=args.allow_treatment,
         population_group=args.population,
     )
     with RagFlowRetriever(cfg) as retriever:

@@ -20,9 +20,10 @@ from schemas.mdd_state import (
     DiagnosticConclusion,
     MergedEvidenceSummary,
     RecommendedWorkup,
+    TreatmentGuidance,
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion
-from tests.factories import make_intake
+from tests.factories import make_case_input
 
 
 def _decision_core(*, include_guidelines: bool = True) -> MDDDecision:
@@ -79,6 +80,7 @@ def _decision_core(*, include_guidelines: bool = True) -> MDDDecision:
                 priority="targeted",
                 purpose="评估淋巴细胞比例",
                 expected_impact="辅助区分 fHP 与 IPF",
+                feasibility_note="评估耐受后进行",
             )
         ],
         cited_guideline_ids=["chk-stage-1", "chk-concl-1"] if include_guidelines else [],
@@ -101,8 +103,14 @@ def _draft_args(**overrides: object) -> dict[str, object]:
             "完善支气管肺泡灌洗液细胞分类以评估淋巴细胞比例，从而协助区分纤维化性过敏性肺炎与特发性肺纤维化。",
         ],
         "guideline_summaries": [
-            "界定了急性呼吸恶化与急性加重的临床及影像判定标准。",
-            "指出马赛克衰减与气体陷闭等影像特征对过敏性肺炎的提示意义。",
+            {
+                "document_name": "026_纤维化性间质性肺疾病急性加重：国际工作组报告.pdf",
+                "summary": "界定了急性呼吸恶化与急性加重的临床及影像判定标准。",
+            },
+            {
+                "document_name": "056_1-s2.0-S0012369221006863-main.pdf",
+                "summary": "指出马赛克衰减与气体陷闭等影像特征对过敏性肺炎的提示意义。",
+            },
         ],
     }
     base.update(overrides)
@@ -146,10 +154,10 @@ def test_reporter_locked_skeleton_catches_slot_mismatch_polarity_flip_and_treatm
         merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
         valid_chunk_ids={"chk-stage-1", "chk-concl-1"},
         model=FunctionModel(respond),
-        config=LLMParams(temperature=0.2, max_retries=3),
+        config=LLMParams(max_steps=5, temperature=0.2, max_retries=3),
     )
     assert attempts == 4
-    assert "**会诊决策深度**：Stage 2（初步鉴别与下一步检查）" in md
+    assert "**会诊决策深度**：Stage 2（初步判断与下一步检查）" in md
     assert "1. **纤维化性过敏性肺炎（fHP）**（主要结论）：" in md
     assert "2. **特发性肺纤维化（IPF）**（次要观点）：" in md
     assert "* **呼吸科**：" in md
@@ -172,6 +180,7 @@ def test_reporter_allows_non_exclusion_phrases_and_handles_stage1_empty_conclusi
                 priority="essential",
                 purpose="明确肺间质病变基本形态",
                 expected_impact="建立后续鉴别基础",
+                feasibility_note="评估耐受后进行",
             )
         ],
         cited_guideline_ids=[],
@@ -201,7 +210,7 @@ def test_reporter_allows_non_exclusion_phrases_and_handles_stage1_empty_conclusi
         merged_evidence=MergedEvidenceSummary(),
         valid_chunk_ids=set(),
         model=FunctionModel(respond),
-        config=LLMParams(temperature=0.35),
+        config=LLMParams(max_steps=5, temperature=0.35),
     )
     assert "Stage 1" in md
     assert "暂不下达诊断结论" in md
@@ -259,7 +268,7 @@ def test_reporter_rejects_placeholder_date_via_retry() -> None:
         merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性气促"]),
         valid_chunk_ids=set(),
         model=FunctionModel(respond),
-        config=LLMParams(temperature=0.35),
+        config=LLMParams(max_steps=5, temperature=0.35),
     )
     assert attempts == 2
     assert "202X" not in md
@@ -268,8 +277,7 @@ def test_reporter_rejects_placeholder_date_via_retry() -> None:
 
 
 def test_save_mdd_outputs_writes_all_four_artifacts(tmp_path: Path) -> None:
-    intake = make_intake("03")
-    views = build_case_views(CaseInput(case_id="03", raw_text="text"), intake)
+    views = build_case_views(make_case_input("03"))
     op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="摘要")
     decision = _decision_core().model_copy(
         update={"narrative_report_md": "# 会诊纪要\n\nStage 2 纤维化性过敏性肺炎、特发性肺纤维化。"}
@@ -297,3 +305,248 @@ def test_save_mdd_outputs_writes_all_four_artifacts(tmp_path: Path) -> None:
     assert (out_dir / "report.md").is_file()
     assert (out_dir / "trace.json").is_file()
     assert (out_dir / "report.html").is_file()
+
+
+def test_reporter_locks_stage3_medication_and_rejects_added_dose(tmp_path: Path) -> None:
+    decision_core = MDDDecision(
+        case_id="03",
+        ablation_mode="A",
+        final_stage=3,
+        stage_rationale="明确 IPF 诊断。",
+        conclusions=[
+            DiagnosticConclusion(
+                diagnosis="特发性肺纤维化（IPF）",
+                priority="primary",
+                support_strength="strong",
+                rationale="典型 UIP 影像并排除已知继发病因。",
+                supporting_fact_ids=["CT1"],
+                supporting_specialties=["radiology", "pulmonology"],
+            )
+        ],
+        recommended_workups=[],
+        treatment_guidance=TreatmentGuidance(
+            medications=[dict(
+                drug="模拟药", scope="reference", dose="5 mg", route="口服", frequency="每日一次",
+                duration="一周复评", adjustment="不耐受时暂停", rationale="复核肝功能后再评估",
+                missing_inputs=["肝功能"], chunk_id="ex", dose_excerpt="模拟药 5 mg",
+            )],
+            cited_guidelines=[GuidelineCitation(chunk_id="ex", document_name="实验.pdf", key_point="模拟方案")],
+            core_strategy="建议评估启动抗纤维化药物治疗方案。",
+            pre_treatment_safety="用药前核查肝肾功能及血常规基线。",
+            supportive_and_comorbidity_care="按需氧疗评估与合并症管理。",
+            monitoring_and_followup="定期复查肝功能及胃肠道反应。",
+        ),
+        narrative_report_md="",
+    )
+    op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="典型慢性进展")
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            args = _draft_args(
+                conclusion_narratives=["影像与临床均支持特发性肺纤维化（IPF）。"],
+                workup_narratives=[],
+                guideline_summaries=[dict(document_name="实验.pdf", summary="模拟方案")],
+                opening_overview="加用模拟药150毫克。",
+            )
+        else:
+            args = _draft_args(
+                conclusion_narratives=["影像与临床均支持特发性肺纤维化（IPF）。"],
+                workup_narratives=[],
+                guideline_summaries=[dict(document_name="实验.pdf", summary="模拟方案")],
+            )
+        return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
+
+    md = generate_narrative_report(
+        decision_core,
+        initial_opinions={"pulmonology": op},
+        latest_opinions={"pulmonology": op},
+        arbitration_rounds=[],
+        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["典型 UIP"]),
+        valid_chunk_ids=set(),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=5, temperature=0.2, max_retries=2),
+    )
+    assert attempts == 2
+    assert "**会诊决策深度**：Stage 3（明确诊断与完整治疗方案）" in md
+    assert "### 四、 治疗方案与用药指导" in md
+    assert "### 五、 参考指南" in md
+    assert "150毫克" not in md
+    assert "模拟药　5 mg" in md and "参考方案" in md and "待核实　肝功能" in md
+    trace = MDDTrace(
+        run_id="locked", timestamp="20261209_120000", case_id="03", ablation_mode="A",
+        case_views=build_case_views(make_case_input("03")),
+        initial_opinions={"pulmonology": op}, latest_opinions={"pulmonology": op},
+        merged_evidence=MergedEvidenceSummary(),
+        decision=decision_core.model_copy(update={"narrative_report_md": md}),
+        metrics=MDDRunMetrics(ablation_mode="A", active_specialties=["pulmonology"],
+                              has_hrct=False, arbitration_rounds_used=0),
+    )
+    path = save_mdd_outputs(trace, output_root=tmp_path)
+    for filename in ("report.md", "report.html", "decision.json", "trace.json"):
+        body = (path / filename).read_text()
+        assert "模拟药" in body and "5 mg" in body and "150毫克" not in body
+
+
+def test_reporter_aligns_out_of_order_guidelines_and_rejects_bad_document_names() -> None:
+    decision_core = _decision_core()
+    op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
+    doc_a = "026_纤维化性间质性肺疾病急性加重：国际工作组报告.pdf"
+    doc_b = "056_1-s2.0-S0012369221006863-main.pdf"
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        del messages, info
+        if attempts == 1:
+            # 重复 document_name
+            summaries = [
+                {"document_name": doc_a, "summary": "说明A1。"},
+                {"document_name": doc_a, "summary": "说明A2。"},
+            ]
+        elif attempts == 2:
+            # 未知 document_name
+            summaries = [
+                {"document_name": doc_a, "summary": "说明A。"},
+                {"document_name": "unknown_doc.pdf", "summary": "未知指南。"},
+            ]
+        else:
+            # 乱序输入，但应按 document_name 精准对齐标题
+            summaries = [
+                {"document_name": doc_b, "summary": "马赛克衰减提示 fHP。"},
+                {"document_name": doc_a, "summary": "界定急性呼吸恶化与急性加重。"},
+            ]
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name="final_result", args=_draft_args(guideline_summaries=summaries))]
+        )
+
+    md = generate_narrative_report(
+        decision_core,
+        initial_opinions={"pulmonology": op},
+        latest_opinions={"pulmonology": op},
+        arbitration_rounds=[],
+        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
+        valid_chunk_ids={"chk-stage-1", "chk-concl-1"},
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=5, temperature=0.2, max_retries=3),
+    )
+    assert attempts == 3
+    assert "* **《纤维化性间质性肺疾病急性加重：国际工作组报告》**：界定急性呼吸恶化与急性加重。" in md
+    assert "* **《1-s2.0-S0012369221006863-main》**：马赛克衰减提示 fHP。" in md
+
+
+def test_reporter_normalizes_doc_names_and_allows_historical_dose() -> None:
+    decision_core = _decision_core()
+    op = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        del messages, info
+        summaries = [
+            {"document_name": "《026 纤维化性间质性肺疾病急性加重：国际工作组报告》", "summary": "说明A。"},
+            {"document_name": "056 1-s2.0-S0012369221006863-main", "summary": "说明B。"},
+        ]
+        args = _draft_args(
+            opening_overview="患者既往口服泼尼松 20 mg 反应不佳，完成多学科评估。",
+            guideline_summaries=summaries,
+        )
+        return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
+
+    md = generate_narrative_report(
+        decision_core,
+        initial_opinions={"pulmonology": op},
+        latest_opinions={"pulmonology": op},
+        arbitration_rounds=[],
+        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
+        valid_chunk_ids={"chk-stage-1", "chk-concl-1"},
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=5, temperature=0.2, max_retries=2),
+    )
+    assert attempts == 1
+    assert "既往口服泼尼松 20 mg 反应不佳" in md
+    assert "* **《纤维化性间质性肺疾病急性加重：国际工作组报告》**：说明A。" in md
+    assert "* **《1-s2.0-S0012369221006863-main》**：说明B。" in md
+
+
+def test_reporter_blocks_fabricated_pathology_claims_without_pathology_specialty() -> None:
+    decision_core = _decision_core(include_guidelines=False)
+    op_pulm = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="慢性气促")
+    attempts = 0
+
+    def respond_without_pathology(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        del messages, info
+        if attempts == 1:
+            concls = [
+                "病理形态倾向纤维化性 NSIP 样模式。",
+                "需与特发性肺纤维化鉴别。",
+            ]
+        else:
+            concls = [
+                "影像形态倾向纤维化性 NSIP 样模式，需注意区分依赖性不张与病理性渗出，且不是病因或病理诊断。",
+                "需与特发性肺纤维化鉴别。",
+            ]
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_draft_args(conclusion_narratives=concls, guideline_summaries=[]),
+                )
+            ]
+        )
+
+    md = generate_narrative_report(
+        decision_core,
+        initial_opinions={"pulmonology": op_pulm},
+        latest_opinions={"pulmonology": op_pulm},
+        arbitration_rounds=[],
+        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
+        valid_chunk_ids=set(),
+        model=FunctionModel(respond_without_pathology),
+        config=LLMParams(max_steps=5, temperature=0.2, max_retries=2),
+    )
+    assert attempts == 2
+    assert "病理形态" not in md
+    assert "病理性渗出" in md
+    assert "不是病因或病理诊断" in md
+
+    op_path = SpecialistOpinion(case_id="03", specialty="pathology", clinical_summary="肺活检提示纤维化性 NSIP")
+
+    def respond_with_pathology(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args=_draft_args(
+                        conclusion_narratives=[
+                            "病理形态倾向纤维化性 NSIP 样模式。",
+                            "需与特发性肺纤维化鉴别。",
+                        ],
+                        specialty_narratives={
+                            "pulmonology": "呼吸科结合慢性气促建议完善暴露排查。",
+                            "pathology": "病理科观察到典型纤维化性 NSIP 形态。",
+                        },
+                        guideline_summaries=[],
+                    ),
+                )
+            ]
+        )
+
+    md_path = generate_narrative_report(
+        decision_core,
+        initial_opinions={"pulmonology": op_pulm, "pathology": op_path},
+        latest_opinions={"pulmonology": op_pulm, "pathology": op_path},
+        arbitration_rounds=[],
+        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["慢性起病"]),
+        valid_chunk_ids=set(),
+        model=FunctionModel(respond_with_pathology),
+        config=LLMParams(max_steps=5, temperature=0.2, max_retries=1),
+    )
+    assert "病理形态倾向纤维化性 NSIP 样模式。" in md_path

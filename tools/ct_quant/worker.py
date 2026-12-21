@@ -15,8 +15,8 @@ from typing import Any
 import matplotlib
 
 matplotlib.use("Agg")
+from matplotlib.patches import Ellipse, Patch
 import matplotlib.pyplot as plt
-from matplotlib.patches import Ellipse
 import numpy as np
 
 
@@ -36,7 +36,23 @@ load_canonical_volume = _measure.load_canonical_volume
 measure_from_directories = _measure.measure_from_directories
 
 
+_LOBE_RENDER_SPECS: tuple[tuple[str, str, tuple[float, float, float]], ...] = (
+    ("lung_upper_lobe_right", "RUL", (0.12, 0.56, 1.00)),
+    ("lung_middle_lobe_right", "RML", (0.00, 0.80, 0.60)),
+    ("lung_lower_lobe_right", "RLL", (1.00, 0.60, 0.00)),
+    ("lung_upper_lobe_left", "LUL", (0.62, 0.36, 0.96)),
+    ("lung_lower_lobe_left", "LLL", (0.94, 0.27, 0.42)),
+)
+
+
 def _window_mediastinum(slice_2d: np.ndarray, level: float = 40.0, width: float = 400.0) -> np.ndarray:
+    low = level - width / 2.0
+    high = level + width / 2.0
+    clipped = np.clip(slice_2d.astype(np.float32), low, high)
+    return (clipped - low) / (high - low)
+
+
+def _window_lung(slice_2d: np.ndarray, level: float = -600.0, width: float = 1500.0) -> np.ndarray:
     low = level - width / 2.0
     high = level + width / 2.0
     clipped = np.clip(slice_2d.astype(np.float32), low, high)
@@ -72,6 +88,99 @@ def _foreground_crop_bounds(
     c0 = max(0, int(cols.min()) - pad)
     c1 = min(disp.shape[1] - 1, int(cols.max()) + pad)
     return c0, c1, r0, r1
+
+
+def _mask_crop_bounds(
+    mask_disp: np.ndarray,
+    pad: int = 20,
+) -> tuple[int, int, int, int]:
+    """根据二维掩膜计算裁剪边界以完整展示全肺分割区域。"""
+    if not mask_disp.any():
+        return 0, mask_disp.shape[1] - 1, 0, mask_disp.shape[0] - 1
+    rows, cols = np.where(mask_disp)
+    r0 = max(0, int(rows.min()) - pad)
+    r1 = min(mask_disp.shape[0] - 1, int(rows.max()) + pad)
+    c0 = max(0, int(cols.min()) - pad)
+    c1 = min(mask_disp.shape[1] - 1, int(cols.max()) + pad)
+    return c0, c1, r0, r1
+
+
+def _render_lobes_qc_image(
+    ct_ras: np.ndarray,
+    total_dir: Path,
+    spacing: tuple[float, float, float],
+    qc_dir: Path,
+) -> Path:
+    dx, dy, dz = spacing
+    lobe_masks: dict[str, np.ndarray] = {}
+    lung_union = np.zeros(ct_ras.shape[:3], dtype=bool)
+    for lobe_key, _, _ in _LOBE_RENDER_SPECS:
+        mask_ras, _ = load_canonical_volume(total_dir / f"{lobe_key}.nii.gz")
+        mask_bool = mask_ras > 0
+        lobe_masks[lobe_key] = mask_bool
+        lung_union |= mask_bool
+
+    xs, ys, zs = np.where(lung_union)
+    if xs.size == 0:
+        raise ValueError("五肺叶合并掩膜为空，无法渲染多平面分割质控图")
+    cx = int((int(xs.min()) + int(xs.max())) // 2)
+    cy = int((int(ys.min()) + int(ys.max())) // 2)
+    cz = int((int(zs.min()) + int(zs.max())) // 2)
+
+    planes = [
+        (
+            f"Axial (z={cz})",
+            lambda arr: _to_radiological_display(arr[:, :, cz]),
+            dy / dx,
+        ),
+        (
+            f"Coronal (y={cy})",
+            lambda arr: arr[:, cy, :].T[::-1, ::-1],
+            dz / dx,
+        ),
+        (
+            f"Sagittal (x={cx})",
+            lambda arr: arr[cx, :, :].T[::-1, :],
+            dz / dy,
+        ),
+    ]
+
+    fig, axes = plt.subplots(1, 3, figsize=(12.0, 4.2), dpi=130)
+    for ax, (title, slicer, aspect) in zip(axes, planes, strict=True):
+        ct_disp = _window_lung(slicer(ct_ras))
+        union_disp = slicer(lung_union)
+        ax.imshow(ct_disp, cmap="gray", origin="upper", aspect=aspect)
+        for lobe_key, _, rgb in _LOBE_RENDER_SPECS:
+            m_disp = slicer(lobe_masks[lobe_key])
+            if not m_disp.any():
+                continue
+            overlay = np.zeros((*m_disp.shape, 4), dtype=np.float32)
+            overlay[m_disp] = (rgb[0], rgb[1], rgb[2], 0.32)
+            ax.imshow(overlay, origin="upper", aspect=aspect)
+            ax.contour(m_disp.astype(np.float32), levels=[0.5], colors=[rgb], linewidths=1.0)
+        c0, c1, r0, r1 = _mask_crop_bounds(union_disp, pad=20)
+        ax.set_xlim(c0, c1)
+        ax.set_ylim(r1, r0)
+        ax.axis("off")
+        ax.set_title(title, fontsize=10.0, pad=6)
+
+    handles = [
+        Patch(facecolor=(*rgb, 0.55), edgecolor=rgb, label=short)
+        for _, short, rgb in _LOBE_RENDER_SPECS
+    ]
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        ncol=5,
+        frameon=False,
+        fontsize=9.5,
+        bbox_to_anchor=(0.5, -0.02),
+    )
+    fig.suptitle("Five-Lobe Segmentation QC (Multi-Planar)", fontsize=11.0, y=0.99)
+    lobes_png = qc_dir / "qc_lobes.png"
+    fig.savefig(lobes_png, bbox_inches="tight", pad_inches=0.18)
+    plt.close(fig)
+    return lobes_png
 
 
 def _render_qc_images(
@@ -188,9 +297,13 @@ def _render_qc_images(
     fig.savefig(esophagus_png, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
+    # 3. Five-lobe multi-planar segmentation QC figure
+    lobes_png = _render_lobes_qc_image(ct_ras, total_dir, spacing, qc_dir)
+
     return {
         "vessels_png": str(vessels_png),
         "esophagus_png": str(esophagus_png),
+        "lobes_png": str(lobes_png),
     }
 
 
@@ -242,7 +355,6 @@ def main() -> None:
                 "lung_middle_lobe_right",
                 "lung_lower_lobe_right",
                 "esophagus",
-                "trachea",
             ],
             env=env,
             label="total(chest_roi)",

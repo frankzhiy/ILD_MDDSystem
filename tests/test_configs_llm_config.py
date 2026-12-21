@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from configs.llm_config import DEFAULT_APIYI_BASE_URL, load_llm_config, load_llm_params
 
-_REPO_YAML = """intake:
+_REPO_YAML = """pulmonology:
   model: gpt-4o-mini
   temperature: 0.0
   top_p: 1.0
@@ -27,13 +27,13 @@ def test_unconfigured_role_fails_fast() -> None:
 def test_missing_api_key_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("APIYI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="APIYI_API_KEY"):
-        load_llm_config("intake")
+        load_llm_config("pulmonology")
 
 
 def test_placeholder_api_key_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("APIYI_API_KEY", "sk-your-apiyi-key-here")
     with pytest.raises(ValueError, match="APIYI_API_KEY"):
-        load_llm_config("intake")
+        load_llm_config("pulmonology")
 
 
 def test_env_credentials_plus_yaml_params(
@@ -44,7 +44,7 @@ def test_env_credentials_plus_yaml_params(
     monkeypatch.setenv("APIYI_API_KEY", "sk-test-from-env")
     monkeypatch.delenv("APIYI_BASE_URL", raising=False)
 
-    cfg = load_llm_config("intake", config_path=config_path)
+    cfg = load_llm_config("pulmonology", config_path=config_path)
 
     assert cfg.api_key == "sk-test-from-env"
     assert cfg.base_url == DEFAULT_APIYI_BASE_URL
@@ -55,7 +55,6 @@ def test_env_credentials_plus_yaml_params(
 
     # 验证仓库默认 configs/llm.yaml 中各已配置角色均可正常解析（不耦合具体模型名）
     for role in (
-        "intake",
         "radiology",
         "pulmonology",
         "rheumatology",
@@ -69,20 +68,28 @@ def test_env_credentials_plus_yaml_params(
         assert "api_key" not in role_cfg.safe_metadata()
 
     chair_params = load_llm_params("chair")
-    assert chair_params.reasoning_effort == "high"
+    assert chair_params.model == "qwen4-max"
+    assert chair_params.reasoning_effort == "medium"
+    assert chair_params.temperature == 0.6
+    assert chair_params.top_p == 0.95
+    assert chair_params.max_tokens == 32768
+    assert chair_params.max_steps == 8
+    assert load_llm_params("radiology").reasoning_effort == "low"
     reporter_params = load_llm_params("reporter")
+    assert reporter_params.model == "gemini-4-neon"
     assert reporter_params.temperature == 0.35
+    assert reporter_params.max_steps == 3
 
 
 def test_custom_yaml_and_explicit_overrides(tmp_path: Path) -> None:
     config_path = tmp_path / "llm.yaml"
     config_path.write_text(_REPO_YAML, encoding="utf-8")
 
-    base = load_llm_params("intake", config_path=config_path)
+    base = load_llm_params("pulmonology", config_path=config_path)
     assert base.timeout == 120.0
 
     overridden = load_llm_params(
-        "intake",
+        "pulmonology",
         config_path=config_path,
         model="gemini-2.5-pro",
         temperature=0.3,
@@ -98,14 +105,14 @@ def test_out_of_range_parameters_rejected(tmp_path: Path) -> None:
     config_path = tmp_path / "llm.yaml"
     config_path.write_text(_REPO_YAML, encoding="utf-8")
     with pytest.raises(ValidationError):
-        load_llm_params("intake", config_path=config_path, temperature=3.0)
+        load_llm_params("pulmonology", config_path=config_path, temperature=3.0)
 
 
 def test_model_settings_conversion(tmp_path: Path) -> None:
     config_path = tmp_path / "llm.yaml"
     config_path.write_text(_REPO_YAML, encoding="utf-8")
 
-    params = load_llm_params("intake", config_path=config_path, temperature=0.2, max_tokens=2048)
+    params = load_llm_params("pulmonology", config_path=config_path, temperature=0.2, max_tokens=2048)
     assert params.model_settings() == {
         "temperature": 0.2,
         "top_p": 1.0,
@@ -123,7 +130,7 @@ def test_reasoning_role_params_and_max_steps_validation(
     config_path = tmp_path / "llm.yaml"
     config_path.write_text(
         _REPO_YAML
-        + "\npulmonology:\n"
+        + "\nchair:\n"
         "  model: reasoning-test-model\n"
         "  reasoning_effort: medium\n"
         "  max_tokens: 6144\n"
@@ -132,7 +139,7 @@ def test_reasoning_role_params_and_max_steps_validation(
         "  max_steps: 6\n",
         encoding="utf-8",
     )
-    params = load_llm_params("pulmonology", config_path=config_path)
+    params = load_llm_params("chair", config_path=config_path)
     assert params.model == "reasoning-test-model"
     assert params.temperature is None
     assert params.top_p is None
@@ -145,11 +152,93 @@ def test_reasoning_role_params_and_max_steps_validation(
     assert settings["openai_reasoning_effort"] == "medium"
 
     monkeypatch.setenv("APIYI_API_KEY", "sk-test-from-env")
-    cfg = load_llm_config("pulmonology", config_path=config_path)
+    cfg = load_llm_config("chair", config_path=config_path)
     assert cfg.safe_metadata()["max_steps"] == 6
     assert cfg.safe_metadata()["reasoning_effort"] == "medium"
 
     with pytest.raises(ValidationError):
-        load_llm_params("intake", config_path=config_path, max_steps=0)
+        load_llm_params("pulmonology", config_path=config_path, max_steps=0)
     with pytest.raises(ValidationError):
-        load_llm_params("intake", config_path=config_path, reasoning_effort="ultra")
+        load_llm_params("pulmonology", config_path=config_path, reasoning_effort="ultra")
+
+
+def test_repo_model_profiles_switch_and_keep_role_overrides() -> None:
+    qwen_chair = load_llm_params("chair", profile="qwen4-max")
+    assert qwen_chair.model == "qwen4-max"
+    assert qwen_chair.temperature == 0.6
+    assert qwen_chair.top_p == 0.95
+    assert qwen_chair.reasoning_effort == "medium"
+    assert qwen_chair.max_tokens == 32768
+    assert qwen_chair.timeout == 180.0
+    assert qwen_chair.max_steps == 8
+
+    gpt_chair = load_llm_params("chair", profile="gpt-6.2-sol")
+    assert gpt_chair.model == "gpt-6.2-sol"
+    assert gpt_chair.reasoning_effort == "medium"
+    assert gpt_chair.temperature is None
+    assert gpt_chair.max_tokens == 32768
+    assert gpt_chair.timeout == 180.0
+    assert gpt_chair.max_steps == 8
+    assert load_llm_params("pulmonology", profile="gpt-6.2-sol").reasoning_effort == "medium"
+
+    neon_reporter = load_llm_params("reporter", profile="gemini-4-neon")
+    assert neon_reporter.model == "gemini-4-neon"
+    assert neon_reporter.temperature == 0.35
+    assert neon_reporter.top_p == 1.0
+    assert neon_reporter.max_tokens == 8192
+
+
+def test_model_profile_merge_precedence_and_validation(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "alpha.yaml").write_text(
+        "model: alpha-1\n"
+        "temperature: 0.1\n"
+        "top_p: 0.8\n"
+        "max_tokens: 4096\n"
+        "timeout: 90.0\n"
+        "max_retries: 1\n",
+        encoding="utf-8",
+    )
+    (models_dir / "nested.yaml").write_text(
+        "profile: alpha\n"
+        "model: nested-1\n",
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "llm.yaml"
+    config_path.write_text(
+        "chair:\n"
+        "  profile: alpha\n"
+        "  max_tokens: 8192\n"
+        "  max_steps: 6\n"
+        "empty_profile:\n"
+        "  profile: ''\n"
+        "null_profile:\n"
+        "  profile: null\n"
+        "traversal_profile:\n"
+        "  profile: ../alpha\n"
+        "missing_profile:\n"
+        "  profile: nonexistent\n"
+        "nested_profile:\n"
+        "  profile: nested\n",
+        encoding="utf-8",
+    )
+
+    merged = load_llm_params("chair", config_path=config_path, temperature=0.4)
+    assert merged.model == "alpha-1"
+    assert merged.temperature == 0.4
+    assert merged.top_p == 0.8
+    assert merged.max_tokens == 8192
+    assert merged.timeout == 90.0
+    assert merged.max_retries == 1
+    assert merged.max_steps == 6
+
+    with pytest.raises(FileNotFoundError, match="nonexistent.yaml"):
+        load_llm_params("missing_profile", config_path=config_path)
+
+    for bad_role in ("empty_profile", "null_profile", "traversal_profile", "nested_profile"):
+        with pytest.raises(ValueError):
+            load_llm_params(bad_role, config_path=config_path)
+
+    with pytest.raises(ValueError):
+        load_llm_params("chair", config_path=config_path, profile="../alpha")

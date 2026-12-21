@@ -1,20 +1,24 @@
 # ILD-MDD 科研原型（ILD_MDDSystem）
 
-面向间质性肺疾病多学科讨论（ILD-MDD）的辅助决策科研原型。输入患者 T0 之前的大病历文本与胸部 3D HRCT，经视角隔离路由后由专科 Agent 独立初评，后续在团队级编排层通过**机制 B（跨学科证伪）**与**机制 C（最小充分证据门控）**收敛至离散决策深度（`Stage 1–3`，不含治疗方案）。
+面向间质性肺疾病多学科讨论（ILD-MDD）的辅助决策科研原型。输入结构化 `ild-record/3.1` 病例 JSON（零 LLM 确定性解析、自动脱敏剥离 `registration`）与胸部 3D HRCT DICOM，经**非对称临床隔离（C1）**路由后由专科 Agent 独立初评，在团队级编排层通过主持人仲裁（后续插拔机制 B/C）收敛至临床三档决策深度（`Stage 1–3`：材料不足补查 → 初步判断与带可行性评估的下一步检查 → 明确多学科诊断与完整治疗方案）。
 
 ---
+
+输入前按[数据规范](docs/DATA_AND_VIEW_ISOLATION.md)完成 T0 截断和人工清洗。程序替换登记标识和影像 UID，导出的视图不保存本地路径，重新使用时可通过 `--dicom` 指定影像。影像初评独立盲读，复核可结合定向临床事实与待验证假设。缺图不固定 Stage。
+
+Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核对的指南原文，个体化建议还须满足患者安全条件。条件未齐时列参考方案与缺项，无可靠剂量依据时说明暂缓原因。科研输出需临床复核。
 
 ## 当前进展
 
 | 状态 | 模块 / 能力 | 说明 |
 | :--- | :--- | :--- |
-| ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`IntakeRecord`、`CaseViews`、`SpecialistOpinion`、`SharedMDDState`、`MDDDecision`、`MDDTrace` |
-| ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`、`ragflow.yaml`、`ct_reader.yaml`、`ct_quant.yaml` 校验与 `llm/client.py` 唯一构建入口 |
-| ✅ 已完成 | Intake（`intake/`） | 6 袋客观事实抽取、确定性视角隔离投影、磁盘缓存与 CLI |
-| ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）、`ct_quant/`（TotalSegmentator 原图定量测量 `Q1` 与质控图）与 `ragflow/`（三层护栏指南检索与 CLI） |
-| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 单次盲读 `CT1`，结合 `Q1` 定量测量与既往影像文字）、呼吸、风湿、病理（条件激活）独立初评、受控解封复核、全科 `fact_id` 与指南文件名一致性强校验、影像 Pass 2 定向追问约束及静态团队规约 |
-| ✅ 已完成 | 影像交互演示（`agents/radiology_agent/demo.py`） | 面向医生现场核对的交互式影像评估、定量清单、测量质控图与有界追问（单轮上限 5 次）演示脚本 |
-| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并（同步收口分歧状态）、结论事实溯源与参会白名单校验、骨架锁定型叙述报告（`decision.json` + `report.md`）、离线交互报告 `report.html`、全链路 `trace.json` 与实验 CLI |
+| ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`StructuredCaseRecord`、`CaseViews`、`ClinicalSharedView`、`SpecialistOpinion`、`HRCTReadingRecord`、`SharedMDDState`（含 `RecommendedWorkup.feasibility_note`、`TreatmentGuidance`）、`MDDDecision`、`MDDTrace` |
+| ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`（按角色引用 `configs/models/<profile>.yaml` 预设，无 `intake` LLM 角色）、`ragflow.yaml`、`ct_reader.yaml`、`ct_quant.yaml` 校验与 `llm/client.py` 唯一构建入口 |
+| ✅ 已完成 | Intake（`intake/`） | `ild-record/3.1` JSON 确定性解析（`parse.py`，自动脱敏与三态缺失）、非对称临床隔离投影（`project.py`）、`run.py` 与 CLI |
+| ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）、`ct_quant/`（TotalSegmentator 原图定量测量 `Q1`：三档 HU 衰减区间、密度分布直方图及大血管/食管/五肺叶质控图）与 `ragflow/`（分级阶段门控：专科/仲裁锁诊断阶段，主持人终判与 Stage 3 开放全阶段含治疗与监护指南） |
+| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 简洁盲读 `CT1` + `CT2`–`CT5` 结合 `Q1`，后置回填 `HRCTReadingRecord` 并校验 Pass 2 `limited_by_exam` 一致性）、呼吸与风湿（共享脱敏临床+化验，各自守住专科主轴并前置可行性评估）、病理（条件激活，按标本类型给足判断）、全科 `fact_id` 与指南引用强校验及静态团队规约 |
+| ✅ 已完成 | 影像交互演示（`agents/radiology_agent/demo.py`） | 面向医生现场核对的交互式影像评估（主展示模式结论，末尾可展开后置回填结构化阅片表单）、定量清单、测量质控图与有界追问（单轮上限 5 次）演示脚本 |
+| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、按原值呈现循证参考方案或个体化建议、离线交互报告 `report.html`、全链路 `trace.json` 与实验 CLI |
 | ⏳ 待开发 | 科研机制 B / C（`mdd_orchestrator/`） | 机制 B（跨学科证伪）与机制 C（最小充分证据门控）按乐高式插拔接口接入，完善 `A+B` / `A+C` / `A+B+C` 消融对照 |
 
 ---
@@ -22,14 +26,14 @@
 ## 环境与凭据准备
 
 1. 使用 conda 环境 `ILD`（Python 解释器路径：`/opt/anaconda3/envs/ILD/bin/python`）。
-2. 复制根目录 `.env.example` 为 `.env` 填入凭据（`APIYI_API_KEY`、`RAGFLOW_API_KEY` 等），并在运行前由 shell 导入（程序本身不解析 `.env`）：
+2. 复制根目录 `.env.example` 为 `.env` 填入凭据（`APIYI_API_KEY`、`RAGFLOW_API_KEY` 等）。团队 CLI 会自动加载根目录 `.env`，保留已有环境变量。运行独立专科或工具时先在 shell 中导入。
 
 ```bash
 set -a; source .env; set +a
 ```
 
-3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重并分别选片。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。初评使用 [单次盲读提示词](agents/radiology_agent/prompts/ct_overview.md)，保留指南检索。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
-4. 各角色模型与参数见 `configs/llm.yaml`，RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
+3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重并分别选片。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。初评使用 [全胸盲读提示词](agents/radiology_agent/prompts/ct_overview.md)与四项固定预读，保留指南检索。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
+4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，含报告模型每次运行最多 3 次请求），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
 
 ---
 
@@ -39,25 +43,30 @@ set -a; source .env; set +a
 # 运行全量自动化测试
 /opt/anaconda3/envs/ILD/bin/python -m pytest -q
 
-# Intake 分袋抽取与视图投影（生成 outputs/intake/*_views.json）
-python -m intake.cli data/cases/03.txt
+# Intake 确定性解析 ild-record/3.1 JSON 与非对称视图投影
+python -m intake.cli data/cases/case_01.json
 
-# 专科独立初评 CLI（支持 *_views.json 或大病历 .txt）
-python -m agents.pulmonology_agent.cli outputs/intake/03_views.json
-python -m agents.rheumatology_agent.cli outputs/intake/03_views.json
-python -m agents.pathology_agent.cli outputs/intake/03_views.json
-python -m agents.radiology_agent.cli outputs/intake/03_views.json --dicom data/images/CHEN_QUAN_ZHONG/2025_09_29_10_05_06
+# 专科独立初评 CLI（支持 CaseViews JSON 或 ild-record/3.1 JSON）
+python -m agents.pulmonology_agent.cli data/cases/case_01.json
+python -m agents.rheumatology_agent.cli data/cases/case_01.json
+python -m agents.pathology_agent.cli data/cases/case_01.json
+python -m agents.radiology_agent.cli data/cases/case_01.json --dicom data/images/case_01
 
-# 影像医生现场交互演示（分别选择视觉与定量缓存，回车默认复用；加 --no-ct-cache 跳过询问并禁用两者缓存）
+# 影像医生现场交互演示（默认复用视觉与定量缓存；需重跑时先运行 mdd_orchestrator/clear_cache.py）
 python agents/radiology_agent/demo.py
 
-# 团队编排实验运行（推荐：在 VS Code 中直接打开 mdd_orchestrator/cli.py 点击右上角 ▶ 运行，自动读取 .env 并进入交互式选参菜单；也可命令行批跑）
+# 团队编排实验运行（推荐：在 VS Code 中直接打开 mdd_orchestrator/cli.py 点击右上角 ▶ 运行，自动读取 .env，一步选择病例名称即可自动匹配 data/images/ 同名影像运行，命令行也支持直接传病例名）
 python mdd_orchestrator/cli.py
-python -m mdd_orchestrator.cli data/cases/03.txt --dicom data/images/03 --mode A
-python -m mdd_orchestrator.cli data/cases/03.txt --mode A
+python mdd_orchestrator/cli.py "case_01"
+python mdd_orchestrator/cli.py "case_01" --no-dicom
 
-# RAGFlow 指南检索命令行调试
+# 清理 CT 视觉与定量磁盘缓存（可在 VS Code 中直接打开点击 ▶ 运行，不影响 outputs/mdd/ 与 outputs/radiology_demo/）
+python mdd_orchestrator/clear_cache.py
+python mdd_orchestrator/clear_cache.py --target all --yes
+
+# RAGFlow 指南检索命令行调试（默认锁诊断阶段；加 --allow-treatment 开放治疗/监测/支持阶段）
 python -m tools.ragflow.cli "CTD-ILD UIP pattern" --disease-domain "风湿免疫相关ILD"
+python -m tools.ragflow.cli "nintedanib dose" --disease-domain "纤维化性ILD与IPF/PPF" --clinical-stage "治疗与干预" --allow-treatment
 ```
 
 ---
@@ -70,22 +79,24 @@ ILD_MDDSystem/
 ├── AGENTS.md                    # 项目级协作规则与红线
 ├── docs/                        # 系统设计基准（Source of Truth）
 ├── configs/                     # LLM、RAGFlow、ct_reader 与 ct_quant 参数配置与加载校验
-├── schemas/                     # 全局共享 Pydantic 契约（case_views、specialist_opinion、mdd_state、mdd_decision）
+├── schemas/                     # 全局共享 Pydantic 契约（case_views、specialist_opinion、radiology_reading、mdd_state、mdd_decision）
 ├── llm/                         # pydantic-ai 模型客户端唯一构建入口（client.py）
-├── intake/                      # 6 袋客观事实抽取（extract）、视图投影（project）、缓存与 CLI
+├── intake/                      # ild-record/3.1 确定性脱敏解析（parse）、非对称投影（project）、run 与 CLI
 ├── agents/                      # 专科 Agent 与共用运行时
 │   ├── shared_mental_model.md   # 全队唯一静态团队规约
 │   ├── specialist_runtime.py    # 专科共用工具循环、人群护栏与引用校验原语（初评与受控解封复核）
-│   ├── radiology_agent/         # 影像科（agent.py、cli.py、demo.py、prompts/）
+│   ├── radiology_agent/         # 影像科（agent.py、reading_sheet.py、cli.py、demo.py、prompts/）
 │   ├── pulmonology_agent/       # 呼吸科（agent.py、cli.py、prompts/）
 │   ├── rheumatology_agent/      # 风湿免疫科（agent.py、cli.py、prompts/）
 │   └── pathology_agent/         # 病理科，条件激活（agent.py、cli.py、prompts/）
 ├── mdd_orchestrator/            # 团队级 LangGraph 确定性编排层（强基线 A 已落地，B/C 待插拔接入）
 │   ├── chair.py                 # 专科中立主持人（仲裁、全局证据合并与基线裁决）
 │   ├── workflow.py              # 6 节点 LangGraph StateGraph 与消融模式路由
+│   ├── treatment.py             # 终判治疗段落的统一呈现
 │   ├── reporter.py              # 骨架锁定 + 逐段润色防漂移叙述纪要生成与 outputs/mdd/ 落盘
 │   ├── html_renderer.py         # 离线交互产物报告渲染（支持盲评视图 / 科研审计视图）
-│   ├── cli.py                   # 实验运行与消融参数 CLI
+│   ├── cli.py                   # 实验运行与消融参数 CLI（当前仅开放 A，B/C 待接入）
+│   ├── clear_cache.py           # CT 视觉与定量磁盘缓存独立清理脚本（支持 VS Code 直接点击运行）
 │   └── prompts/                 # 仲裁、证据合并、基线裁决、指南检索与纪要撰写提示词
 ├── tools/                       # 影像输入与外部工具（ct_input.py、ct_metadata.py、ct_reader/、ct_quant/、ragflow/）
 ├── data/                        # 只读临床输入（cases/、images/，不入 Git）

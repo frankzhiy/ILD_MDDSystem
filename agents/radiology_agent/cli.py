@@ -1,4 +1,4 @@
-"""影像专科 Agent 非交互式命令行试跑入口（支持 *_views.json、大病历现跑 intake 或直接传入 --dicom）。"""
+"""影像专科 Agent 非交互式命令行试跑入口（支持 CaseViews JSON、ild-record/3.1 JSON 或直接传入 --dicom）。"""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ import argparse
 from pathlib import Path
 
 from agents.radiology_agent.agent import run_radiology_review
+from agents.radiology_agent.reading_sheet import format_reading_markdown
 from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import load_llm_config
-from intake.run import run_intake
-from schemas.case_views import BaseAnchors, CaseInput, CaseViews, RadiologyView
+from intake.run import load_case_views
+from schemas.case_views import BaseAnchors, RadiologyView, anonymous_case_id
 from tools.ct_metadata import format_scan_metadata
 from tools.ct_quant import format_quant_for_prompt
 
@@ -22,37 +23,19 @@ def _load_radiology_view(
     case_id_override: str | None,
     age: str | None,
     sex: str | None,
-    bmi: str | None,
-    intake_cache_dir: Path | None,
-    force_refresh_intake: bool,
 ) -> tuple[str, RadiologyView]:
     if input_file is None:
         assert dicom_path is not None
-        case_id = case_id_override or dicom_path.resolve().name
+        case_id = anonymous_case_id(case_id_override or str(dicom_path.resolve()))
         view = RadiologyView(
-            base_anchors=BaseAnchors(age=age, sex=sex, bmi=bmi),
+            base_anchors=BaseAnchors(age=age, sex=sex),
             hrct_dicom_path=str(dicom_path),
         )
         return case_id, view
 
-    raw_text = input_file.read_text(encoding="utf-8")
-    if input_file.suffix.lower() == ".json":
-        views = CaseViews.model_validate_json(raw_text)
-        case_id = case_id_override or views.case_id
-        view = views.radiology_view
-    else:
-        case_id = case_id_override or input_file.stem
-        case_input = CaseInput(
-            case_id=case_id,
-            raw_text=raw_text,
-            hrct_dicom_path=str(dicom_path) if dicom_path is not None else None,
-        )
-        _, views = run_intake(
-            case_input,
-            cache_dir=intake_cache_dir,
-            force_refresh=force_refresh_intake,
-        )
-        view = views.radiology_view
+    views = load_case_views(input_file, case_id_override=case_id_override)
+    case_id = views.case_id
+    view = views.radiology_view
 
     if dicom_path is not None:
         view = view.model_copy(update={"hrct_dicom_path": str(dicom_path)})
@@ -61,14 +44,14 @@ def _load_radiology_view(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run radiology specialist initial review on a CaseViews JSON, case text, or CT DICOM directory."
+        description="Run radiology specialist initial review on a CaseViews JSON, ild-record/3.1 JSON, or CT DICOM directory."
     )
     parser.add_argument(
         "input_file",
         nargs="?",
         type=Path,
         default=None,
-        help="Optional path to CaseViews JSON (e.g. outputs/intake/03_views.json) or raw case .txt file.",
+        help="Optional path to CaseViews JSON or ild-record/3.1 JSON file.",
     )
     parser.add_argument(
         "--dicom",
@@ -79,7 +62,6 @@ def main() -> None:
     parser.add_argument("--case-id", default=None, help="Optional case ID override.")
     parser.add_argument("--age", default=None, help="Optional patient age anchor (used when input_file is omitted).")
     parser.add_argument("--sex", default=None, help="Optional patient sex anchor (used when input_file is omitted).")
-    parser.add_argument("--bmi", default=None, help="Optional patient BMI anchor (used when input_file is omitted).")
     parser.add_argument("--config", type=Path, default=None, help="Path to llm.yaml config.")
     parser.add_argument("--ct-config", type=Path, default=None, help="Path to ct_reader.yaml config.")
     parser.add_argument("--quant-config", type=Path, default=None, help="Path to ct_quant.yaml config.")
@@ -93,18 +75,6 @@ def main() -> None:
     )
     parser.add_argument("--max-tokens", type=int, default=None, help="Override max output tokens.")
     parser.add_argument("--max-steps", type=int, default=None, help="Override max request steps.")
-    parser.add_argument("--no-ct-cache", action="store_true", help="Disable ct_reader disk cache.")
-    parser.add_argument(
-        "--intake-cache-dir",
-        type=Path,
-        default=None,
-        help="Optional intake cache directory when input_file is a .txt file.",
-    )
-    parser.add_argument(
-        "--force-refresh-intake",
-        action="store_true",
-        help="Ignore existing intake cache when input_file is a .txt file.",
-    )
     parser.add_argument("--json", action="store_true", help="Print full RadiologyRunResult as JSON.")
     args = parser.parse_args()
 
@@ -117,9 +87,6 @@ def main() -> None:
         case_id_override=args.case_id,
         age=args.age,
         sex=args.sex,
-        bmi=args.bmi,
-        intake_cache_dir=args.intake_cache_dir,
-        force_refresh_intake=args.force_refresh_intake,
     )
     cfg = load_llm_config(
         "radiology",
@@ -137,9 +104,7 @@ def main() -> None:
         view,
         config=cfg,
         ct_config=ct_cfg,
-        use_ct_cache=not args.no_ct_cache,
         quant_config=quant_cfg,
-        use_quant_cache=not args.no_ct_cache,
     )
 
     if args.json:
@@ -150,6 +115,9 @@ def main() -> None:
         print(format_scan_metadata(run_result.series, run_result.ct_trace, run_result.ct_quant))
     print("=== Radiology SpecialistOpinion ===")
     print(run_result.opinion.model_dump_json(indent=2))
+    if run_result.reading_record is not None:
+        print("\n=== HRCT Structured Reading Record ===")
+        print(format_reading_markdown(run_result.reading_record))
     if run_result.ct_quant is not None:
         print("\n=== CT Quantitative Measurements (Q1) ===")
         print(format_quant_for_prompt(run_result.ct_quant))

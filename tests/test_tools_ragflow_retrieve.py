@@ -68,7 +68,7 @@ def _api_doc(
 
 def _sample_catalog_docs() -> list[dict[str, Any]]:
     return [
-        # 纯治疗 / 康复 / 药学监护类：应被防 Stage 4 硬护栏拦截
+        # 纯治疗 / 康复 / 药学监护类：诊断阶段不可见
         _api_doc(
             "doc-tx-030",
             "030_2023 ACR／CHEST指南：系统性自身免疫性风湿病合并ILD的治疗.pdf",
@@ -171,6 +171,23 @@ def test_diagnostic_guard_excludes_treatment_only_docs() -> None:
     assert "doc-tx-114" not in selected_ids
     assert "doc-tx-125" not in selected_ids
     assert selected_ids == {"doc-std-001", "doc-dx-014", "doc-dx-056", "doc-dx-008"}
+
+
+def test_treatment_stage_unlocks_treatment_and_monitoring_docs() -> None:
+    catalog = [
+        DocumentMeta.from_api_doc(d)
+        for d in _sample_catalog_docs()
+        if d["chunk_count"] > 0
+    ]
+    with pytest.raises(ValidationError, match="未开放治疗阶段检索"):
+        RetrievalFilter(clinical_stages=["治疗与干预"], allow_treatment_stages=False)
+
+    selected = select_documents(
+        catalog,
+        RetrievalFilter(clinical_stages=["治疗与干预"], allow_treatment_stages=True),
+    )
+    selected_ids = {d.document_id for d in selected}
+    assert {"doc-tx-030", "doc-tx-060", "doc-tx-125", "doc-dx-014"} == selected_ids
 
 
 def test_pediatric_guard_returns_empty_catalog_without_retrieval_call() -> None:
@@ -408,3 +425,63 @@ def test_allowed_domains_rejects_empty_or_out_of_pool_request() -> None:
             disease_domains=["风湿免疫相关ILD"],
             allowed_domains=["通用ILD", "过敏性肺炎"],
         )
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_reject_catalog_hit_outside_requested_documents(fallback: bool) -> None:
+    calls = []
+
+    def respond(body: dict[str, Any] | None) -> httpx.Response:
+        assert body and "doc-tx-030" not in body["document_ids"]
+        calls.append(body)
+        chunks = [] if fallback and len(calls) == 1 else [
+            dict(id="bad", document_id="doc-tx-030", content="越界返回", similarity=0.99)
+        ]
+        return httpx.Response(200, json={"code": 0, "data": {"chunks": chunks}})
+
+    client = _make_mock_client(_sample_catalog_docs(), respond, [])
+    retriever = RagFlowRetriever(_make_config(), http_client=client)
+    with pytest.raises(RuntimeError, match="筛选范围外"):
+        retriever.retrieve("test", RetrievalFilter(disease_domains=["过敏性肺炎"]))
+    assert len(calls) == 1 + int(fallback)
+
+
+def test_ragflow_cli_allow_treatment_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.ragflow import cli as ragflow_cli
+
+    captured: list[RetrievalFilter] = []
+
+    class _FakeRetriever:
+        def __init__(self, cfg: object) -> None:
+            del cfg
+
+        def __enter__(self) -> _FakeRetriever:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def retrieve(self, query: str, filt: RetrievalFilter) -> object:
+            del query
+            captured.append(filt)
+            return type("R", (), {"format_for_agent": lambda self: "ok"})()
+
+    monkeypatch.setattr(ragflow_cli, "load_ragflow_config", lambda **_: _make_config())
+    monkeypatch.setattr(ragflow_cli, "RagFlowRetriever", _FakeRetriever)
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["cli.py", "nintedanib", "--clinical-stage", "治疗与干预", "--allow-treatment"],
+    )
+    ragflow_cli.main()
+    assert captured[0].allow_treatment_stages is True
+    assert captured[0].clinical_stages == ["治疗与干预"]
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["cli.py", "nintedanib", "--clinical-stage", "治疗与干预"],
+    )
+    with pytest.raises(ValidationError, match="未开放治疗阶段检索"):
+        ragflow_cli.main()

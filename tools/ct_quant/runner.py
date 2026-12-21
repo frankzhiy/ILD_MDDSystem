@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from configs.ct_quant_config import CTQuantConfig, load_ct_quant_config
-from tools.ct_input import select_quant_series, single_study_series
+from tools.ct_input import research_series, select_quant_series, single_study_series
 from tools.ct_reader.dicom import (
     CTSeriesInfo,
     CTSeriesStack,
@@ -22,7 +22,7 @@ from tools.ct_reader.dicom import (
 from tools.ct_quant.schema import CTQuantQCImages, CTQuantRecord
 
 _WORKER_PATH = Path(__file__).resolve().parent / "worker.py"
-_QUANT_SCHEMA_VERSION = "v1"
+_QUANT_SCHEMA_VERSION = "v2"
 
 
 def _is_nifti_path(path: Path) -> bool:
@@ -50,7 +50,13 @@ def _read_cached_quant(
     json_path = entry_dir / "quant.json"
     vessels_png = entry_dir / "qc_vessels.png"
     esophagus_png = entry_dir / "qc_esophagus.png"
-    if not (json_path.is_file() and vessels_png.is_file() and esophagus_png.is_file()):
+    lobes_png = entry_dir / "qc_lobes.png"
+    if not (
+        json_path.is_file()
+        and vessels_png.is_file()
+        and esophagus_png.is_file()
+        and lobes_png.is_file()
+    ):
         return None
     raw = json.loads(json_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -59,6 +65,7 @@ def _read_cached_quant(
     raw["qc_images"] = {
         "vessels_png": str(vessels_png),
         "esophagus_png": str(esophagus_png),
+        "lobes_png": str(lobes_png),
     }
     raw["cached"] = True
     return CTQuantRecord.model_validate(raw)
@@ -67,11 +74,13 @@ def _read_cached_quant(
 def _copy_qc_images_to_dir(
     vessels_src: str | Path | None,
     esophagus_src: str | Path | None,
+    lobes_src: str | Path | None,
     target_dir: Path,
 ) -> CTQuantQCImages:
     target_dir.mkdir(parents=True, exist_ok=True)
     vessels_dst: str | None = None
     esophagus_dst: str | None = None
+    lobes_dst: str | None = None
     if vessels_src:
         dst = target_dir / "qc_vessels.png"
         shutil.copy2(vessels_src, dst)
@@ -80,7 +89,15 @@ def _copy_qc_images_to_dir(
         dst = target_dir / "qc_esophagus.png"
         shutil.copy2(esophagus_src, dst)
         esophagus_dst = str(dst)
-    return CTQuantQCImages(vessels_png=vessels_dst, esophagus_png=esophagus_dst)
+    if lobes_src:
+        dst = target_dir / "qc_lobes.png"
+        shutil.copy2(lobes_src, dst)
+        lobes_dst = str(dst)
+    return CTQuantQCImages(
+        vessels_png=vessels_dst,
+        esophagus_png=esophagus_dst,
+        lobes_png=lobes_dst,
+    )
 
 
 def _write_cached_quant(
@@ -90,18 +107,22 @@ def _write_cached_quant(
     *,
     vessels_png: Path,
     esophagus_png: Path,
+    lobes_png: Path,
 ) -> CTQuantRecord:
     entry_dir = cache_dir / key
     entry_dir.mkdir(parents=True, exist_ok=True)
     target_vessels = entry_dir / "qc_vessels.png"
     target_esophagus = entry_dir / "qc_esophagus.png"
+    target_lobes = entry_dir / "qc_lobes.png"
     shutil.copy2(vessels_png, target_vessels)
     shutil.copy2(esophagus_png, target_esophagus)
+    shutil.copy2(lobes_png, target_lobes)
     updated = record.model_copy(
         update={
             "qc_images": CTQuantQCImages(
                 vessels_png=str(target_vessels),
                 esophagus_png=str(target_esophagus),
+                lobes_png=str(target_lobes),
             ),
         }
     )
@@ -161,6 +182,7 @@ def run_ct_quant(
             series_info = stack.info
             fingerprint = compute_image_fingerprint(resolved, stack)
 
+    series_info = research_series(series_info)
     cache_dir = active_cfg.cache_dir
     cache_key: str | None = None
     if use_cache and cache_dir is not None:
@@ -171,6 +193,7 @@ def run_ct_quant(
                 _copy_qc_images_to_dir(
                     cached_record.qc_images.vessels_png,
                     cached_record.qc_images.esophagus_png,
+                    cached_record.qc_images.lobes_png,
                     qc_output_dir,
                 )
             return cached_record
@@ -241,11 +264,13 @@ def run_ct_quant(
                 record,
                 vessels_png=qc_dir / "qc_vessels.png",
                 esophagus_png=qc_dir / "qc_esophagus.png",
+                lobes_png=qc_dir / "qc_lobes.png",
             )
             if qc_output_dir is not None:
                 _copy_qc_images_to_dir(
                     saved.qc_images.vessels_png,
                     saved.qc_images.esophagus_png,
+                    saved.qc_images.lobes_png,
                     qc_output_dir,
                 )
             return saved
@@ -254,6 +279,7 @@ def run_ct_quant(
             copied_qc = _copy_qc_images_to_dir(
                 qc_dir / "qc_vessels.png",
                 qc_dir / "qc_esophagus.png",
+                qc_dir / "qc_lobes.png",
                 qc_output_dir,
             )
             return record.model_copy(update={"qc_images": copied_qc})

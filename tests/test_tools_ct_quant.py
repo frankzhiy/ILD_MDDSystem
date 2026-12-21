@@ -19,7 +19,9 @@ from tools.ct_quant import (
     format_quant_markdown,
     run_ct_quant,
     select_quant_series,
+    vessel_discrepancy_warning,
 )
+from tools.ct_quant.schema import VesselMetrics
 from tools.ct_quant.measure import (
     measure_great_vessels,
     measure_lung_lobes,
@@ -82,8 +84,9 @@ def test_measure_synthetic_phantom_volumes_hu_vessels_and_esophagus() -> None:
         m[xs, ys, zs] = True
         lobe_masks[name] = m
 
-    # 给右下叶注入 50% 高密度 [-500 HU]，左上叶注入 25% 肺气肿 [-980 HU]
+    # 给右下叶注入 50% 高衰减区间 [-500 HU] 与 25% 极高衰减区 [50 HU]，左上叶注入 25% 低衰减区 [-980 HU]
     ct[10:20, 20:40, 10:30] = -500.0
+    ct[20:25, 20:40, 10:30] = 50.0
     ct[50:55, 20:40, 55:80] = -980.0
 
     lung_res, z_bounds = measure_lung_lobes(ct, lobe_masks, spacing)
@@ -92,10 +95,14 @@ def test_measure_synthetic_phantom_volumes_hu_vessels_and_esophagus() -> None:
     assert lung_res["total_volume_ml"] == pytest.approx(44.0, abs=0.1)
     assert lung_res["lower_lobes_volume_ml"] == pytest.approx(16.0, abs=0.1)
     assert lung_res["lower_lobes_ratio_pct"] == pytest.approx(36.4, abs=0.2)
+    assert len(lung_res["hu_hist_edges_hu"]) == 25
 
     by_lobe = {item["lobe"]: item for item in lung_res["lobes"]}
     assert by_lobe["lung_lower_lobe_right"]["high_attenuation_pct"] == pytest.approx(50.0, abs=0.1)
-    assert by_lobe["lung_upper_lobe_left"]["emphysema_pct"] == pytest.approx(25.0, abs=0.1)
+    assert by_lobe["lung_lower_lobe_right"]["very_high_attenuation_pct"] == pytest.approx(25.0, abs=0.1)
+    assert by_lobe["lung_upper_lobe_left"]["low_attenuation_pct"] == pytest.approx(25.0, abs=0.1)
+    assert len(by_lobe["lung_lower_lobe_right"]["hu_hist_pct"]) == 24
+    assert sum(by_lobe["lung_lower_lobe_right"]["hu_hist_pct"]) == pytest.approx(100.0, abs=0.5)
 
     # 2) 构造大血管圆柱：升主动脉（前方 y=55, r=14 => 直径28mm），降主动脉（后方 y=20, r=10），主肺动脉（y=48, r=12 => 直径24mm）
     xx, yy, zz = np.ogrid[:80, :80, :90]
@@ -152,14 +159,17 @@ def test_run_ct_quant_cache_hit_and_subprocess_failure_propagation(
             "left_volume_ml": 1883.4,
             "lower_lobes_volume_ml": 994.7,
             "lower_lobes_ratio_pct": 24.5,
+            "hu_hist_edges_hu": list(range(-1050, 200, 50)),
             "lobes": [
                 {
                     "lobe": "lung_upper_lobe_right",
                     "lobe_zh": "右上叶",
                     "volume_ml": 1380.9,
                     "mean_hu": -811.3,
-                    "emphysema_pct": 0.13,
+                    "low_attenuation_pct": 0.13,
                     "high_attenuation_pct": 10.99,
+                    "very_high_attenuation_pct": 1.25,
+                    "hu_hist_pct": [0.0] * 4 + [20.0, 40.0, 25.0, 10.0, 5.0] + [0.0] * 15,
                 }
             ],
         },
@@ -204,6 +214,7 @@ def test_run_ct_quant_cache_hit_and_subprocess_failure_propagation(
         qc_dir.mkdir(parents=True, exist_ok=True)
         (qc_dir / "qc_vessels.png").write_bytes(b"PNG_VESSELS")
         (qc_dir / "qc_esophagus.png").write_bytes(b"PNG_ESOPH")
+        (qc_dir / "qc_lobes.png").write_bytes(b"PNG_LOBES")
         out_json.write_text(json.dumps(sample_payload), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
@@ -214,9 +225,18 @@ def test_run_ct_quant_cache_hit_and_subprocess_failure_propagation(
     assert calls == 1
     assert rec1.obs_id == "Q1"
     assert rec1.cached is False
+    assert str(tmp_path) not in rec1.model_dump_json()
+    entries = list(cfg.cache_dir.rglob("*.json"))
+    assert len(entries) == 1 and str(tmp_path) not in entries[0].read_text()
     assert rec1.qc_images.vessels_png is not None and Path(rec1.qc_images.vessels_png).is_file()
-    assert "31.8 mm" in format_quant_for_prompt(rec1)
-    assert "PA/Ao" in format_quant_markdown(rec1, qc_image_relpaths={"vessels": "qc_vessels.png"})
+    assert rec1.qc_images.lobes_png is not None and Path(rec1.qc_images.lobes_png).is_file()
+    prompt_txt = format_quant_for_prompt(rec1)
+    assert "31.8 mm" in prompt_txt
+    assert "极高衰减区(>-200HU) 1.25%" in prompt_txt
+    assert "hu_hist_pct" not in prompt_txt
+    md_txt = format_quant_markdown(rec1, qc_image_relpaths={"vessels": "qc_vessels.png", "lobes": "qc_lobes.png"})
+    assert "PA/Ao" in md_txt
+    assert "qc_lobes.png" in md_txt
 
     # 二次调用命中缓存，不再执行子进程
     rec2 = run_ct_quant(nifti_path, config=cfg, use_cache=True)
@@ -234,3 +254,26 @@ def test_run_ct_quant_cache_hit_and_subprocess_failure_propagation(
         run_ct_quant(nifti_path, config=cfg, use_cache=False)
 
     assert build_quant_cache_key("fp", cfg) == build_quant_cache_key("fp", cfg)
+
+
+def test_vessel_discrepancy_warning_thresholds() -> None:
+    close = VesselMetrics(
+        mpa_diameter_3d_mm=28.0,
+        mpa_diameter_2d_mm=29.5,
+        aao_diameter_3d_mm=34.0,
+        aao_diameter_2d_mm=34.5,
+        pa_ao_ratio_3d=0.82,
+        pa_ao_ratio_2d=0.86,
+        slice_z=180,
+        mpa_center_xy=(220.0, 240.0),
+        aao_center_xy=(240.0, 280.0),
+    )
+    assert vessel_discrepancy_warning(close) is None
+
+    diff_mpa = close.model_copy(update={"mpa_diameter_3d_mm": 23.2, "mpa_diameter_2d_mm": 28.1})
+    msg = vessel_discrepancy_warning(diff_mpa)
+    assert msg is not None and "4.9 mm" in msg
+
+    diff_ratio = close.model_copy(update={"pa_ao_ratio_3d": 0.65, "pa_ao_ratio_2d": 0.78})
+    msg_r = vessel_discrepancy_warning(diff_ratio)
+    assert msg_r is not None and "0.13" in msg_r

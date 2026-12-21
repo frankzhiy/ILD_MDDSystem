@@ -19,14 +19,15 @@ from agents.specialist_runtime import (
     collect_opinion_fact_ids,
     execute_guideline_search,
     infer_population_group,
+    managed_specialist_model,
     resolve_effective_max_steps,
-    resolve_specialist_model,
     run_clinical_recheck_session,
     validate_fact_ids,
     validate_guideline_citations,
 )
 from configs.llm_config import LLMConfig, LLMParams
-from schemas.case_views import PulmonologyView
+from llm.client import ProgressCallback, run_agent_sync
+from schemas.case_views import PulmonologyView, anonymous_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ragflow.retrieve import (
@@ -107,26 +108,21 @@ def _register_rag_tool(agent: Agent[SpecialistRagDeps, Any]) -> None:
 
 
 def _pulmonology_fact_ids(view: PulmonologyView) -> list[str]:
-    return [
-        fact.fact_id
-        for fact in (
-            *view.prior_imaging_facts,
-            *view.pulmonology_facts,
-            *view.shared_clinical_facts,
-        )
-    ]
+    return [fact.fact_id for fact in view.clinical_facts]
 
 
 def _build_agent(
     model: Model,
     *,
     valid_fact_ids: Sequence[str],
+    retries: int,
 ) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
     agent = Agent(
         model=model,
         deps_type=SpecialistRagDeps,
         output_type=SpecialistOpinion,
         system_prompt=build_system_prompt("initial"),
+        retries=retries,
     )
     _register_rag_tool(agent)
     fact_id_pool = list(valid_fact_ids)
@@ -155,27 +151,39 @@ def run_pulmonology_review(
     config: LLMConfig | LLMParams | None = None,
     retriever: GuidelineRetriever | None = None,
     max_steps: int | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> PulmonologyRunResult:
     """执行呼吸专科独立初评，返回强校验 SpecialistOpinion 与 RAG 检索记录。"""
-    resolved_model, params = resolve_specialist_model("pulmonology", model, config)
-    effective_max_steps = resolve_effective_max_steps("pulmonology", params, max_steps)
+    case_id = anonymous_case_id(case_id)
+    with managed_specialist_model("pulmonology", model, config) as (
+        resolved_model,
+        params,
+    ):
+        effective_max_steps = resolve_effective_max_steps("pulmonology", params, max_steps)
 
-    agent = _build_agent(resolved_model, valid_fact_ids=_pulmonology_fact_ids(view))
-    user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
-    population_group = infer_population_group(view.base_anchors.age)
+        agent = _build_agent(
+            resolved_model,
+            valid_fact_ids=_pulmonology_fact_ids(view),
+            retries=params.max_retries,
+        )
+        user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
+        population_group = infer_population_group(view.base_anchors.age)
 
-    cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-    with cm as active_retriever:
-        deps = SpecialistRagDeps(
-            retriever=active_retriever,
-            population_group=population_group,
-        )
-        run_result = agent.run_sync(
-            user_prompt,
-            deps=deps,
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=effective_max_steps),
-        )
+        cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+        with cm as active_retriever:
+            deps = SpecialistRagDeps(
+                retriever=active_retriever,
+                population_group=population_group,
+            )
+            run_result = run_agent_sync(
+                agent,
+                user_prompt,
+                deps=deps,
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=effective_max_steps),
+                on_progress=on_progress,
+                label="pulmonology",
+            )
 
     opinion = run_result.output.model_copy(
         update={"case_id": case_id, "specialty": "pulmonology"}
@@ -197,6 +205,7 @@ def run_pulmonology_recheck(
     config: LLMConfig | LLMParams | None = None,
     retriever: GuidelineRetriever | None = None,
     max_steps: int | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> SpecialistRecheckRunResult:
     """执行呼吸专科受控解封复核，逐条回复定向核查并更新评估意见。"""
     return run_clinical_recheck_session(
@@ -214,4 +223,5 @@ def run_pulmonology_recheck(
         config=config,
         retriever=retriever,
         max_steps=max_steps,
+        on_progress=on_progress,
     )

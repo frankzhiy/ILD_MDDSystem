@@ -17,6 +17,9 @@ LOBE_SPECS: tuple[tuple[str, str], ...] = (
     ("lung_lower_lobe_left", "左下叶"),
 )
 
+# 25 个边界 → 24 个 50-HU 等宽区间，覆盖 [-1050, 150] HU
+HU_HIST_EDGES: tuple[int, ...] = tuple(range(-1050, 200, 50))
+
 
 def load_canonical_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float]]:
     """读取 NIfTI 体积并规范化至 RAS 坐标方向。"""
@@ -30,7 +33,7 @@ def measure_lung_lobes(
     lobe_masks_ras: dict[str, np.ndarray],
     spacing_mm: tuple[float, float, float],
 ) -> tuple[dict[str, Any], tuple[int, int]]:
-    """计算五个肺叶的容积、全肺占比以及 HU 肺气肿/高密度负荷统计。"""
+    """计算五个肺叶的容积、全肺占比以及 HU 衰减区间分布与直方图统计。"""
     dx, dy, dz = spacing_mm
     voxel_ml = (dx * dy * dz) / 1000.0
     lobes: list[dict[str, Any]] = []
@@ -52,16 +55,25 @@ def measure_lung_lobes(
         vol_ml = round(count * voxel_ml, 1)
         vols_by_name[lobe_key] = vol_ml
         hu = ct_ras[mask]
+        hu_clipped = np.clip(
+            hu.astype(np.float32),
+            float(HU_HIST_EDGES[0]),
+            float(HU_HIST_EDGES[-1]) - 1e-3,
+        )
+        hist_counts, _ = np.histogram(hu_clipped, bins=HU_HIST_EDGES)
+        hist_pct = [round(float(c / count * 100.0), 2) for c in hist_counts]
         lobes.append(
             {
                 "lobe": lobe_key,
                 "lobe_zh": lobe_zh,
                 "volume_ml": vol_ml,
                 "mean_hu": round(float(hu.mean()), 1),
-                "emphysema_pct": round(float((hu < -950.0).mean() * 100.0), 2),
+                "low_attenuation_pct": round(float((hu < -950.0).mean() * 100.0), 2),
                 "high_attenuation_pct": round(
                     float(((hu >= -700.0) & (hu <= -200.0)).mean() * 100.0), 2
                 ),
+                "very_high_attenuation_pct": round(float((hu > -200.0).mean() * 100.0), 2),
+                "hu_hist_pct": hist_pct,
             }
         )
 
@@ -88,6 +100,7 @@ def measure_lung_lobes(
             "left_volume_ml": left_vol,
             "lower_lobes_volume_ml": lower_vol,
             "lower_lobes_ratio_pct": lower_ratio,
+            "hu_hist_edges_hu": list(HU_HIST_EDGES),
             "lobes": lobes,
         },
         (z_min, z_max),

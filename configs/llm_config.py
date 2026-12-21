@@ -2,7 +2,7 @@
 
 两类配置各有且只有一个来源：
 * 凭据（`APIYI_API_KEY` / `APIYI_BASE_URL`）只来自环境变量；
-* 采样参数（模型名、temperature 等）只来自 `configs/llm.yaml`。
+* 采样参数（模型名、temperature 等）来自 `configs/llm.yaml` 及其引用的 `configs/models/<profile>.yaml`。
 
 本模块不解析 `.env` 文件。本地开发需要时由 shell 载入，参考 `.env.example`。
 """
@@ -79,13 +79,37 @@ class LLMConfig(LLMParams):
         }
 
 
+def _load_model_profile(
+    profile_name: object,
+    *,
+    models_dir: Path,
+) -> dict[str, Any]:
+    """从 configs/models/<profile>.yaml 读取单模型预设参数。"""
+    if not isinstance(profile_name, str):
+        raise ValueError(f"Model profile must be a non-empty string, got {profile_name!r}")
+    name = profile_name.strip()
+    if not name or "/" in name or "\\" in name or ".." in name or Path(name).name != name:
+        raise ValueError(f"Invalid model profile name: {profile_name!r}")
+
+    profile_path = models_dir / f"{name}.yaml"
+    if not profile_path.is_file():
+        raise FileNotFoundError(f"Model profile file not found: {profile_path}")
+
+    raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping at top level of {profile_path}")
+    if "profile" in raw:
+        raise ValueError(f"Nested 'profile' reference is not allowed in {profile_path}")
+    return raw
+
+
 def load_llm_params(
     role: str,
     *,
     config_path: Path | None = None,
     **overrides: Any,
 ) -> LLMParams:
-    """从 configs/llm.yaml 读取单角色的显式参数。"""
+    """从 configs/llm.yaml（及可选 configs/models/<profile>.yaml）读取单角色参数。"""
     target = config_path if config_path is not None else DEFAULT_CONFIG_PATH
     if not target.is_file():
         raise FileNotFoundError(f"LLM config file not found: {target}")
@@ -99,7 +123,21 @@ def load_llm_params(
         raise ValueError(f"Role '{role}' is not configured in {target}")
 
     clean_overrides = {k: v for k, v in overrides.items() if v is not None}
-    merged = {**role_section, **clean_overrides}
+    has_profile = "profile" in clean_overrides or "profile" in role_section
+    if has_profile:
+        profile_name = (
+            clean_overrides.pop("profile")
+            if "profile" in clean_overrides
+            else role_section["profile"]
+        )
+        profile_raw = _load_model_profile(
+            profile_name,
+            models_dir=target.parent / "models",
+        )
+        role_overrides = {k: v for k, v in role_section.items() if k != "profile"}
+        merged = {**profile_raw, **role_overrides, **clean_overrides}
+    else:
+        merged = {**role_section, **clean_overrides}
     return LLMParams.model_validate(merged)
 
 

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Sequence
 import html
+from pathlib import Path
 import re
 
+from agents.radiology_agent.reading_sheet import format_reading_markdown
+from mdd_orchestrator.treatment import treatment_lines
 from schemas.mdd_decision import MDDTrace
 from schemas.mdd_state import (
     ConflictRecord,
@@ -13,10 +17,15 @@ from schemas.mdd_state import (
     GlobalEvidenceGap,
     QueryResponseStatus,
     RecommendedWorkup,
+    TreatmentGuidance,
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ct_metadata import format_scan_metadata
-from tools.ct_quant.schema import format_quant_for_prompt
+from tools.ct_quant.schema import (
+    CTQuantRecord,
+    format_quant_for_prompt,
+    vessel_discrepancy_warning,
+)
 from tools.ragflow.retrieve import RetrievedChunk
 
 _SPECIALTY_LABELS: dict[Specialty, str] = {
@@ -27,9 +36,9 @@ _SPECIALTY_LABELS: dict[Specialty, str] = {
 }
 
 _STAGE_LABELS: dict[int, tuple[str, str, str]] = {
-    1: ("Stage 1 · 证据不足拒诊", "stage-1", "核心证据缺失或存在根本冲突，暂不下达诊断，给出最小必要补查"),
-    2: ("Stage 2 · 初步鉴别与下一步检查", "stage-2", "已建立候选鉴别方向，需补齐关键检查以完成诊断分流"),
-    3: ("Stage 3 · MDD 明确诊断", "stage-3", "多学科证据已闭环，满足当前诊断充分条件"),
+    1: ("Stage 1 · 材料不足需补查", "stage-1", "基础关键材料不足，需先补齐最小必要基础材料以完成最初级判断"),
+    2: ("Stage 2 · 初步判断与下一步检查", "stage-2", "已建立初步判断与鉴别方向，需按可行性与优先级补齐下一步关键检查"),
+    3: ("Stage 3 · 明确诊断与完整治疗方案", "stage-3", "多学科证据已支持明确诊断，同步给出完整治疗方案"),
 }
 
 _STRENGTH_LABELS: dict[str, str] = {
@@ -180,12 +189,8 @@ def _build_fact_lookup(trace: MDDTrace) -> dict[str, str]:
     lookup: dict[str, str] = {}
     views = trace.case_views
     fact_lists = [
-        views.radiology_view.prior_imaging_facts,
-        views.pulmonology_view.prior_imaging_facts,
-        views.pulmonology_view.pulmonology_facts,
-        views.pulmonology_view.shared_clinical_facts,
-        views.rheumatology_view.rheumatology_facts,
-        views.rheumatology_view.shared_clinical_facts,
+        views.pulmonology_view.clinical_facts,
+        views.rheumatology_view.clinical_facts,
     ]
     if views.pathology_view is not None:
         fact_lists.append(views.pathology_view.pathology_facts)
@@ -300,14 +305,36 @@ def _render_workup_card(
     chunk_lookup: dict[str, RetrievedChunk],
 ) -> str:
     p_label, p_cls = _WORKUP_PRIORITY_LABELS.get(item.priority, (item.priority, "pill-gray"))
+    feasibility_html = (
+        f'<p><strong>可行性与安全评估：</strong>{_esc(item.feasibility_note)}</p>'
+        if item.feasibility_note
+        else ""
+    )
     return (
         '<div class="card workup-card">'
         f'<div class="card-head"><span class="pill {p_cls}">{_esc(p_label)}</span></div>'
         f'<h4>{_esc(item.item)}</h4>'
         f'<p><strong>检查目的：</strong>{_esc(item.purpose)}</p>'
         f'<p><strong>对鉴别分流的预期影响：</strong>{_esc(item.expected_impact)}</p>'
+        f"{feasibility_html}"
         '<div class="subblock"><strong>依据指南：</strong>'
         f'{_render_citations(item.cited_guidelines, chunk_lookup)}</div>'
+        "</div>"
+    )
+
+
+def _render_treatment_guidance(
+    guidance: TreatmentGuidance | None,
+    chunk_lookup: dict[str, RetrievedChunk],
+) -> str:
+    if guidance is None:
+        return ""
+    return (
+        '<h3 style="margin-top: 18px;">治疗方案与用药指导（Stage 3）</h3>'
+        '<div class="card">'
+        + "".join(f"<p>{_esc(line)}</p>" for line in treatment_lines(guidance))
+        + '<div class="subblock"><strong>依据指南：</strong>'
+        f'{_render_citations(guidance.cited_guidelines, chunk_lookup)}</div>'
         "</div>"
     )
 
@@ -378,8 +405,9 @@ def _render_conflicts_list(conflicts: Sequence[ConflictRecord], empty_text: str)
         specs = "、".join(_SPECIALTY_LABELS.get(s, s) for s in c.involved_specialties)
         badge = '<span class="pill pill-green">已消解</span>' if c.resolved else '<span class="pill pill-red">未消解</span>'
         note = f"<br><span class=\"muted\">说明：{_esc(c.resolution_note)}</span>" if c.resolution_note else ""
+        kind = "核心" if c.is_core else "非核心"
         rows.append(
-            f"<li>{badge} <strong>{_esc(c.topic)}</strong>（{_esc(specs)}）：{_esc(c.summary)}{note}</li>"
+            f"<li>{badge} <strong>{_esc(c.conflict_id)} · {kind} · {_esc(c.topic)}</strong>（{_esc(specs)}）：{_esc(c.summary)}{note}</li>"
         )
     return f"<ul>{''.join(rows)}</ul>"
 
@@ -397,10 +425,226 @@ def _render_gaps_list(gaps: Sequence[GlobalEvidenceGap], empty_text: str) -> str
     return f"<ul>{''.join(rows)}</ul>"
 
 
+def _encode_png_data_uri(path_str: str | None) -> str | None:
+    """将本地存在的 PNG 质控图编码为内联 data URI（不泄露本地路径）。"""
+    if not path_str:
+        return None
+    path = Path(path_str)
+    if not path.is_file():
+        return None
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _render_lobe_hist_svg(quant: CTQuantRecord) -> str:
+    """纯 Python 确定性渲染五肺叶 CT 衰减分布折线图（零外部依赖内联 SVG）。"""
+    edges = quant.lung.hu_hist_edges_hu
+    lobes_with_hist = [
+        item for item in quant.lung.lobes if len(item.hu_hist_pct) == len(edges) - 1 and item.hu_hist_pct
+    ]
+    if len(edges) < 2 or not lobes_with_hist:
+        return ""
+
+    palette = [
+        "#2563eb",
+        "#059669",
+        "#d97706",
+        "#7c3aed",
+        "#e11d48",
+    ]
+    width, height = 760, 260
+    pad_l, pad_r, pad_t, pad_b = 52, 24, 24, 48
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+    x_min, x_max = float(edges[0]), float(edges[-1])
+    y_max_raw = max(max(item.hu_hist_pct) for item in lobes_with_hist)
+    y_max = max(10.0, float((int(y_max_raw) // 5 + 1) * 5))
+
+    def _sx(hu: float) -> float:
+        return pad_l + (hu - x_min) / (x_max - x_min) * plot_w
+
+    def _sy(pct: float) -> float:
+        return pad_t + plot_h - (pct / y_max) * plot_h
+
+    parts: list[str] = [
+        f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" aria-label="五肺叶 CT 密度分布直方图">',
+        f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" fill="#f8fafc" stroke="#e2e8f0" />',
+    ]
+
+    # Y 轴网格与刻度
+    for step in range(5):
+        y_val = y_max * step / 4.0
+        yy = _sy(y_val)
+        parts.append(
+            f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{pad_l + plot_w}" y2="{yy:.1f}" '
+            'stroke="#e2e8f0" stroke-width="1" />'
+        )
+        parts.append(
+            f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" '
+            f'font-size="11" fill="#64748b">{y_val:.0f}%</text>'
+        )
+
+    # X 轴刻度
+    for hu_tick in (-1000, -800, -600, -400, -200, 0):
+        if x_min <= hu_tick <= x_max:
+            xx = _sx(float(hu_tick))
+            parts.append(
+                f'<text x="{xx:.1f}" y="{pad_t + plot_h + 18}" text-anchor="middle" '
+                f'font-size="11" fill="#64748b">{hu_tick}</text>'
+            )
+    parts.append(
+        f'<text x="{pad_l + plot_w / 2:.1f}" y="{height - 8}" text-anchor="middle" '
+        'font-size="11" fill="#475569">CT 衰减值（HU）</text>'
+    )
+
+    # 三档关键阈值参考线（-950 / -700 / -200 HU）
+    for thr, label in ((-950, "-950"), (-700, "-700"), (-200, "-200")):
+        if x_min <= thr <= x_max:
+            tx = _sx(float(thr))
+            parts.append(
+                f'<line x1="{tx:.1f}" y1="{pad_t}" x2="{tx:.1f}" y2="{pad_t + plot_h}" '
+                'stroke="#475569" stroke-width="1" stroke-dasharray="4 3" />'
+            )
+            parts.append(
+                f'<text x="{tx:.1f}" y="{pad_t - 6}" text-anchor="middle" '
+                f'font-size="10" fill="#475569">{label} HU</text>'
+            )
+
+    # 各肺叶折线
+    centers = [(edges[i] + edges[i + 1]) / 2.0 for i in range(len(edges) - 1)]
+    for idx, item in enumerate(lobes_with_hist):
+        color = palette[idx % len(palette)]
+        pts = " ".join(
+            f"{_sx(cx):.1f},{_sy(pct):.1f}"
+            for cx, pct in zip(centers, item.hu_hist_pct, strict=True)
+        )
+        parts.append(
+            f'<polyline fill="none" stroke="{color}" stroke-width="2" '
+            f'stroke-linejoin="round" points="{pts}" />'
+        )
+
+    parts.append("</svg>")
+    legend_items = "".join(
+        f'<span class="hist-legend-item">'
+        f'<span class="hist-swatch" style="background:{palette[idx % len(palette)]};"></span>'
+        f'{_esc(item.lobe_zh)}</span>'
+        for idx, item in enumerate(lobes_with_hist)
+    )
+    return (
+        '<div class="hist-box">'
+        '<h4>肺叶 CT 密度分布直方图（50 HU 分箱）</h4>'
+        + "".join(parts)
+        + f'<div class="hist-legend">{legend_items}</div>'
+        '<p class="muted" style="margin:6px 0 0 0;">虚线标注 -950、-700、-200 HU 区间边界；分布受吸气程度、扫描层厚、重建核与坠积效应等影响。</p>'
+        "</div>"
+    )
+
+
+def _render_ct_quant_section(trace: MDDTrace) -> str:
+    """在临床盲评与科研审计视图下均默认可见的三维定量影像分析独立区块。"""
+    quant = trace.ct_quant
+    if quant is None:
+        return ""
+    v = quant.vessels
+    l = quant.lung
+    e = quant.esophagus
+
+    meta_bits = [
+        "TotalSegmentator · 原始分辨率 CT",
+        f"{quant.spacing_mm[0]:.2f}×{quant.spacing_mm[1]:.2f}×{quant.spacing_mm[2]:.2f} mm",
+    ]
+    if quant.series is not None:
+        params = getattr(quant.series, "parameters", None)
+        if params is not None:
+            meta_bits.append(f"层厚 {params.thickness_mm:.2f} mm")
+            if params.kernel:
+                meta_bits.append(params.kernel)
+        else:
+            if getattr(quant.series, "thickness", ""):
+                meta_bits.append(f"层厚 {quant.series.thickness} mm")
+            if getattr(quant.series, "kernel", ""):
+                meta_bits.append(str(quant.series.kernel))
+    audit_meta = ""
+    if quant.elapsed_s is not None or quant.cached:
+        cache_txt = "缓存命中" if quant.cached else f"耗时 {quant.elapsed_s:.1f}s"
+        audit_meta = f' <span class="audit-only">· {_esc(cache_txt)}</span>'
+
+    discrepancy_note = vessel_discrepancy_warning(v)
+    warn_html = (
+        f'<div class="quant-warn"><strong>血管径线测量提示：</strong>{_esc(discrepancy_note)}</div>'
+        if discrepancy_note is not None
+        else ""
+    )
+
+    lobe_rows = "".join(
+        "<tr>"
+        f"<td>{_esc(item.lobe_zh)}</td>"
+        f"<td>{item.volume_ml:.1f}</td>"
+        f"<td>{item.mean_hu:.1f}</td>"
+        f"<td>{item.low_attenuation_pct:.2f}%</td>"
+        f"<td>{item.high_attenuation_pct:.2f}%</td>"
+        f"<td>{item.very_high_attenuation_pct:.2f}%</td>"
+        "</tr>"
+        for item in l.lobes
+    )
+
+    hist_html = _render_lobe_hist_svg(quant)
+
+    qc_specs = [
+        ("大血管测量图（MPA / AAo）", f"3D {v.mpa_diameter_3d_mm:.1f} mm / 2D {v.mpa_diameter_2d_mm:.1f} mm（z={v.slice_z}）", quant.qc_images.vessels_png),
+        ("胸段食管测量图", f"近膈肌段中位 {e.lower_third.inscribed_median_mm:.1f} mm / 最大 {e.lower_third.inscribed_max_mm:.1f} mm", quant.qc_images.esophagus_png),
+        ("五肺叶多平面分割图", "轴位 / 冠状位 / 矢状位半透明叠加核对", quant.qc_images.lobes_png),
+    ]
+    qc_cards: list[str] = []
+    for title, caption, path_str in qc_specs:
+        data_uri = _encode_png_data_uri(path_str)
+        if data_uri is None:
+            continue
+        qc_cards.append(
+            '<figure class="qc-card">'
+            f'<img src="{data_uri}" alt="{_esc(title)}">'
+            f'<figcaption><strong>{_esc(title)}</strong><div class="muted">{_esc(caption)}</div></figcaption>'
+            "</figure>"
+        )
+    qc_html = (
+        f'<div class="qc-grid">{"".join(qc_cards)}</div>'
+        if qc_cards
+        else '<p class="muted">本次运行未附带可内嵌的定量质控 PNG 图像。</p>'
+    )
+
+    return (
+        '<div class="section">'
+        '<h2>三维定量影像分析</h2>'
+        f'<p class="muted" style="margin-top:-6px;">{_esc(" · ".join(meta_bits))}{audit_meta}</p>'
+        '<div class="quant-kpi-grid">'
+        f'<div class="metric-card"><div class="metric-val">{l.total_volume_ml:.1f} mL</div><div class="metric-label">全肺总容积（右 {l.right_volume_ml:.0f} / 左 {l.left_volume_ml:.0f}）</div></div>'
+        f'<div class="metric-card"><div class="metric-val">{l.lower_lobes_ratio_pct:.1f}%</div><div class="metric-label">双下叶容积占比（{l.lower_lobes_volume_ml:.1f} mL）</div></div>'
+        f'<div class="metric-card"><div class="metric-val">{v.mpa_diameter_3d_mm:.1f} / {v.mpa_diameter_2d_mm:.1f} mm</div><div class="metric-label">主肺动脉内切径（3D / 2D，z={v.slice_z}）</div></div>'
+        f'<div class="metric-card"><div class="metric-val">{v.pa_ao_ratio_3d:.2f} / {v.pa_ao_ratio_2d:.2f}</div><div class="metric-label">PA/Ao 比值（3D / 2D）</div></div>'
+        f'<div class="metric-card"><div class="metric-val">{e.lower_third.inscribed_median_mm:.1f} / {e.lower_third.inscribed_max_mm:.1f} mm</div><div class="metric-label">近膈肌食管短轴径（中位 / 最大）</div></div>'
+        "</div>"
+        f"{warn_html}"
+        '<h3>肺叶容积与密度分布</h3>'
+        '<table><thead><tr><th>肺叶</th><th>容积（mL）</th><th>平均 HU</th><th>低衰减区（&lt;-950 HU）</th><th>高衰减区间（-700 至 -200 HU）</th><th>极高衰减区（&gt;-200 HU）</th></tr></thead>'
+        f'<tbody>{lobe_rows}</tbody></table>'
+        '<p class="muted" style="margin-top:6px;">注：上述百分比为客观 CT 衰减区间分布统计，受吸气程度、扫描层厚、重建核与坠积效应等影响，不直接等同于肺气肿、纤维化或实变，具体疾病与形态学含义须由影像科结合图像判读（参考 Fleischner Society 定量 CT 立场原则）。</p>'
+        f"{hist_html}"
+        '<h3 style="margin-top:16px;">影像测量质控核对</h3>'
+        f"{qc_html}"
+        "</div>"
+    )
+
+
 def render_mdd_html(trace: MDDTrace) -> str:
     """将完整 MDDTrace 渲染为单文件离线交互式 HTML 报告。"""
     decision = trace.decision
     stage_title, stage_cls, stage_desc = _STAGE_LABELS[decision.final_stage]
+    primary_diagnoses = [c.diagnosis for c in decision.conclusions if c.priority == "primary"]
+    primary_summary_html = (
+        f'<p style="margin: 8px 0 4px 0;"><strong>核心临床判断：</strong>{_esc("；".join(primary_diagnoses))}</p>'
+        if primary_diagnoses
+        else ""
+    )
     chunk_lookup = _build_chunk_lookup(trace)
     fact_lookup = _build_fact_lookup(trace)
 
@@ -414,6 +658,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
         if decision.recommended_workups
         else '<p class="muted">当前证据已满足收敛条件，无必需追加的诊断性检查。</p>'
     )
+    treatment_html = _render_treatment_guidance(decision.treatment_guidance, chunk_lookup)
 
     narrative_html = _markdown_to_html(decision.narrative_report_md)
 
@@ -474,9 +719,17 @@ def render_mdd_html(trace: MDDTrace) -> str:
                 if q.objective_context
                 else ""
             )
+            if q.clinical_hypothesis:
+                ctx_html += f'<div class="muted">待核实假设　{_esc(q.clinical_hypothesis)}</div>'
+            intent_label, intent_cls = (
+                ("冲突复核", "pill-red")
+                if q.intent == "verify_conflict"
+                else ("常规咨询", "pill-blue")
+            )
             qa_rows.append(
                 '<div class="qa-item">'
                 f'<div class="qa-q"><span class="code-pill">{_esc(q.query_id)}</span> '
+                f'<span class="pill {intent_cls}">{_esc(intent_label)}</span> '
                 f"<strong>{_esc(src_labels)} → {_esc(target_label)}：</strong>{_esc(q.question)}</div>"
                 f"{ctx_html}{resp_html}</div>"
             )
@@ -490,6 +743,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
             f'<div><strong>识别分歧</strong><ul>{conflict_lis or "<li class=muted>无</li>"}</ul></div>'
             f'<div><strong>共享板当场解答</strong><ul>{auto_lis or "<li class=muted>无</li>"}</ul></div>'
             "</div>"
+            f'{_render_conflicts_list(rnd.conflicts, "本轮无分歧")}'
             f'<div class="subblock"><strong>定向核查与答复</strong>{"".join(qa_rows) or "<p class=muted>本轮无需派发定向核查。</p>"}</div>'
             "</div>"
         )
@@ -532,12 +786,32 @@ def render_mdd_html(trace: MDDTrace) -> str:
         + _esc(format_scan_metadata(trace.ct_series, trace.raw_ct_observations, trace.ct_quant))
         + "</pre>"
     )
+    ct_quant_section_html = _render_ct_quant_section(trace)
     ct_quant_html = (
         f'<details class="cite-item"><summary><span class="code-pill">{_esc(trace.ct_quant.obs_id)}</span> '
         "3D CT 全分辨率定量测量清单</summary>"
         f'<pre class="cite-raw">{_esc(format_quant_for_prompt(trace.ct_quant))}</pre></details>'
         if trace.ct_quant is not None
         else '<p class="muted">本次无 3D CT 定量测量记录。</p>'
+    )
+    reading_parts: list[str] = []
+    if trace.radiology_reading_initial is not None:
+        reading_parts.append(
+            "<h5>初评完整阅片记录（Pass 1）</h5>"
+            + _markdown_to_html(format_reading_markdown(trace.radiology_reading_initial))
+        )
+    if trace.radiology_reading_latest is not None:
+        if trace.radiology_reading_latest == trace.radiology_reading_initial:
+            reading_parts.append('<p class="muted">复核后完整结构化阅片记录与初评一致，无变更。</p>')
+        else:
+            reading_parts.append(
+                "<h5>复核更新后阅片记录（Pass 2）</h5>"
+                + _markdown_to_html(format_reading_markdown(trace.radiology_reading_latest))
+            )
+    radiology_reading_html = (
+        "".join(reading_parts)
+        if reading_parts
+        else '<p class="muted">本次未产出 HRCT 结构化阅片记录（无可用本次 CT 序列）。</p>'
     )
 
     rag_trace_html_parts: list[str] = []
@@ -569,6 +843,20 @@ def render_mdd_html(trace: MDDTrace) -> str:
         f"<td>{_esc(meta.get('max_steps', '-'))}</td>"
         "</tr>"
         for role, meta in trace.llm_metadata.items()
+    )
+    tool_rows = "".join(
+        "<tr>"
+        f"<td>{_esc(tool_name)}</td>"
+        f"<td>{_esc('；'.join(f'{k}={v}' for k, v in meta.items()))}</td>"
+        "</tr>"
+        for tool_name, meta in trace.tool_metadata.items()
+    )
+    tool_table_html = (
+        '<h5 style="margin: 12px 0 6px 0;">外部工具运行配置</h5>'
+        "<table><thead><tr><th>工具</th><th>非敏感配置参数</th></tr></thead>"
+        f"<tbody>{tool_rows}</tbody></table>"
+        if tool_rows
+        else ""
     )
 
     return f"""<!DOCTYPE html>
@@ -787,6 +1075,60 @@ def render_mdd_html(trace: MDDTrace) -> str:
   }}
   .metric-val {{ font-size: 20px; font-weight: 700; color: var(--primary); }}
   .metric-label {{ font-size: 12px; color: var(--muted); }}
+  .quant-kpi-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 10px;
+    margin: 12px 0 14px 0;
+  }}
+  .quant-warn {{
+    border: 1px solid #fcd34d;
+    background: #fffbeb;
+    color: #92400e;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 13px;
+    margin-bottom: 12px;
+  }}
+  .hist-box {{
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-top: 14px;
+    background: #fcfdff;
+  }}
+  .hist-box h4 {{ margin: 0 0 8px 0; font-size: 14px; }}
+  .hist-legend {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text);
+  }}
+  .hist-legend-item {{ display: inline-flex; align-items: center; gap: 5px; }}
+  .hist-swatch {{ display: inline-block; width: 12px; height: 3px; border-radius: 2px; }}
+  .qc-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+    margin-top: 8px;
+  }}
+  .qc-card {{
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    background: #fcfdff;
+  }}
+  .qc-card img {{
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }}
+  .qc-card figcaption {{ margin-top: 8px; font-size: 13px; }}
 </style>
 </head>
 <body>
@@ -811,8 +1153,11 @@ def render_mdd_html(trace: MDDTrace) -> str:
   <div class="stage-banner {stage_cls}">
     <div class="stage-title">{_esc(stage_title)}</div>
     <div class="muted">{_esc(stage_desc)}</div>
-    <p style="margin: 10px 0 8px 0;"><strong>决策深度依据：</strong>{_esc(decision.stage_rationale)}</p>
-    <div><strong>深度裁决参考指南：</strong>{_render_citations(decision.stage_cited_guidelines, chunk_lookup)}</div>
+    {primary_summary_html}
+    <div class="audit-only">
+      <p style="margin: 10px 0 8px 0;"><strong>决策深度依据：</strong>{_esc(decision.stage_rationale)}</p>
+      <div><strong>深度裁决参考指南：</strong>{_render_citations(decision.stage_cited_guidelines, chunk_lookup)}</div>
+    </div>
   </div>
 
   <div class="section">
@@ -826,6 +1171,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
     {conclusions_html}
     <h3 style="margin-top: 18px;">下一步检查与补查建议</h3>
     {workups_html}
+    {treatment_html}
   </div>
 
   <div class="section">
@@ -833,6 +1179,8 @@ def render_mdd_html(trace: MDDTrace) -> str:
     <div class="tabs">{"".join(tab_buttons)}</div>
     {"".join(tab_panels)}
   </div>
+
+  {ct_quant_section_html}
 
   <div class="section">
     <h2>四、多学科讨论与定向核查记录</h2>
@@ -881,12 +1229,13 @@ def render_mdd_html(trace: MDDTrace) -> str:
     </div>
 
     <details class="cite-item">
-      <summary>节点耗时与角色模型配置</summary>
+      <summary>节点耗时、角色模型与工具配置</summary>
       <p class="muted">节点耗时：{_esc(metrics.elapsed_seconds_by_node)}</p>
       <table>
         <thead><tr><th>角色</th><th>模型</th><th>推理/采样</th><th>Max Tokens</th><th>Max Steps</th></tr></thead>
         <tbody>{llm_rows}</tbody>
       </table>
+      {tool_table_html}
     </details>
 
     <details class="cite-item">
@@ -894,6 +1243,11 @@ def render_mdd_html(trace: MDDTrace) -> str:
       {ct_series_html}
       {ct_quant_html}
       {ct_obs_html}
+    </details>
+
+    <details class="cite-item">
+      <summary>影像科完整 HRCT 结构化阅片记录（医生审阅回填表单）</summary>
+      {radiology_reading_html}
     </details>
 
     <details class="cite-item">

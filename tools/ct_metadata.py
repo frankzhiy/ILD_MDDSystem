@@ -61,13 +61,35 @@ def _selected(series: CTSeriesInfo) -> str:
     return "，".join(parts)
 
 
-def format_scan_metadata(
+def _visual_preprocessing_line(observations: Sequence[CTObservationRecord]) -> str | None:
+    overview = next((rec for rec in observations if rec.kind == "overview"), None)
+    if not overview:
+        return None
+    geo = overview.ct_geometry or {}
+    visual = []
+    for key, title in (("source_spacing_mm", "转换后原图"), ("resampled_spacing_mm", "重采样")):
+        if key in geo:
+            visual.append(f"{title}体素 {_dimensions(geo[key])} mm")
+    if "input_shape_xyz" in geo:
+        visual.append(f"裁剪尺寸 {_dimensions(geo['input_shape_xyz'])}")
+    if "crop_start_padded_xyz" in geo:
+        visual.append(f"补齐后裁剪起点 XYZ {geo['crop_start_padded_xyz']}")
+    if "padding_xyz" in geo:
+        visual.append(f"各轴两端补齐 {geo['padding_xyz']}")
+    if "hu_clip" in geo:
+        visual.append(f"HU 截断范围 {geo['hu_clip']}，独立于默认显示窗")
+    return "视觉预处理：" + ("，".join(visual) or "未提供处理参数")
+
+
+def _clinical_lines(
     series: CTSeriesInfo | None,
-    observations: Sequence[CTObservationRecord],
     quant: CTQuantRecord | None,
-) -> str:
-    """仅传递技术参数，排除身份信息、文件路径、原始 UID 和自由文本描述。"""
-    lines = []
+    *,
+    visual_line: str | None = None,
+    include_missing_phase_warning: bool = True,
+) -> list[str]:
+    """生成临床序列与定量参数说明；审计场景可嵌入视觉预处理几何说明。"""
+    lines: list[str] = []
     measured = quant.series if quant else None
     if isinstance(series, DicomSeriesInfo):
         data = series.parameters
@@ -78,22 +100,8 @@ def format_scan_metadata(
             lines.append(f"视觉选片依据：{series.selection_basis}")
     if series is not None:
         lines.append(f"视觉原始输入：{_selected(series)}")
-    overview = next((rec for rec in observations if rec.kind == "overview"), None)
-    if overview:
-        geo = overview.ct_geometry or {}
-        visual = []
-        for key, title in (("source_spacing_mm", "转换后原图"), ("resampled_spacing_mm", "重采样")):
-            if key in geo:
-                visual.append(f"{title}体素 {_dimensions(geo[key])} mm")
-        if "input_shape_xyz" in geo:
-            visual.append(f"裁剪尺寸 {_dimensions(geo['input_shape_xyz'])}")
-        if "crop_start_padded_xyz" in geo:
-            visual.append(f"补齐后裁剪起点 XYZ {geo['crop_start_padded_xyz']}")
-        if "padding_xyz" in geo:
-            visual.append(f"各轴两端补齐 {geo['padding_xyz']}")
-        if "hu_clip" in geo:
-            visual.append(f"HU 截断范围 {geo['hu_clip']}，独立于默认显示窗")
-        lines.append("视觉预处理：" + ("，".join(visual) or "未提供处理参数"))
+    if visual_line:
+        lines.append(visual_line)
     if quant:
         if isinstance(measured, DicomSeriesInfo) and measured.selection_basis:
             lines.append(f"定量选片依据：{measured.selection_basis}")
@@ -101,13 +109,14 @@ def format_scan_metadata(
             lines.append(f"定量原始输入：{_selected(measured)}")
         lines.append(f"定量测量体素：{_dimensions(quant.spacing_mm)} mm")
     if isinstance(series, DicomSeriesInfo):
-        available = [series.parameters, *series.alternatives]
-        missing = [
-            mark for mark in ("呼气", "俯卧")
-            if not any(mark in item.acquisition for item in available)
-        ]
-        if missing:
-            lines.append(f"本次可用序列中未识别到明确标注的{'、'.join(missing)}序列")
+        if include_missing_phase_warning:
+            available = [series.parameters, *series.alternatives]
+            missing = [
+                mark for mark in ("呼气", "俯卧")
+                if not any(mark in item.acquisition for item in available)
+            ]
+            if missing:
+                lines.append(f"本次可用序列中未识别到明确标注的{'、'.join(missing)}序列")
         unused = series.alternatives
         if isinstance(measured, DicomSeriesInfo):
             same = (series.parameters.uid, series.parameters.plane) == (
@@ -118,4 +127,33 @@ def format_scan_metadata(
         for item in unused:
             label = "其他可用序列" if quant and not isinstance(measured, DicomSeriesInfo) else "已提供未使用"
             lines.append(f"{label}：{_describe(item)}")
+    return lines
+
+
+def format_scan_metadata(
+    series: CTSeriesInfo | None,
+    observations: Sequence[CTObservationRecord],
+    quant: CTQuantRecord | None,
+) -> str:
+    """生成含完整视觉预处理几何参数的审计用技术说明（供报告与 Trace 展示）。"""
+    lines = _clinical_lines(
+        series,
+        quant,
+        visual_line=_visual_preprocessing_line(observations),
+        include_missing_phase_warning=True,
+    )
+    return "\n".join(f"- {line}" for line in lines) or "未提供序列元信息"
+
+
+def format_scan_metadata_for_agent(
+    series: CTSeriesInfo | None,
+    quant: CTQuantRecord | None,
+) -> str:
+    """仅向影像科推理提供临床扫描参数，排除底层重采样/裁剪规格与告警式提示。"""
+    lines = _clinical_lines(
+        series,
+        quant,
+        visual_line=None,
+        include_missing_phase_warning=False,
+    )
     return "\n".join(f"- {line}" for line in lines) or "未提供序列元信息"

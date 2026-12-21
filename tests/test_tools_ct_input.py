@@ -22,6 +22,8 @@ def _write_ct(path: Path, uid: str | None, frames: int = 1) -> None:
     meta = FileMetaDataset()
     meta.TransferSyntaxUID = ExplicitVRLittleEndian
     image = FileDataset(str(path), {}, file_meta=meta, preamble=bytes(128))
+    image.PatientName = "Hidden^Name"
+    image.PatientID = "PRIVATE-ID"
     image.Modality = "CT"
     image.StudyInstanceUID = "1.2.3"
     image.SeriesInstanceUID = "1.2.3.4"
@@ -40,8 +42,13 @@ def test_duplicate_instances_count_once_for_both_tools(tmp_path: Path) -> None:
     stack = select_quant_series(single_study_series(tmp_path))
     assert stack.info.frames == 4
     assert stack.paths == [tmp_path / "a" / "first.dcm", tmp_path / "a" / "second.dcm"]
-    with open_ct_session(tmp_path, config=None, use_cache=False) as session:
+    with open_ct_session(tmp_path) as session:
         assert session.series_info.frames == 4
+        serialized = session.series_info.model_dump_json()
+        for value in ("Hidden", "PRIVATE-ID", "1.2.3", str(tmp_path)):
+            assert value not in serialized
+        assert session.series_info.study_uid.startswith("anon-")
+        assert stack.info.study_uid == "1.2.3"
 
 
 def test_duplicate_single_slice_is_excluded_and_unidentified_files_are_kept(tmp_path: Path) -> None:
@@ -93,6 +100,8 @@ def test_selection_uses_positions_and_kernel_before_display_window(tmp_path: Pat
             image.ImagePositionPatient = [0, 0, index * step]
             image.WindowWidth = width
             image.WindowCenter = -600 if width == 1500 else 60
+            image.SingleCollimationWidth = 0.625
+            image.TotalCollimationWidth = 80.0
             image.save_as(path)
 
     stacks = single_study_series(tmp_path)
@@ -102,6 +111,7 @@ def test_selection_uses_positions_and_kernel_before_display_window(tmp_path: Pat
     assert visual.parameters.spacing_mm == 0.625
     assert visual.parameters.spacing_tag_mm == 10
     assert visual.parameters.window_width == 300
+    assert visual.parameters.detector_rows == "128排（准直 128×0.625 mm）"
     assert measured.parameters.number == "4"
     assert measured.parameters.spacing_mm == 1.25
     assert {item.number for item in visual.alternatives} == {"4", "6", "7"}

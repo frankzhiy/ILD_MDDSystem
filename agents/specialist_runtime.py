@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import json
 import re
-from typing import Any, Protocol
+from typing import Protocol
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
-from llm.client import create_model
+from llm.client import ProgressCallback, close_model, create_model, run_agent_sync
+from schemas.case_views import anonymous_case_id
 from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ragflow.retrieve import (
@@ -97,6 +98,21 @@ def resolve_specialist_model(
 
     params = config if config is not None else load_llm_params(role)
     return model, params
+
+
+@contextmanager
+def managed_specialist_model(
+    role: str,
+    model: Model | None,
+    config: LLMConfig | LLMParams | None,
+) -> Iterator[tuple[Model, LLMParams]]:
+    """解析并托管单次运行的模型生命周期；仅关闭由本次调用自建的客户端。"""
+    resolved_model, params = resolve_specialist_model(role, model, config)
+    try:
+        yield resolved_model, params
+    finally:
+        if model is None:
+            close_model(resolved_model)
 
 
 def resolve_effective_max_steps(
@@ -245,6 +261,8 @@ def validate_recheck_output(
     """校验复核答复覆盖全部核查问题，且所有指南引用均真实可溯源。"""
     expected_ids = [q.query_id for q in expected_queries]
     responded_ids = [r.query_id for r in result.responses]
+    if len(set(responded_ids)) != len(responded_ids):
+        raise ModelRetry("同一核查问题只能答复一次")
     missing_ids = [qid for qid in expected_ids if qid not in set(responded_ids)]
     if missing_ids:
         raise ModelRetry(
@@ -298,8 +316,11 @@ def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
     payload = [
         {
             "query_id": query.query_id,
+            "intent": query.intent,
             "question": query.question,
             "objective_context": query.objective_context,
+            **({"clinical_hypothesis": query.clinical_hypothesis} if query.clinical_hypothesis else {}),
+            **({"quantitative_only": True} if query.quantitative_only else {}),
         }
         for query in queries
     ]
@@ -322,61 +343,67 @@ def run_clinical_recheck_session(
     config: LLMConfig | LLMParams | None = None,
     retriever: GuidelineRetriever | None = None,
     max_steps: int | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> SpecialistRecheckRunResult:
     """执行临床专科受控解封复核的共用运行时。"""
     if not queries:
         raise ValueError("queries 不能为空")
 
-    resolved_model, params = resolve_specialist_model(role, model, config)
-    effective_max_steps = resolve_effective_max_steps(role, params, max_steps)
+    case_id = anonymous_case_id(case_id)
+    with managed_specialist_model(role, model, config) as (resolved_model, params):
+        effective_max_steps = resolve_effective_max_steps(role, params, max_steps)
 
-    agent: Agent[SpecialistRagDeps, SpecialistRecheckResult] = Agent(
-        model=resolved_model,
-        deps_type=SpecialistRagDeps,
-        output_type=SpecialistRecheckResult,
-        system_prompt=system_prompt,
-    )
-    register_tools(agent)
-
-    fact_id_pool = list(valid_fact_ids) if valid_fact_ids is not None else None
-
-    @agent.output_validator
-    def _validate_outputs(
-        ctx: RunContext[SpecialistRagDeps],
-        output: SpecialistRecheckResult,
-    ) -> SpecialistRecheckResult:
-        validated = validate_recheck_output(
-            output,
-            expected_queries=queries,
-            retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
+        agent: Agent[SpecialistRagDeps, SpecialistRecheckResult] = Agent(
+            model=resolved_model,
+            deps_type=SpecialistRagDeps,
+            output_type=SpecialistRecheckResult,
+            system_prompt=system_prompt,
+            retries=params.max_retries,
         )
-        if fact_id_pool is not None:
-            all_fact_ids = [
-                fid for resp in validated.responses for fid in resp.supporting_fact_ids
-            ] + collect_opinion_fact_ids(validated.updated_opinion)
-            validate_fact_ids(all_fact_ids, fact_id_pool)
-        return validated
+        register_tools(agent)
 
-    user_prompt = (
-        f"case_id: {case_id}\n\n"
-        f"clinical_record:\n{view_json}\n\n"
-        f"prior_opinion:\n{prior_opinion.model_dump_json(indent=2)}\n\n"
-        f"targeted_queries:\n{format_targeted_queries(queries)}"
-    )
-    population_group = infer_population_group(age)
+        fact_id_pool = list(valid_fact_ids) if valid_fact_ids is not None else None
 
-    cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-    with cm as active_retriever:
-        deps = SpecialistRagDeps(
-            retriever=active_retriever,
-            population_group=population_group,
+        @agent.output_validator
+        def _validate_outputs(
+            ctx: RunContext[SpecialistRagDeps],
+            output: SpecialistRecheckResult,
+        ) -> SpecialistRecheckResult:
+            validated = validate_recheck_output(
+                output,
+                expected_queries=queries,
+                retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
+            )
+            if fact_id_pool is not None:
+                all_fact_ids = [
+                    fid for resp in validated.responses for fid in resp.supporting_fact_ids
+                ] + collect_opinion_fact_ids(validated.updated_opinion)
+                validate_fact_ids(all_fact_ids, fact_id_pool)
+            return validated
+
+        user_prompt = (
+            f"case_id: {case_id}\n\n"
+            f"clinical_record:\n{view_json}\n\n"
+            f"prior_opinion:\n{prior_opinion.model_dump_json(indent=2)}\n\n"
+            f"targeted_queries:\n{format_targeted_queries(queries)}"
         )
-        run_result = agent.run_sync(
-            user_prompt,
-            deps=deps,
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=effective_max_steps),
-        )
+        population_group = infer_population_group(age)
+
+        cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+        with cm as active_retriever:
+            deps = SpecialistRagDeps(
+                retriever=active_retriever,
+                population_group=population_group,
+            )
+            run_result = run_agent_sync(
+                agent,
+                user_prompt,
+                deps=deps,
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=effective_max_steps),
+                on_progress=on_progress,
+                label=f"{role}:recheck",
+            )
 
     aligned = align_recheck_result(
         run_result.output,

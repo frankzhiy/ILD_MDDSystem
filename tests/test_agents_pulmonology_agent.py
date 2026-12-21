@@ -25,10 +25,10 @@ from agents.pulmonology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, PulmonologyView
+from schemas.case_views import BaseAnchors, CaseInput, PulmonologyView, anonymous_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import make_intake
+from tests.factories import make_case_input
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -82,19 +82,13 @@ def _make_retrieval_result(chunk_id: str = "chk-hp-01") -> RetrievalResult:
 
 
 def _sample_pulmonology_view(*, age: str | None = "47岁") -> PulmonologyView:
-    intake = make_intake("case_16")
-    intake = intake.model_copy(
+    case_views = build_case_views(make_case_input("case_16"))
+    view = case_views.pulmonology_view
+    return view.model_copy(
         update={
-            "base_anchors": BaseAnchors(
-                age=age,
-                sex="女",
-                bmi=None,
-                smoking_history="不吸烟",
-            )
+            "base_anchors": BaseAnchors(age=age, sex="男"),
         }
     )
-    case_views = build_case_views(CaseInput(case_id="case_16", raw_text="原始大病历文本"), intake)
-    return case_views.pulmonology_view
 
 
 def _opinion_payload(
@@ -123,7 +117,7 @@ def _opinion_payload(
             {
                 "dimension": "呼吸生理、BALF 与既往治疗反应硬约束",
                 "finding": "DLCO 占预计值 33.8%，显著低于 FVC 94.8%。",
-                "supporting_fact_ids": ["P1"],
+                "supporting_fact_ids": ["S1"],
                 "cited_chunk_ids": [chunk_id] if include_citation else [],
             }
         ],
@@ -131,7 +125,7 @@ def _opinion_payload(
             {
                 "diagnosis": "过敏性肺炎（待排除）",
                 "support_strength": "moderate",
-                "supporting_fact_ids": ["P1"],
+                "supporting_fact_ids": ["S1"],
                 "against_or_limiting_points": ["未见明确抗原暴露记录"],
                 "cross_specialty_dependencies": ["需影像评估小叶中心结节或马赛克衰减"],
                 "rationale": "中年不吸烟女性弥散重度受损，需系统排查外源暴露及隐匿 CTD。",
@@ -273,7 +267,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     )
 
     # 强制对齐 case_id 与 specialty
-    assert run_result.opinion.case_id == "case_16"
+    assert run_result.opinion.case_id == anonymous_case_id("case_16")
     assert run_result.opinion.specialty == "pulmonology"
     assert len(run_result.retrieval_trace) == 1
     assert run_result.retrieval_trace[0].chunks[0].chunk_id == "chk-hp-01"
@@ -290,12 +284,14 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert "风湿免疫相关ILD" not in filt.allowed_domains
     assert len(filt.allowed_domains) == 10
 
-    # 验证输入视角隔离：不含风湿抗体或未隔离原始大病历
+    # 验证非对称临床隔离：共享完整脱敏临床与化验记录，不含身份隐私与病理/CT
     prompt_text = captured_user_prompts[0]
-    assert "case_16" in prompt_text
-    assert "DLCO占预计值33.8%" in prompt_text
-    assert "抗EJ阳性" not in prompt_text
-    assert "雷诺现象" not in prompt_text
+    assert "case_16" not in prompt_text
+    assert anonymous_case_id("case_16") in prompt_text
+    assert "无吸烟史" in prompt_text
+    assert "MPO阳性" in prompt_text
+    assert "白元占" not in prompt_text
+    assert "05440934" not in prompt_text
 
 
 def test_fabricated_chunk_id_triggers_retry_and_recovers() -> None:
@@ -568,7 +564,7 @@ def test_pulmonology_recheck_isolation_prior_citations_and_retry() -> None:
     assert attempts == 2
     assert "抗EJ阳性" not in captured_prompts[0]
     assert recheck_res.result.responses[0].status == "not_recorded"
-    assert recheck_res.result.updated_opinion.case_id == "case_16"
+    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_16")
     assert recheck_res.result.updated_opinion.specialty == "pulmonology"
 
 
@@ -647,4 +643,26 @@ def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> Non
         retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
     )
     assert fact_attempts == 2
-    assert res_fact.opinion.reasoning_chain[0].supporting_fact_ids == ["P1"]
+    assert res_fact.opinion.reasoning_chain[0].supporting_fact_ids == ["S1"]
+
+
+def test_specialist_agent_respects_configured_max_retries() -> None:
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        bad_fact = _opinion_payload(include_citation=False)
+        if attempts <= 2:
+            bad_fact["reasoning_chain"][0]["supporting_fact_ids"] = ["P99"]
+        return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=bad_fact)])
+
+    res = run_pulmonology_review(
+        "case_16",
+        _sample_pulmonology_view(),
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=6, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
+    )
+    assert attempts == 3
+    assert res.opinion.reasoning_chain[0].supporting_fact_ids == ["S1"]

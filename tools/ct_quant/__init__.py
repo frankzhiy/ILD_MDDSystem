@@ -15,6 +15,7 @@ from tools.ct_quant.schema import (
     VesselMetrics,
     format_quant_for_prompt,
     format_quant_markdown,
+    vessel_discrepancy_warning,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "format_quant_markdown",
     "run_ct_quant",
     "select_quant_series",
+    "vessel_discrepancy_warning",
 ]

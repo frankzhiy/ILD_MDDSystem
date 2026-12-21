@@ -264,7 +264,7 @@ def test_evidence_merge_only_reads_shared_board_not_raw_text() -> None:
 
 
 def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
-    state = _sample_state(has_hrct=True).model_copy(
+    state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
         update={
             "merged_evidence": MergedEvidenceSummary(
                 confirmed_key_findings=["全套自身抗体阴性", "胸膜下网格伴牵拉支扩"]
@@ -316,6 +316,7 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
                                     "priority": "primary",
                                     "support_strength": "moderate",
                                     "rationale": "临床与影像方向相容。",
+                                    "supporting_fact_ids": ["CT1"],
                                     "supporting_specialties": ["radiology", "pulmonology"],
                                     "limiting_points": ["暴露史未明"],
                                     "cited_guidelines": [],
@@ -327,6 +328,7 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
                                     "priority": "targeted",
                                     "purpose": "排除慢性过敏性肺炎",
                                     "expected_impact": "区分 IPF 与 fHP",
+                                    "feasibility_note": "评估耐受后进行",
                                     "cited_guidelines": [],
                                 }
                             ],
@@ -354,6 +356,7 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
                                 "priority": "primary",
                                 "support_strength": "moderate",
                                 "rationale": "临床与影像方向相容。",
+                                "supporting_fact_ids": ["CT1"],
                                 "supporting_specialties": ["radiology", "pulmonology"],
                                 "limiting_points": ["暴露史未明"],
                                 "cited_guidelines": [
@@ -371,6 +374,7 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
                                 "priority": "targeted",
                                 "purpose": "排除慢性过敏性肺炎",
                                 "expected_impact": "区分 IPF 与 fHP",
+                                "feasibility_note": "评估耐受后进行",
                                 "cited_guidelines": [],
                             }
                         ],
@@ -390,8 +394,110 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
     )
     assert attempts == 3
     assert "风湿免疫相关ILD" in str(seen_schema)
+    assert "治疗与干预" in str(seen_schema)
+    assert retriever.calls[0][1] is not None
+    assert retriever.calls[0][1].allow_treatment_stages is True
     assert res.decision.final_stage == 2
     assert res.decision.stage_cited_guidelines[0].chunk_id == "chk-chair-01"
+
+
+@pytest.mark.parametrize("individualized", [True, False])
+def test_baseline_gating_stage3_validates_treatment_guidance_citations(individualized: bool) -> None:
+    state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
+        update={
+            "merged_evidence": MergedEvidenceSummary(
+                confirmed_key_findings=["典型 UIP 影像", "自身抗体阴性", "无活动性感染"]
+            )
+        }
+    )
+    attempts = 0
+
+    def _stage3_args(chunk_id: str) -> dict[str, Any]:
+        return {
+            "final_stage": 3,
+            "stage_rationale": "多学科证据支持明确 IPF 诊断，同步输出完整治疗方案。",
+            "stage_cited_guidelines": [],
+            "conclusions": [
+                {
+                    "diagnosis": "特发性肺纤维化",
+                    "priority": "primary",
+                    "support_strength": "strong",
+                    "rationale": "典型 UIP 影像且排除继发因素。",
+                    "supporting_fact_ids": ["CT1"],
+                    "supporting_specialties": ["radiology", "pulmonology"],
+                    "limiting_points": [],
+                    "cited_guidelines": [],
+                }
+            ],
+            "recommended_workups": [],
+            "treatment_guidance": {
+                "medications": [dict(
+                    drug="模拟药", scope="individualized" if individualized else "reference",
+                    dose="5 mg", route="口服", frequency="每日一次",
+                    duration="一周复评", adjustment="不耐受时暂停", rationale="核实安全基线后评估",
+                    missing_inputs=[] if individualized else ["肝功能"], chunk_id=chunk_id,
+                    safety_assessment="已核查相关基线与禁忌" if individualized else None,
+                    supporting_fact_ids=(["CT1"] if attempts == 4 else ["P1"]) if individualized else [],
+                    dose_excerpt="模拟药 5 mg" if attempts != 3 else "模拟药 5 mg 虚构原文",
+                )],
+                "core_strategy": "评估启动抗纤维化药物治疗策略。",
+                "pre_treatment_safety": "核查肝肾功能及血常规基线，排除活动性感染。",
+                "supportive_and_comorbidity_care": "按需氧疗评估及疫苗接种建议。",
+                "monitoring_and_followup": "定期随访肝功能、胃肠道耐受性及肺功能趋势。",
+                "cited_guidelines": [
+                    {
+                        "chunk_id": chunk_id,
+                        "document_name": "001_ATS_ERS_ILD_2022.pdf",
+                        "key_point": "IPF 建议评估抗纤维化治疗。",
+                    }
+                ],
+            },
+        }
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        has_tool_return = any(
+            isinstance(part, ToolReturnPart)
+            for msg in messages
+            for part in getattr(msg, "parts", [])
+        )
+        if not has_tool_return:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="search_guidelines",
+                        args={
+                            "query": "IPF antifibrotic treatment",
+                            "disease_domains": ["纤维化性ILD与IPF/PPF"],
+                            "clinical_stages": ["治疗与干预"],
+                        },
+                    )
+                ]
+            )
+        if attempts == 2:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_stage3_args("chk-fake-tx"))]
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name="final_result", args=_stage3_args("chk-tx-01"))]
+        )
+
+    result = _make_retrieval_result("chk-tx-01")
+    result.chunks[0].meta = result.chunks[0].meta.model_copy(update={"clinical_stages": ("治疗与干预",)})
+    result.chunks[0].content = "模拟药 5 mg 每日一次"
+    retriever = _StubRetriever(result)
+    res = run_baseline_gating(
+        state,
+        age="65岁",
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=6, max_retries=3),
+        retriever=retriever,
+    )
+    assert attempts == (5 if individualized else 4)
+    assert res.decision.final_stage == 3
+    assert res.decision.treatment_guidance is not None
+    assert res.decision.treatment_guidance.cited_guidelines[0].chunk_id == "chk-tx-01"
 
 
 def test_arbitration_blocks_inactive_specialty_in_conflicts() -> None:
@@ -412,6 +518,8 @@ def test_arbitration_blocks_inactive_specialty_in_conflicts() -> None:
                             "dispatched_queries": [],
                             "conflicts": [
                                 {
+                                    "conflict_id": "D1",
+                                    "is_core": True,
                                     "topic": "组织学分型",
                                     "involved_specialties": ["pulmonology", "pathology"],
                                     "summary": "涉及未参会病理科",
@@ -453,13 +561,15 @@ def test_arbitration_blocks_inactive_specialty_in_conflicts() -> None:
 
 def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() -> None:
     prior_conflict = ConflictRecord(
+        conflict_id="D1",
+        is_core=True,
         topic="小叶中心结节是否存在",
         involved_specialties=["radiology", "pulmonology"],
         summary="初评未明确说明",
         resolved=False,
         resolution_note="",
     )
-    state = _sample_state(has_hrct=True).model_copy(update={"conflicts": [prior_conflict]})
+    state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(update={"conflicts": [prior_conflict]})
     attempts = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -515,6 +625,8 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                         "confirmed_key_findings": ["已排除小叶中心结节"],
                         "updated_conflicts": [
                             {
+                                "conflict_id": "D1",
+                                "is_core": True,
                                 "topic": "小叶中心结节是否存在",
                                 "involved_specialties": ["radiology", "pulmonology"],
                                 "summary": "影像 Pass 2 已排除",
@@ -582,6 +694,7 @@ def test_baseline_gating_rejects_inactive_supporting_specialties_bad_facts_and_d
                     "priority": "targeted",
                     "purpose": "明确过敏原暴露",
                     "expected_impact": "区分 fHP 与 IPF",
+                    "feasibility_note": "评估耐受后进行",
                     "cited_guidelines": [],
                 }
             ],
@@ -617,3 +730,373 @@ def test_baseline_gating_rejects_inactive_supporting_specialties_bad_facts_and_d
     assert attempts == 5
     assert res.decision.conclusions[0].supporting_specialties == ["radiology", "pulmonology"]
     assert res.decision.conclusions[0].supporting_fact_ids == ["CT1", "P1"]
+
+
+def test_arbitration_preserves_query_intent_consult_and_verify_conflict() -> None:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "consensus_points": ["存在间质性改变"],
+                        "identified_conflicts": ["小叶中心结节存在跨科分歧"],
+                        "auto_resolved_queries": [],
+                        "dispatched_queries": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "intent": "consult",
+                                "question": "初评记录中是否存在胸膜增厚？",
+                                "objective_context": "",
+                                "source_specialties": ["pulmonology"],
+                            },
+                            {
+                                "query_id": "Q2",
+                                "target_specialty": "radiology",
+                                "intent": "verify_conflict",
+                                "question": "请复核是否存在小叶中心结节。",
+                                "context_fact_ids": ["P1"],
+                                "source_specialties": ["pulmonology"],
+                            },
+                        ],
+                        "conflicts": [dict(conflict_id="C", is_core=False, topic="结节",
+                                           summary="小叶中心结节未核实", resolved=False)],
+                        "chair_notes": "同时验证咨询与冲突复核。",
+                    },
+                )
+            ]
+        )
+
+    res = run_chair_arbitration(
+        _sample_state(has_hrct=True, with_fact_ids=True),
+        age="65岁",
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert [q.intent for q in res.plan.dispatched_queries] == ["consult", "verify_conflict"]
+
+
+@pytest.mark.parametrize(
+    ("change", "expect_retry"),
+    [
+        (None, True),
+        ({"conflict_id": "renamed"}, True),
+        ({"topic": "另一个分歧"}, False),
+        ({"is_core": False}, False),
+    ],
+)
+def test_arbitration_cannot_drop_replace_or_downgrade_conflict(
+    change: dict | None,
+    expect_retry: bool,
+) -> None:
+    old = dict(conflict_id="stable", topic="病因", is_core=True, summary="意见未一致", resolved=False)
+    state = _sample_state().model_copy(update={"conflicts": [ConflictRecord(**old)]})
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        conflicts = [old | change] if change else []
+        if attempts == 2:
+            conflicts = [old]
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(conflicts=conflicts))])
+
+    result = run_chair_arbitration(state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+                                   retriever=_StubRetriever(_make_retrieval_result()))
+    assert attempts == (2 if expect_retry else 1)
+    assert result.plan.conflicts == state.conflicts
+
+
+def test_chair_receives_ct_quant_summary_and_allows_q1_fact_id() -> None:
+    from mdd_orchestrator.chair import _collect_board_fact_ids
+    from tools.ct_quant.schema import (
+        CTQuantRecord,
+        EsophagusMetrics,
+        EsophagusSegmentMetrics,
+        LungLobeMetrics,
+        LungMetrics,
+        VesselMetrics,
+    )
+
+    quant = CTQuantRecord(
+        obs_id="Q1",
+        spacing_mm=(0.8, 0.8, 1.0),
+        shape_xyz=(512, 512, 300),
+        lung=LungMetrics(
+            total_volume_ml=4200.0,
+            right_volume_ml=2200.0,
+            left_volume_ml=2000.0,
+            lower_lobes_volume_ml=1400.0,
+            lower_lobes_ratio_pct=33.3,
+            lobes=[
+                LungLobeMetrics(
+                    lobe="lung_lower_lobe_right",
+                    lobe_zh="右下叶",
+                    volume_ml=700.0,
+                    mean_hu=-680.0,
+                    low_attenuation_pct=0.2,
+                    high_attenuation_pct=30.0,
+                    very_high_attenuation_pct=5.5,
+                )
+            ],
+        ),
+        vessels=VesselMetrics(
+            mpa_diameter_3d_mm=24.0,
+            mpa_diameter_2d_mm=29.5,
+            aao_diameter_3d_mm=34.0,
+            aao_diameter_2d_mm=35.0,
+            pa_ao_ratio_3d=0.71,
+            pa_ao_ratio_2d=0.84,
+            slice_z=180,
+            mpa_center_xy=(220.0, 240.0),
+            aao_center_xy=(240.0, 280.0),
+        ),
+        esophagus=EsophagusMetrics(
+            upper_mid=EsophagusSegmentMetrics(
+                inscribed_median_mm=8.0,
+                inscribed_p90_mm=10.0,
+                inscribed_max_mm=12.0,
+                equiv_max_mm=14.0,
+                max_slice_z=200,
+                max_center_xy=(250.0, 210.0),
+            ),
+            lower_third=EsophagusSegmentMetrics(
+                inscribed_median_mm=11.0,
+                inscribed_p90_mm=14.0,
+                inscribed_max_mm=16.0,
+                equiv_max_mm=18.0,
+                max_slice_z=80,
+                max_center_xy=(252.0, 205.0),
+            ),
+        ),
+    )
+    state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
+        update={"ct_quant": quant}
+    )
+    assert "Q1" in _collect_board_fact_ids(state)
+
+    seen_prompts: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        from pydantic_ai.messages import UserPromptPart
+
+        del info
+        seen_prompts.append(
+            "\n".join(
+                str(p.content)
+                for m in messages
+                for p in getattr(m, "parts", [])
+                if isinstance(p, UserPromptPart)
+            )
+        )
+        return ModelResponse(parts=[ToolCallPart("final_result", {})])
+
+    run_chair_arbitration(
+        state,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=3),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert seen_prompts
+    assert "ct_quant_summary" in seen_prompts[0]
+    assert "极高衰减区(>-200HU) 5.50%" in seen_prompts[0]
+    assert "2D 截面与 3D 空间内切径测量差异较大" in seen_prompts[0]
+
+
+@pytest.mark.parametrize("blocker", ["empty", "pending", "core"])
+def test_unsupported_stage3_is_retried_without_forcing_a_final_stage(blocker: str) -> None:
+    state = _sample_state(with_fact_ids=blocker != "empty")
+    if blocker == "pending":
+        state.pending_fact_ids = ["P1"]
+    if blocker == "core":
+        state.conflicts = [
+            ConflictRecord(conflict_id="C", is_core=True, topic="病因", summary="未决", resolved=False)
+        ]
+    state.merged_evidence = MergedEvidenceSummary(updated_conflicts=state.conflicts)
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            args = dict(final_stage=3, stage_rationale="拟定明确诊断", conclusions=[dict(
+                diagnosis="候选病因", priority="primary", support_strength="strong",
+                supporting_fact_ids=["P1"], supporting_specialties=["pulmonology"], rationale="已评估",
+            )], treatment_guidance=dict(
+                core_strategy="暂缓", pre_treatment_safety="安全核查", monitoring_and_followup="复评",
+                supportive_and_comorbidity_care="对症", withholding_reason="暂无指南依据",
+            ))
+        else:
+            args = dict(final_stage=1, stage_rationale="基础证据不足", recommended_workups=[dict(
+                item="病史", priority="essential", purpose="明确病程", expected_impact="判断进展",
+                feasibility_note="可访谈",
+            )])
+        return ModelResponse(parts=[ToolCallPart("final_result", args)])
+
+    result = run_baseline_gating(state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+                                 retriever=_StubRetriever(_make_retrieval_result()))
+    assert attempts == 2 and result.decision.final_stage == 1
+
+
+@pytest.mark.parametrize("invalid", [
+    {"context_fact_ids": ["CT1"]},
+    {"context_fact_ids": ["P1"], "clinical_hypothesis": "呼吸科高度怀疑某病"},
+    {"clinical_hypothesis": "无依据的假设"},
+])
+def test_radiology_dispatch_checks_background_and_hypothesis(invalid: dict) -> None:
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        query = dict(query_id="Q1", target_specialty="radiology", question="影像是否支持该方向？")
+        query.update(invalid if attempts == 1 else dict(context_fact_ids=["P1"], clinical_hypothesis="小气道病变"))
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(dispatched_queries=[query]))])
+
+    result = run_chair_arbitration(
+        _sample_state(with_fact_ids=True), model=FunctionModel(respond),
+        config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert attempts == 2 and result.plan.dispatched_queries[0].context_fact_ids == ["P1"]
+
+
+def test_radiology_dispatch_clears_draft_objective_context_without_retry() -> None:
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        attempts += 1
+        query = dict(
+            query_id="Q1",
+            target_specialty="radiology",
+            question="影像是否支持该方向？",
+            context_fact_ids=["P1"],
+            objective_context="模型草填背景",
+        )
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(dispatched_queries=[query]))])
+
+    result = run_chair_arbitration(
+        _sample_state(with_fact_ids=True), model=FunctionModel(respond),
+        config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert attempts == 1
+    assert result.plan.dispatched_queries[0].objective_context == ""
+
+
+def test_excerpt_matches_chunk_normalizes_punct_and_ellipsis() -> None:
+    from mdd_orchestrator.chair import _excerpt_matches_chunk
+
+    chunk = "模拟药 (Example) 建议起始 5~10 mg/d, 视耐受性每 4 周调整; 稳定后维持 5 mg/d。"
+    assert _excerpt_matches_chunk("模拟药（Example）建议起始5～10 mg/d……稳定后维持5 mg/d。", chunk)
+    assert _excerpt_matches_chunk("模拟药（Example）...稳定后维持 5 mg/d", chunk)
+    assert not _excerpt_matches_chunk("模拟药 5 mg 虚构原文", chunk)
+    assert not _excerpt_matches_chunk("稳定后维持 5 mg/d……模拟药 (Example)", chunk)
+
+
+def test_baseline_gating_payload_is_compact_and_deduplicated() -> None:
+    import json
+    from schemas.mdd_state import ArbitrationRoundRecord, QueryResponse, TargetedQuery
+
+    conflict = ConflictRecord(
+        conflict_id="C1",
+        is_core=True,
+        topic="小叶中心结节",
+        involved_specialties=["radiology", "pulmonology"],
+        summary="已核实澄清",
+        resolved=True,
+        resolution_note="CT2 确认存在",
+    )
+    state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
+        update={
+            "conflicts": [conflict],
+            "arbitration_rounds": [
+                ArbitrationRoundRecord(
+                    round_index=1,
+                    conflicts=[conflict],
+                    consensus_points=["存在间质病变"],
+                    dispatched_queries=[
+                        TargetedQuery(
+                            query_id="Q2",
+                            target_specialty="radiology",
+                            intent="verify_conflict",
+                            question="上叶有无小叶中心结节？",
+                            objective_context="[P1] 超长客观背景原文重复内容",
+                        )
+                    ],
+                    responses=[
+                        QueryResponse(
+                            query_id="Q2",
+                            target_specialty="radiology",
+                            status="confirmed",
+                            answer="CT2 确认存在上叶小叶中心结节。",
+                            supporting_fact_ids=["CT2"],
+                        )
+                    ],
+                    chair_notes="冗长主持备注",
+                )
+            ],
+            "merged_evidence": MergedEvidenceSummary(
+                confirmed_key_findings=["上叶小叶中心结节"],
+                updated_conflicts=[conflict],
+            ),
+        }
+    )
+
+    seen_prompts: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        from pydantic_ai.messages import UserPromptPart
+
+        del info
+        seen_prompts.append(
+            "\n".join(
+                str(p.content)
+                for m in messages
+                for p in getattr(m, "parts", [])
+                if isinstance(p, UserPromptPart)
+            )
+        )
+        args = dict(
+            final_stage=1,
+            stage_rationale="待补暴露史。",
+            recommended_workups=[
+                dict(
+                    item="追问暴露史",
+                    priority="essential",
+                    purpose="明确潜在抗原",
+                    expected_impact="区分病因",
+                    feasibility_note="床旁即可完成",
+                )
+            ],
+        )
+        return ModelResponse(parts=[ToolCallPart("final_result", args)])
+
+    run_baseline_gating(
+        state,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=3),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert seen_prompts
+    raw = seen_prompts[0]
+    assert "\n  " not in raw
+    data = json.loads(raw)
+    assert "conflicts" not in data
+    assert "arbitration_rounds" not in data
+    assert data["merged_evidence"]["updated_conflicts"][0]["conflict_id"] == "C1"
+    assert data["recheck_responses"] == [
+        {
+            "round": 1,
+            "query_id": "Q2",
+            "target_specialty": "radiology",
+            "question": "上叶有无小叶中心结节？",
+            "status": "confirmed",
+            "answer": "CT2 确认存在上叶小叶中心结节。",
+            "supporting_fact_ids": ["CT2"],
+        }
+    ]
+    assert "超长客观背景原文重复内容" not in raw
+    assert "open_questions_for_other_specialties" not in raw

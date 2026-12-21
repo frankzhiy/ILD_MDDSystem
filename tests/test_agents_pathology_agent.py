@@ -25,10 +25,10 @@ from agents.pathology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, ClinicalFact, PathologyView
+from schemas.case_views import BaseAnchors, CaseInput, ClinicalFact, PathologyView, anonymous_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import make_intake
+from tests.factories import make_case_input
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -84,32 +84,23 @@ def _make_retrieval_result(chunk_id: str = "chk-path-01") -> RetrievalResult:
 
 
 def _sample_pathology_view(*, age: str | None = "47岁") -> PathologyView:
-    intake = make_intake(
-        "case_16",
+    return PathologyView(
+        base_anchors=BaseAnchors(age=age, sex="女"),
         pathology_facts=[
             ClinicalFact(
                 fact_id="H1",
                 content="右肺下叶基底段经支气管肺活检示肺泡间隔增宽伴轻度淋巴细胞浸润及少量机化灶，未见明确肉芽肿或恶性肿瘤细胞",
                 polarity="positive",
-                source_quote="右肺下叶基底段TBLB：肺泡间隔增宽，少量淋巴细胞浸润及机化灶，未见肉芽肿及肿瘤",
+                source_field="biopsy.biopsy_result",
             ),
             ClinicalFact(
                 fact_id="H2",
                 content="抗酸染色及六胺银特殊染色已送检待回报",
                 polarity="pending",
-                source_quote="抗酸染色及六胺银染色待回报",
+                source_field="biopsy.biopsy_result",
             ),
         ],
     )
-    intake = intake.model_copy(
-        update={"base_anchors": BaseAnchors(age=age, sex="女", bmi=None)}
-    )
-    case_views = build_case_views(
-        CaseInput(case_id="case_16", raw_text="原始大病历文本"),
-        intake,
-    )
-    assert case_views.pathology_view is not None
-    return case_views.pathology_view
 
 
 def _opinion_payload(
@@ -291,7 +282,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == "case_16"
+    assert run_result.opinion.case_id == anonymous_case_id("case_16")
     assert run_result.opinion.specialty == "pathology"
     assert len(run_result.retrieval_trace) == 1
     assert run_result.retrieval_trace[0].chunks[0].chunk_id == "chk-path-01"
@@ -309,31 +300,29 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert "纤维化性ILD与IPF/PPF" in filt.allowed_domains
 
     prompt_text = captured_user_prompts[0]
-    assert "case_16" in prompt_text
-    assert "右肺下叶基底段TBLB" in prompt_text
+    assert "case_16" not in prompt_text
+    assert anonymous_case_id("case_16") in prompt_text
+    assert "右肺下叶基底段经支气管肺活检" in prompt_text
     assert "肺泡间隔增宽伴轻度淋巴细胞浸润" in prompt_text
     assert "DLCO占预计值33.8%" not in prompt_text
-    assert "抗EJ阳性" not in prompt_text
-    assert "雷诺现象" not in prompt_text
-    assert "ESR 89 mm/1h" not in prompt_text
-    assert "原始大病历文本" not in prompt_text
+    assert "MPO阳性" not in prompt_text
+    assert "白元占" not in prompt_text
+    assert "05440934" not in prompt_text
 
 
 def test_unactivated_empty_or_pending_only_view_raises_value_error() -> None:
     empty_view = PathologyView(
-        base_anchors=BaseAnchors(age="55岁", sex="男", bmi=None),
-        sampling_context=None,
+        base_anchors=BaseAnchors(age="55岁", sex="男"),
         pathology_facts=[],
     )
     pending_only_view = PathologyView(
-        base_anchors=BaseAnchors(age="55岁", sex="男", bmi=None),
-        sampling_context="左肺下叶冷冻肺活检",
+        base_anchors=BaseAnchors(age="55岁", sex="男"),
         pathology_facts=[
             ClinicalFact(
                 fact_id="H1",
                 content="冷冻肺活检组织送检常规病理，结果待回报",
                 polarity="pending",
-                source_quote="冷冻肺活检病理待回报",
+                source_field="biopsy.biopsy_result",
             )
         ],
     )
@@ -558,20 +547,19 @@ def test_empty_disease_domains_triggers_model_retry_without_calling_retriever() 
 
 def test_limited_specimen_allows_empty_differentials_and_pending_gaps() -> None:
     limited_view = PathologyView(
-        base_anchors=BaseAnchors(age="64岁", sex="男", bmi=None),
-        sampling_context="左肺上叶TBLB",
+        base_anchors=BaseAnchors(age="64岁", sex="男"),
         pathology_facts=[
             ClinicalFact(
                 fact_id="H1",
                 content="TBLB 组织量极少，仅见支气管黏膜及少量肺泡壁轻度非特异性慢性炎，未见代表性肺间质结构",
                 polarity="positive",
-                source_quote="组织量少，仅见少量慢性炎症，未见典型间质病变",
+                source_field="biopsy.biopsy_result",
             ),
             ClinicalFact(
                 fact_id="H2",
                 content="真菌特殊染色已送检待回报",
                 polarity="pending",
-                source_quote="真菌染色待回报",
+                source_field="biopsy.biopsy_result",
             ),
         ],
     )
@@ -599,7 +587,7 @@ def test_limited_specimen_allows_empty_differentials_and_pending_gaps() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == "case_limited"
+    assert run_result.opinion.case_id == anonymous_case_id("case_limited")
     assert run_result.opinion.specialty == "pathology"
     assert run_result.opinion.differential_diagnoses == []
     assert run_result.opinion.evidence_gaps[0].is_pending is True
@@ -620,13 +608,12 @@ def test_pathology_recheck_enforces_reported_pathology_guard() -> None:
 
     pending_only = PathologyView(
         base_anchors=BaseAnchors(age="60岁"),
-        sampling_context="TBLB",
         pathology_facts=[
             ClinicalFact(
                 fact_id="H1",
                 content="肺组织病理待回报",
                 polarity="pending",
-                source_quote="病理待回报",
+                source_field="biopsy.biopsy_result",
             )
         ],
     )
@@ -673,7 +660,7 @@ def test_pathology_recheck_enforces_reported_pathology_guard() -> None:
         retriever=_StubRetriever(_make_retrieval_result("chk-path-02")),
     )
     assert recheck_res.result.responses[0].status == "excluded"
-    assert recheck_res.result.updated_opinion.case_id == "case_16"
+    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_16")
     assert recheck_res.result.updated_opinion.specialty == "pathology"
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
 from typing import cast
@@ -15,33 +16,14 @@ if str(_REPO_ROOT) not in sys.path:
 
 from dotenv import load_dotenv
 
+from intake.run import case_from_payload
+from mdd_orchestrator.treatment import treatment_lines
 from mdd_orchestrator.workflow import run_mdd_workflow
-from schemas.case_views import CaseInput, CaseViews
+from schemas.case_views import CaseInput, CaseViews, anonymous_case_id
 from schemas.mdd_state import AblationMode
 
 _DEFAULT_CASES_DIR = _REPO_ROOT / "data" / "cases"
 _DEFAULT_IMAGES_DIR = _REPO_ROOT / "data" / "images"
-_ABLATION_MODES: tuple[AblationMode, ...] = ("A", "A+B", "A+C", "A+B+C")
-
-
-def _choose_index(prompt: str, count: int, *, default: int | None = None) -> int:
-    while True:
-        raw = input(prompt).strip()
-        if not raw and default is not None:
-            return default
-        if raw.isdecimal() and 1 <= int(raw) <= count:
-            return int(raw) - 1
-        print(f"请输入 1 到 {count} 之间的数字编号。")
-
-
-def _prompt_int(prompt: str, default: int) -> int:
-    while True:
-        raw = input(f"{prompt} [默认 {default}] > ").strip()
-        if not raw:
-            return default
-        if raw.isdecimal():
-            return int(raw)
-        print("请输入非负整数。")
 
 
 def _prompt_yes_no(prompt: str, *, default: bool = True) -> bool:
@@ -57,52 +39,69 @@ def _prompt_yes_no(prompt: str, *, default: bool = True) -> bool:
         print("请输入 y 或 n。")
 
 
-def _interactive_select() -> tuple[Path, Path | None, AblationMode, int, int, bool]:
+def _find_matching_dicom(case_path: Path) -> Path | None:
+    """在 data/images/ 下按病例文件名（stem）自动匹配同名 DICOM 目录或 NIfTI 文件。"""
+    if not _DEFAULT_IMAGES_DIR.is_dir():
+        return None
+    stem = case_path.stem
+    candidate_dir = _DEFAULT_IMAGES_DIR / stem
+    if candidate_dir.is_dir():
+        return candidate_dir
+    for ext in (".nii.gz", ".nii"):
+        candidate_file = _DEFAULT_IMAGES_DIR / f"{stem}{ext}"
+        if candidate_file.is_file():
+            return candidate_file
+    return None
+
+
+def _resolve_case_file(raw_target: str) -> Path:
+    """支持直接传入完整路径或 data/cases/ 下的病例名称（可省略 .json）。"""
+    direct = Path(raw_target)
+    if direct.is_file():
+        return direct
+    for candidate in (
+        _DEFAULT_CASES_DIR / raw_target,
+        _DEFAULT_CASES_DIR / f"{raw_target}.json",
+    ):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"未找到病例文件 {raw_target!r}（已检查当前路径及 {_DEFAULT_CASES_DIR}）"
+    )
+
+
+def _interactive_select() -> tuple[Path, Path | None]:
     case_files = sorted(
-        p for p in _DEFAULT_CASES_DIR.glob("*.txt") if p.is_file()
+        p for p in _DEFAULT_CASES_DIR.glob("*.json") if p.is_file()
     )
     if not case_files:
-        raise FileNotFoundError(f"未在 {_DEFAULT_CASES_DIR} 找到可用的病例 .txt 文件")
+        raise FileNotFoundError(f"未在 {_DEFAULT_CASES_DIR} 找到可用的病例 .json 文件")
 
-    print("\n=== 请选择病例文本 ===")
+    matched_map = {p: _find_matching_dicom(p) for p in case_files}
+
+    print("\n=== 请选择要运行的病例（自动匹配 data/images/ 同名影像）===")
     for idx, path in enumerate(case_files, start=1):
-        print(f"  {idx}. {path.name}")
-    case_path = case_files[_choose_index("选择病例编号 [默认 1] > ", len(case_files), default=0)]
+        img_status = "[已匹配同名影像]" if matched_map[path] is not None else "[未找到同名影像，将按无图态运行]"
+        print(f"  {idx}. {path.stem}  {img_status}")
 
-    image_dirs = (
-        sorted(p for p in _DEFAULT_IMAGES_DIR.iterdir() if p.is_dir())
-        if _DEFAULT_IMAGES_DIR.is_dir()
-        else []
-    )
-
-    print("\n=== 请选择胸部 HRCT 影像 ===")
-    print("  1. 不提供影像（测试真实缺图态）")
-    for idx, img_dir in enumerate(image_dirs, start=2):
-        print(f"  {idx}. {img_dir.name}")
-
-    default_img_choice = 0
-    for idx, img_dir in enumerate(image_dirs, start=1):
-        if img_dir.name == case_path.stem:
-            default_img_choice = idx
+    while True:
+        raw = input(f"输入编号或病例名称 [默认 1: {case_files[0].stem}] > ").strip()
+        if not raw:
+            case_path = case_files[0]
             break
-    img_choice = _choose_index(
-        f"选择影像编号 [默认 {default_img_choice + 1}] > ",
-        len(image_dirs) + 1,
-        default=default_img_choice,
-    )
-    dicom_path = None if img_choice == 0 else image_dirs[img_choice - 1]
+        if raw.isdecimal() and 1 <= int(raw) <= len(case_files):
+            case_path = case_files[int(raw) - 1]
+            break
+        name_hits = [p for p in case_files if raw in {p.stem, p.name}]
+        if len(name_hits) == 1:
+            case_path = name_hits[0]
+            break
+        print(f"未匹配到唯一病例，请输入 1 到 {len(case_files)} 的编号或完整病例名称。")
 
-    print("\n=== 请选择消融模式 ===")
-    for idx, mode in enumerate(_ABLATION_MODES, start=1):
-        status = "可用" if mode == "A" else "待接入机制 B/C"
-        print(f"  {idx}. {mode}（{status}）")
-    mode_idx = _choose_index("选择消融模式 [默认 1] > ", len(_ABLATION_MODES), default=0)
-    mode = _ABLATION_MODES[mode_idx]
-
-    max_rounds = _prompt_int("最大仲裁讨论轮次 max_rounds", 2)
-    max_ct_probes = _prompt_int("影像 Pass 2 单轮 CT 追问上限 max_ct_probes", 3)
-    reuse_cache = _prompt_yes_no("是否复用已有 intake / CT 缓存？", default=True)
-    return case_path, dicom_path, mode, max_rounds, max_ct_probes, reuse_cache
+    dicom_path = matched_map[case_path]
+    print(f"\n已选择病例: {case_path}")
+    print(f"匹配影像:   {dicom_path if dicom_path is not None else '无（无图态）'}")
+    return case_path, dicom_path
 
 
 def _load_input(
@@ -111,30 +110,27 @@ def _load_input(
     dicom_path: Path | None,
     case_id_override: str | None,
 ) -> tuple[CaseInput | None, CaseViews | None]:
-    raw_text = input_file.read_text(encoding="utf-8")
-    if input_file.suffix.lower() == ".json":
-        views = CaseViews.model_validate_json(raw_text)
-        if case_id_override:
-            views = views.model_copy(update={"case_id": case_id_override})
-        if dicom_path is not None:
-            views = views.model_copy(
-                update={
-                    "radiology_view": views.radiology_view.model_copy(
-                        update={"hrct_dicom_path": str(dicom_path)}
-                    )
-                }
-            )
-        return None, views
-
-    case_id = case_id_override or input_file.stem
-    return (
-        CaseInput(
-            case_id=case_id,
-            raw_text=raw_text,
+    payload = json.loads(input_file.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"输入 JSON 顶层必须是对象: {input_file}")
+    if "schema" in payload:
+        return case_from_payload(
+            payload, case_id=case_id_override,
             hrct_dicom_path=str(dicom_path) if dicom_path is not None else None,
-        ),
-        None,
-    )
+        ), None
+
+    views = CaseViews.model_validate(payload)
+    if case_id_override:
+        views.case_id = anonymous_case_id(case_id_override)
+    if dicom_path is not None:
+        views = views.model_copy(
+            update={
+                "radiology_view": views.radiology_view.model_copy(
+                    update={"hrct_dicom_path": str(dicom_path)}
+                )
+            }
+        )
+    return None, views
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -144,73 +140,73 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "input_file",
         nargs="?",
-        type=Path,
         default=None,
-        help="Optional path to case .txt or CaseViews *_views.json; omit to launch interactive menu.",
+        help="Optional case name (under data/cases/) or path to ild-record/3.1 / CaseViews JSON; omit to launch interactive picker.",
     )
     parser.add_argument(
         "--dicom",
         type=Path,
         default=None,
-        help="Optional CT DICOM directory or NIfTI file (.nii / .nii.gz).",
+        help="Optional CT DICOM directory or NIfTI file (.nii / .nii.gz); omit to auto-match data/images/<case_name>.",
+    )
+    parser.add_argument(
+        "--no-dicom",
+        action="store_true",
+        help="Force running without HRCT even if a matching directory/file exists under data/images/.",
     )
     parser.add_argument("--case-id", default=None, help="Optional case ID override.")
     parser.add_argument(
         "--mode",
-        choices=_ABLATION_MODES,
+        choices=("A",),
         default="A",
-        help="Ablation mode (default: A).",
+        help="Ablation mode (currently only 'A' is implemented; B/C pending).",
     )
     parser.add_argument("--max-rounds", type=int, default=2, help="Max arbitration rounds (default: 2).")
-    parser.add_argument("--max-ct-probes", type=int, default=3, help="Max CT probes per radiology recheck (default: 3).")
+    parser.add_argument(
+        "--max-ct-probes",
+        type=int,
+        default=None,
+        help="Optional max CT probes per radiology recheck (default: unlimited).",
+    )
     parser.add_argument("--output-dir", type=Path, default=None, help="Output root directory (default: outputs/mdd).")
-    parser.add_argument("--intake-cache-dir", type=Path, default=None, help="Optional intake cache directory.")
-    parser.add_argument("--force-refresh-intake", action="store_true", help="Ignore existing intake cache.")
-    parser.add_argument("--no-ct-cache", action="store_true", help="Disable ct_reader disk cache.")
     parser.add_argument("--interactive", action="store_true", help="Launch interactive experiment menu.")
     args = parser.parse_args(argv)
 
     load_dotenv(_REPO_ROOT / ".env", override=False)
 
+    mode = cast(AblationMode, args.mode)
+    max_rounds = args.max_rounds
+    max_ct_probes = args.max_ct_probes
+
     is_interactive = args.interactive or args.input_file is None
     if is_interactive:
         if not sys.stdin.isatty():
-            parser.error("非交互式终端下请提供 input_file 路径。")
-        (
-            input_file,
-            dicom_path,
-            mode,
-            max_rounds,
-            max_ct_probes,
-            reuse_cache,
-        ) = _interactive_select()
-        use_ct_cache = reuse_cache
-        force_refresh_intake = not reuse_cache
+            parser.error("非交互式终端下请提供 input_file 路径或病例名称。")
+        input_file, auto_dicom = _interactive_select()
+        dicom_path = None if args.no_dicom else (args.dicom if args.dicom is not None else auto_dicom)
     else:
-        input_file = args.input_file
-        dicom_path = args.dicom
-        mode = cast(AblationMode, args.mode)
-        max_rounds = args.max_rounds
-        max_ct_probes = args.max_ct_probes
-        use_ct_cache = not args.no_ct_cache
-        force_refresh_intake = args.force_refresh_intake
+        input_file = _resolve_case_file(args.input_file)
+        dicom_path = (
+            None
+            if args.no_dicom
+            else (args.dicom if args.dicom is not None else _find_matching_dicom(input_file))
+        )
 
     case_input, case_views = _load_input(
         input_file,
         dicom_path=dicom_path,
         case_id_override=args.case_id,
     )
+    if args.no_dicom and case_views is not None:
+        case_views.radiology_view.hrct_dicom_path = None
     trace, saved_dir = run_mdd_workflow(
         case_input=case_input,
         case_views=case_views,
         ablation_mode=mode,
         max_rounds=max_rounds,
         max_ct_probes=max_ct_probes,
-        intake_cache_dir=args.intake_cache_dir,
         output_dir=args.output_dir,
         save_outputs=True,
-        use_ct_cache=use_ct_cache,
-        force_refresh_intake=force_refresh_intake,
         on_progress=print,
     )
 
@@ -226,7 +222,12 @@ def main(argv: list[str] | None = None) -> None:
     if decision.recommended_workups:
         print("\n建议检查:")
         for workup in decision.recommended_workups:
-            print(f"  - [{workup.priority}] {workup.item}")
+            note = f" | 可行性: {workup.feasibility_note}" if workup.feasibility_note else ""
+            print(f"  - [{workup.priority}] {workup.item}{note}")
+    if decision.treatment_guidance is not None:
+        print("\n完整治疗方案（Stage 3）:")
+        for line in treatment_lines(decision.treatment_guidance):
+            print(f"  - {line}")
     if saved_dir is not None:
         html_path = saved_dir / "report.html"
         print("\n生成产物:")

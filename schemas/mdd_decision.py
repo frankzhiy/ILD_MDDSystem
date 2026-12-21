@@ -4,45 +4,25 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from schemas.case_views import CaseViews
+from schemas.case_views import CaseId, CaseViews
 from schemas.mdd_state import (
     AblationMode,
     ArbitrationRoundRecord,
     ConflictRecord,
-    DecisionStage,
-    DiagnosticConclusion,
+    GatingDecision,
     GlobalEvidenceGap,
     MergedEvidenceSummary,
-    RecommendedWorkup,
     ResolvedFalseGap,
 )
-from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
-from tools.ct_input import DicomSeriesInfo
+from schemas.radiology_reading import HRCTReadingRecord
+from schemas.specialist_opinion import SpecialistOpinion, Specialty
+from tools.ct_input import DicomSeriesInfo, research_series
 from tools.ct_quant.schema import CTQuantRecord
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ragflow.retrieve import RetrievalResult
-
-
-class MDDDecision(BaseModel):
-    """面向自动评测与临床盲评的最终双层输出。"""
-
-    case_id: str
-    ablation_mode: AblationMode
-    final_stage: DecisionStage
-    stage_rationale: str
-    stage_cited_guidelines: list[GuidelineCitation] = Field(default_factory=list)
-    conclusions: list[DiagnosticConclusion] = Field(default_factory=list)
-    recommended_workups: list[RecommendedWorkup] = Field(default_factory=list)
-    unresolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
-    resolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
-    resolved_false_gaps: list[ResolvedFalseGap] = Field(default_factory=list)
-    pending_gaps: list[GlobalEvidenceGap] = Field(default_factory=list)
-    true_gaps: list[GlobalEvidenceGap] = Field(default_factory=list)
-    cited_guideline_ids: list[str] = Field(default_factory=list)
-    narrative_report_md: str
 
 
 class MDDRunMetrics(BaseModel):
@@ -67,19 +47,43 @@ class MDDRunMetrics(BaseModel):
     total_elapsed_seconds: float = 0.0
 
 
+class MDDDecision(GatingDecision):
+    """定稿沿用主持人裁决一致性约束。生成报告后写入运行指标。"""
+
+    case_id: CaseId
+    ablation_mode: AblationMode
+    metrics: MDDRunMetrics | None = None
+    unresolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
+    resolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
+    resolved_false_gaps: list[ResolvedFalseGap] = Field(default_factory=list)
+    pending_gaps: list[GlobalEvidenceGap] = Field(default_factory=list)
+    true_gaps: list[GlobalEvidenceGap] = Field(default_factory=list)
+    cited_guideline_ids: list[str] = Field(default_factory=list)
+    narrative_report_md: str
+
+    @model_validator(mode="after")
+    def _check_conflicts(self) -> MDDDecision:
+        if self.final_stage == 3 and any(c.is_core for c in self.unresolved_conflicts):
+            raise ValueError("未解核心分歧不能进入 Stage 3")
+        return self
+
+
 class MDDTrace(BaseModel):
     """单次病例会诊的完整可复现留痕档案。"""
 
     run_id: str
     timestamp: str
-    case_id: str
+    case_id: CaseId
     ablation_mode: AblationMode
     llm_metadata: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tool_metadata: dict[str, dict[str, Any]] = Field(default_factory=dict)
     ct_series: DicomSeriesInfo | CTSeriesInfo | None = None
     ct_quant: CTQuantRecord | None = None
     case_views: CaseViews
     initial_opinions: dict[Specialty, SpecialistOpinion]
     latest_opinions: dict[Specialty, SpecialistOpinion]
+    radiology_reading_initial: HRCTReadingRecord | None = None
+    radiology_reading_latest: HRCTReadingRecord | None = None
     arbitration_rounds: list[ArbitrationRoundRecord] = Field(default_factory=list)
     conflicts: list[ConflictRecord] = Field(default_factory=list)
     merged_evidence: MergedEvidenceSummary
@@ -87,3 +91,13 @@ class MDDTrace(BaseModel):
     retrieval_traces_by_role: dict[str, list[RetrievalResult]] = Field(default_factory=dict)
     decision: MDDDecision
     metrics: MDDRunMetrics
+
+    @field_validator("ct_series")
+    @classmethod
+    def _research_series(cls, value: CTSeriesInfo | None) -> CTSeriesInfo | None:
+        return research_series(value) if value else None
+
+    @model_validator(mode="after")
+    def _attach_metrics(self) -> MDDTrace:
+        self.decision = self.decision.model_copy(update={"metrics": self.metrics})
+        return self

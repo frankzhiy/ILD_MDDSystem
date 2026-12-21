@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 import re
 from typing import Literal
@@ -42,6 +43,7 @@ class SeriesParameters(BaseModel):
     window_center: float | None
     window_width: float | None
     acquisition: str
+    detector_rows: str | None = None
 
 
 class DicomSeriesInfo(CTSeriesInfo):
@@ -115,6 +117,14 @@ def _parameters(stack: CTSeriesStack, positions: list[list[float]]) -> SeriesPar
         acquisition.append("俯卧")
     if tags.get("ContrastBolusAgent"):
         acquisition.append("有对比剂记录")
+    single_collimation = first_value("SingleCollimationWidth")
+    total_collimation = first_value("TotalCollimationWidth")
+    detector_rows: str | None = None
+    if single_collimation and single_collimation > 0 and total_collimation and total_collimation > 0:
+        ratio = total_collimation / single_collimation
+        rounded = round(ratio)
+        if rounded >= 1 and abs(ratio - rounded) < 0.05:
+            detector_rows = f"{rounded}排（准直 {rounded}×{single_collimation:g} mm）"
     return SeriesParameters(
         uid=str(tags.SeriesInstanceUID),
         number=str(tags.get("SeriesNumber", "未标注")),
@@ -132,6 +142,7 @@ def _parameters(stack: CTSeriesStack, positions: list[list[float]]) -> SeriesPar
         window_center=first_value("WindowCenter"),
         window_width=first_value("WindowWidth"),
         acquisition="、".join(acquisition) or "时相未标注",
+        detector_rows=detector_rows,
     )
 
 
@@ -237,12 +248,38 @@ def single_study_series(root: Path) -> list[CTSeriesStack]:
     return studies[0].series
 
 
+def research_series(info: CTSeriesInfo) -> CTSeriesInfo:
+    """只保留选片所需参数与稳定的伪名关联，避免写出 DICOM 标识。"""
+    def token(uid: str) -> str:
+        if not uid or re.fullmatch(r"anon-[a-f0-9]{24}", uid):
+            return uid
+        return "anon-" + sha256(uid.encode()).hexdigest()[:24]
+
+    clean = info.model_copy(deep=True)
+    clean.source_path = ""
+    clean.patient_key = ("", "")
+    clean.patient_name = ""
+    clean.study_uid = token(info.study_uid)
+    if isinstance(clean, DicomSeriesInfo):
+        for item in [clean.parameters, *clean.alternatives]:
+            item.uid = token(item.uid)
+    return clean
+
+
+def research_stack(stack: CTSeriesStack) -> CTSeriesStack:
+    return replace(stack, info=research_series(stack.info))
+
+
 def open_ct_session(
-    image_path: str | Path, *, config: CTReaderConfig | None, use_cache: bool
+    image_path: str | Path, *, config: CTReaderConfig | None = None
 ) -> CTReadSession:
     """目录按去重后的序列选片，单文件沿用阅片工具的 NIfTI 入口。"""
     resolved = Path(image_path).expanduser().resolve()
     if resolved.is_dir():
         stack = select_visual_series(single_study_series(resolved))
-        return CTReadSession(series_stack=stack, config=config, use_cache=use_cache)
-    return CTReadSession(resolved, config=config, use_cache=use_cache)
+        return CTReadSession(series_stack=research_stack(stack), config=config, use_cache=True)
+    session = CTReadSession(resolved, config=config, use_cache=True)
+    # NIfTI 路径由会话内部独立持有，首次读取前移除对外元数据中的路径。
+    session.series_info.patient_key = ("", "")
+    session.series_info.source_path = ""
+    return session

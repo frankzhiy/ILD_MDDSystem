@@ -2,31 +2,34 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from tools.ct_input import DicomSeriesInfo
+from tools.ct_input import DicomSeriesInfo, research_series
 from tools.ct_reader.dicom import CTSeriesInfo
 
 
 class LungLobeMetrics(BaseModel):
-    """单个肺叶的容积与 CT 密度统计。"""
+    """单个肺叶的容积与 CT 衰减区间分布统计。"""
 
     lobe: str
     lobe_zh: str
     volume_ml: float
     mean_hu: float
-    emphysema_pct: float
+    low_attenuation_pct: float
     high_attenuation_pct: float
+    very_high_attenuation_pct: float
+    hu_hist_pct: list[float] = Field(default_factory=list)
 
 
 class LungMetrics(BaseModel):
-    """全肺及各肺叶定量容积与密度汇总。"""
+    """全肺及各肺叶定量容积与衰减区间分布汇总。"""
 
     total_volume_ml: float
     right_volume_ml: float
     left_volume_ml: float
     lower_lobes_volume_ml: float
     lower_lobes_ratio_pct: float
+    hu_hist_edges_hu: list[int] = Field(default_factory=list)
     lobes: list[LungLobeMetrics]
 
 
@@ -63,10 +66,28 @@ class EsophagusMetrics(BaseModel):
 
 
 class CTQuantQCImages(BaseModel):
-    """带测量标注的轴位质控 PNG 文件路径。"""
+    """带测量标注的质控 PNG 文件路径。"""
 
     vessels_png: str | None = None
     esophagus_png: str | None = None
+    lobes_png: str | None = None
+
+
+def vessel_discrepancy_warning(vessels: VesselMetrics) -> str | None:
+    """检查主肺动脉 2D 截面与 3D 空间内切径/比值是否存在明显差异。"""
+    mpa_diff = abs(vessels.mpa_diameter_2d_mm - vessels.mpa_diameter_3d_mm)
+    ratio_diff = abs(vessels.pa_ao_ratio_2d - vessels.pa_ao_ratio_3d)
+    if mpa_diff < 3.0 and ratio_diff < 0.10:
+        return None
+    parts: list[str] = []
+    if mpa_diff >= 3.0:
+        parts.append(f"主肺动脉径线差 {mpa_diff:.1f} mm")
+    if ratio_diff >= 0.10:
+        parts.append(f"PA/Ao 比值差 {ratio_diff:.2f}")
+    return (
+        f"2D 截面与 3D 空间内切径测量差异较大（{'，'.join(parts)}），"
+        "请结合质控图、扫描层厚及视觉形态综合判读，不宜单凭固定阈值直接定性。"
+    )
 
 
 class CTQuantRecord(BaseModel):
@@ -79,31 +100,44 @@ class CTQuantRecord(BaseModel):
     lung: LungMetrics
     vessels: VesselMetrics
     esophagus: EsophagusMetrics
-    qc_images: CTQuantQCImages = Field(default_factory=CTQuantQCImages)
+    qc_images: CTQuantQCImages = Field(default_factory=CTQuantQCImages, exclude=True)
     cached: bool = False
     elapsed_s: float | None = None
 
+    @field_validator("series")
+    @classmethod
+    def _research_series(cls, value: CTSeriesInfo | None) -> CTSeriesInfo | None:
+        return research_series(value) if value else None
+
 
 def format_quant_for_prompt(record: CTQuantRecord) -> str:
-    """将定量测量清单格式化为供影像科 Agent 与追问助手使用的结构化文本。"""
+    """将定量测量清单格式化为供影像科 Agent 与主持人使用的结构化文本（不含直方图 bin 数组）。"""
     v = record.vessels
     l = record.lung
     e = record.esophagus
     lobe_lines = [
         (
             f"  - {item.lobe_zh}（{item.lobe}）: 体积 {item.volume_ml:.1f} mL | "
-            f"平均 {item.mean_hu:.1f} HU | 肺气肿(%LAA-950) {item.emphysema_pct:.2f}% | "
-            f"非特异性高密度负荷([-700,-200]HU) {item.high_attenuation_pct:.2f}%"
+            f"平均 {item.mean_hu:.1f} HU | 低衰减区(<-950HU) {item.low_attenuation_pct:.2f}% | "
+            f"高衰减区间([-700,-200]HU) {item.high_attenuation_pct:.2f}% | "
+            f"极高衰减区(>-200HU) {item.very_high_attenuation_pct:.2f}%"
         )
         for item in l.lobes
     ]
+    vessel_lines = [
+        "1. 大血管径线（主肺动脉 / 升主动脉，轴位测量层面 z=" + str(v.slice_z) + "）：",
+        f"  - 主肺动脉（MPA）最大内切径：3D={v.mpa_diameter_3d_mm:.1f} mm（2D截面={v.mpa_diameter_2d_mm:.1f} mm）",
+        f"  - 升主动脉（AAo）最大内切径：3D={v.aao_diameter_3d_mm:.1f} mm（2D截面={v.aao_diameter_2d_mm:.1f} mm）",
+        f"  - PA/Ao 比值：3D={v.pa_ao_ratio_3d:.2f}（2D={v.pa_ao_ratio_2d:.2f}）",
+    ]
+    discrepancy_note = vessel_discrepancy_warning(v)
+    if discrepancy_note is not None:
+        vessel_lines.append(f"  - 注意：{discrepancy_note}")
+
     return "\n".join(
         [
             f"[{record.obs_id}] 3D CT 全分辨率定量测量清单（基于 {record.spacing_mm[0]:.2f}×{record.spacing_mm[1]:.2f}×{record.spacing_mm[2]:.2f} mm 原图）",
-            "1. 大血管径线（主肺动脉 / 升主动脉，轴位测量层面 z=" + str(v.slice_z) + "）：",
-            f"  - 主肺动脉（MPA）最大内切径：3D={v.mpa_diameter_3d_mm:.1f} mm（2D截面={v.mpa_diameter_2d_mm:.1f} mm）",
-            f"  - 升主动脉（AAo）最大内切径：3D={v.aao_diameter_3d_mm:.1f} mm（2D截面={v.aao_diameter_2d_mm:.1f} mm）",
-            f"  - PA/Ao 比值：3D={v.pa_ao_ratio_3d:.2f}（2D={v.pa_ao_ratio_2d:.2f}）",
+            *vessel_lines,
             "2. 五肺叶容积与密度统计：",
             (
                 f"  - 全肺总容积：{l.total_volume_ml:.1f} mL（右肺 {l.right_volume_ml:.1f} mL，"
@@ -111,7 +145,10 @@ def format_quant_for_prompt(record: CTQuantRecord) -> str:
                 f"（占全肺 {l.lower_lobes_ratio_pct:.1f}%）"
             ),
             *lobe_lines,
-            "  - 注：[-700,-200]HU 高密度占比为非特异性高密度负荷，不能单独区分纤维化、磨玻璃影、渗出或坠积效应；肺气肿按 <-950 HU (%LAA-950) 统计。",
+            (
+                "  - 注：密度区间为客观 CT 值分布统计（受吸气程度、扫描层厚、重建核与坠积效应等影响），"
+                "不直接等同于肺气肿、纤维化或实变，具体形态学含义须结合图像判读。"
+            ),
             "3. 胸段食管分段口径（短轴内切径 / 等效圆径）：",
             (
                 f"  - 上中段（胸段上 2/3）：短轴中位数 {e.upper_mid.inscribed_median_mm:.1f} mm，"
@@ -136,8 +173,9 @@ def format_quant_markdown(
     v = record.vessels
     l = record.lung
     e = record.esophagus
+    discrepancy_note = vessel_discrepancy_warning(v)
     lines = [
-        f"- **定量测量来源**：TotalSegmentator 3D 分割 + 原图几何测量（编号 `{record.obs_id}`，体素 `{record.spacing_mm[0]:.2f}×{record.spacing_mm[1]:.2f}×{record.spacing_mm[2]:.2f} mm`）",
+        f"- **定量测量来源**：TotalSegmentator 3D 分割 + 原图几何测量（原生薄层体素 `{record.spacing_mm[0]:.2f}×{record.spacing_mm[1]:.2f}×{record.spacing_mm[2]:.2f} mm`）",
         "",
         "### 1. 大血管径线与胸段食管口径",
         "| 测量项目 | 核心实测值 | 辅助参考 / 层面 |",
@@ -155,34 +193,44 @@ def format_quant_markdown(
             f"最大 **{e.lower_third.inscribed_max_mm:.1f} mm** | P90 {e.lower_third.inscribed_p90_mm:.1f} mm，"
             f"等效圆最大 {e.lower_third.equiv_max_mm:.1f} mm（z={e.lower_third.max_slice_z}） |"
         ),
-        "",
-        "### 2. 五肺叶容积与密度统计",
-        (
-            f"- **全肺总容积**：**{l.total_volume_ml:.1f} mL**（右肺 {l.right_volume_ml:.1f} mL，左肺 {l.left_volume_ml:.1f} mL）；"
-            f"**双下叶合计**：**{l.lower_lobes_volume_ml:.1f} mL**（占全肺 **{l.lower_lobes_ratio_pct:.1f}%**）"
-        ),
-        "",
-        "| 肺叶 | 容积（mL） | 平均 CT 值（HU） | 肺气肿占比（%LAA-950） | 高密度负荷（[-700,-200] HU） |",
-        "| :--- | :---: | :---: | :---: | :---: |",
     ]
+    if discrepancy_note is not None:
+        lines.extend(["", f"> 提示：{discrepancy_note}"])
+    lines.extend(
+        [
+            "",
+            "### 2. 五肺叶容积与密度统计",
+            (
+                f"- **全肺总容积**：**{l.total_volume_ml:.1f} mL**（右肺 {l.right_volume_ml:.1f} mL，左肺 {l.left_volume_ml:.1f} mL）；"
+                f"**双下叶合计**：**{l.lower_lobes_volume_ml:.1f} mL**（占全肺 **{l.lower_lobes_ratio_pct:.1f}%**）"
+            ),
+            "",
+            "| 肺叶 | 容积（mL） | 平均 CT 值（HU） | 低衰减区（<-950 HU） | 高衰减区间（[-700,-200] HU） | 极高衰减区（>-200 HU） |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
     for item in l.lobes:
         lines.append(
             f"| {item.lobe_zh} | {item.volume_ml:.1f} | {item.mean_hu:.1f} | "
-            f"{item.emphysema_pct:.2f}% | {item.high_attenuation_pct:.2f}% |"
+            f"{item.low_attenuation_pct:.2f}% | {item.high_attenuation_pct:.2f}% | "
+            f"{item.very_high_attenuation_pct:.2f}% |"
         )
     lines.append("")
     lines.append(
-        "> 注：高密度负荷为 `[-700, -200] HU` 非特异性密度统计，不单独区分纤维化、磨玻璃影、渗出或坠积效应。"
+        "> 注：上述百分比为客观 CT 密度区间统计，受吸气程度、扫描层厚、重建核与坠积效应等影响，不直接等同于肺气肿、纤维化或实变，具体形态学含义须结合图像判读（参考 Fleischner Society 定量 CT 立场原则）。"
     )
 
     if qc_image_relpaths:
         vessels_rel = qc_image_relpaths.get("vessels")
         esoph_rel = qc_image_relpaths.get("esophagus")
-        if vessels_rel or esoph_rel:
+        lobes_rel = qc_image_relpaths.get("lobes")
+        if vessels_rel or esoph_rel or lobes_rel:
             lines.extend(["", "### 3. 定量测量层面质控核对图"])
             if vessels_rel:
                 lines.append(f"![大血管定量测量质控图]({vessels_rel})")
             if esoph_rel:
                 lines.append(f"![胸段食管定量测量质控图]({esoph_rel})")
+            if lobes_rel:
+                lines.append(f"![五肺叶多平面分割质控图]({lobes_rel})")
 
     return "\n".join(lines)

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
+from pydantic import BaseModel
+from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from configs.llm_config import DEFAULT_APIYI_BASE_URL, load_llm_config
-from llm import create_model
+from llm import close_model, create_model, run_agent_sync
 
 
 def test_create_model_uses_apiyi_credentials_without_openai_env(
@@ -17,13 +23,14 @@ def test_create_model_uses_apiyi_credentials_without_openai_env(
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
-    model, cfg = create_model(role="intake")
+    model, cfg = create_model(role="reporter")
 
     assert cfg.api_key == "sk-apiyi-test"
     assert model.model_name == cfg.model
     assert str(model.client.base_url).rstrip("/") == DEFAULT_APIYI_BASE_URL
     assert model.client.api_key == "sk-apiyi-test"
-    assert model.client.max_retries == cfg.max_retries
+    # HTTP 层重试必须与 Agent 输出校验 retries 解耦
+    assert model.client.max_retries == 0
 
 
 def test_create_model_accepts_explicit_config(
@@ -31,14 +38,15 @@ def test_create_model_accepts_explicit_config(
 ) -> None:
     monkeypatch.setenv("APIYI_API_KEY", "sk-explicit")
     monkeypatch.setenv("APIYI_BASE_URL", "https://custom.apiyi.example/v1")
-    cfg = load_llm_config("intake", model="deepseek-chat", max_retries=1)
+    cfg = load_llm_config("reporter", model="deepseek-chat", max_retries=1)
 
     model, effective = create_model(cfg)
 
     assert effective == cfg
     assert model.model_name == "deepseek-chat"
     assert str(model.client.base_url).rstrip("/") == "https://custom.apiyi.example/v1"
-    assert model.client.max_retries == 1
+    assert model.client.max_retries == 0
+    assert effective.max_retries == 1
 
 
 def test_create_model_requires_config_or_role() -> None:
@@ -52,8 +60,95 @@ def test_create_model_uses_responses_model_for_reasoning_tool_models(
     monkeypatch.setenv("APIYI_API_KEY", "sk-apiyi-test")
     monkeypatch.delenv("APIYI_BASE_URL", raising=False)
 
-    pulmo_model, _ = create_model(role="pulmonology")
-    intake_model, _ = create_model(role="intake")
+    gpt_cfg = load_llm_config("pulmonology", profile="gpt-6.2-sol")
+    qwen_cfg = load_llm_config("pulmonology", profile="qwen4-max")
 
-    assert isinstance(pulmo_model, OpenAIResponsesModel)
-    assert isinstance(intake_model, OpenAIChatModel)
+    gpt_model, _ = create_model(gpt_cfg)
+    qwen_model, _ = create_model(qwen_cfg)
+    reporter_model, _ = create_model(role="reporter")
+
+    assert isinstance(gpt_model, OpenAIResponsesModel)
+    assert isinstance(qwen_model, OpenAIChatModel)
+    assert isinstance(reporter_model, OpenAIChatModel)
+
+
+def test_close_model_closes_openai_client_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("APIYI_API_KEY", "sk-apiyi-test")
+    monkeypatch.delenv("APIYI_BASE_URL", raising=False)
+
+    model, _ = create_model(role="reporter")
+    assert not model.client.is_closed()
+
+    close_model(model)
+    assert model.client.is_closed()
+
+    close_model(model)
+    assert model.client.is_closed()
+
+
+def test_close_model_in_worker_thread_closes_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("APIYI_API_KEY", "sk-apiyi-test")
+    monkeypatch.delenv("APIYI_BASE_URL", raising=False)
+
+    def _worker() -> bool:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            model, _ = create_model(role="reporter")
+            close_model(model)
+            return model.client.is_closed()
+        finally:
+            loop.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(_worker).result() is True
+
+
+def test_close_model_ignores_non_openai_models() -> None:
+    close_model(object())
+
+
+def test_run_agent_sync_streams_progress_and_retries() -> None:
+    class Out(BaseModel):
+        value: int
+
+    attempts = 0
+    logs: list[str] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        nonlocal attempts
+        del messages, info
+        attempts += 1
+        args = '{"value": 0}' if attempts == 1 else '{"value": 7}'
+        yield {0: DeltaToolCall(name="final_result", json_args=args)}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=Out, retries=2)
+
+    @agent.output_validator
+    def _validate(ctx: RunContext[None], out: Out) -> Out:
+        del ctx
+        if out.value == 0:
+            raise ModelRetry("数值不能为零")
+        return out
+
+    res = run_agent_sync(agent, "go", on_progress=logs.append, label="unit")
+    assert res.output.value == 7
+    assert attempts == 2
+    assert any("第 1 步开始流式接收模型输出" in line and line.startswith("[unit] ") for line in logs)
+    assert any("校验重试（第 1/2 次）" in line and "数值不能为零" in line for line in logs)
+
+
+def test_run_agent_sync_falls_back_for_non_streaming_function_model() -> None:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        return ModelResponse(parts=[TextPart("ok")])
+
+    agent = Agent(FunctionModel(respond))
+    res = run_agent_sync(agent, "hi", label="nonstream")
+    assert res.output == "ok"

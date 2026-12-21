@@ -13,12 +13,12 @@ from schemas.mdd_state import (
     ResolvedFalseGap,
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion
-from tests.factories import make_intake
+from tests.factories import make_case_input, make_sample_intake
 
 
 def test_mdd_decision_and_trace_round_trip() -> None:
-    intake = make_intake("03")
-    views = build_case_views(CaseInput(case_id="03", raw_text="test"), intake)
+    record = make_sample_intake("03")
+    views = build_case_views(make_case_input("03"), record)
     op_rad = SpecialistOpinion(case_id="03", specialty="radiology", clinical_summary="NSIP 模式")
     op_pul = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="弥散减低")
     op_rheu = SpecialistOpinion(case_id="03", specialty="rheumatology", clinical_summary="抗合成酶线索")
@@ -34,6 +34,7 @@ def test_mdd_decision_and_trace_round_trip() -> None:
                 priority="primary",
                 support_strength="strong",
                 rationale="抗 EJ 阳性伴雷诺现象及 NSIP 影像模式。",
+                supporting_fact_ids=["CT1"],
                 supporting_specialties=["rheumatology", "radiology"],
                 cited_guidelines=[
                     GuidelineCitation(
@@ -50,10 +51,13 @@ def test_mdd_decision_and_trace_round_trip() -> None:
                 priority="targeted",
                 purpose="明确亚临床肌肉受累",
                 expected_impact="确立 CTD-ILD 分类归属",
+                feasibility_note="评估耐受后进行",
             )
         ],
         resolved_conflicts=[
             ConflictRecord(
+                conflict_id="D1",
+                is_core=True,
                 topic="暴露与风湿线索优先级",
                 involved_specialties=["pulmonology", "rheumatology"],
                 summary="均支持免疫相关性大于外源性暴露",

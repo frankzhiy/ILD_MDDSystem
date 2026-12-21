@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-import json
 from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol, get_args
@@ -15,28 +14,35 @@ from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from agents import load_shared_mental_model
+from agents.radiology_agent.reading_sheet import (
+    backfill_hrct_reading,
+    format_reading_for_prompt,
+)
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRagDeps,
     SpecialistRecheckRunResult,
     SpecialistRunResult,
     align_recheck_result,
+    collect_opinion_fact_ids,
     execute_guideline_search,
     format_targeted_queries,
     infer_population_group,
+    managed_specialist_model,
     resolve_effective_max_steps,
-    resolve_specialist_model,
     validate_guideline_citations,
     validate_recheck_output,
 )
 from configs.ct_quant_config import CTQuantConfig
 from configs.ct_reader_config import CTReaderConfig
 from configs.llm_config import LLMConfig, LLMParams
-from schemas.case_views import ClinicalFact, RadiologyView
+from llm.client import run_agent_sync
+from schemas.case_views import RadiologyView, anonymous_case_id
 from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
+from schemas.radiology_reading import HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion
-from tools.ct_input import DicomSeriesInfo, open_ct_session
-from tools.ct_metadata import format_scan_metadata, record_visual_geometry
+from tools.ct_input import DicomSeriesInfo, open_ct_session, research_series
+from tools.ct_metadata import format_scan_metadata_for_agent, record_visual_geometry
 from tools.ct_quant import CTQuantRecord, format_quant_for_prompt, run_ct_quant
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
@@ -58,14 +64,34 @@ _RADIOLOGY_ALLOWED_DOMAINS: tuple[RadiologyDiseaseDomain, ...] = get_args(
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
 
+CTRegion = Literal[
+    "both lungs", "upper lobes", "lower lobes", "middle lobe", "lingula",
+    "right lung", "left lung", "right upper lobe", "right lower lobe", "left upper lobe",
+    "left lower lobe", "lung bases", "apices", "subpleural lung", "central lung",
+    "airways", "pleura", "mediastinum", "hila", "chest wall", "thorax",
+]
+CTFinding = Literal[
+    "distribution and symmetry", "reticulation", "honeycombing", "traction bronchiectasis",
+    "bronchiolectasis", "architectural distortion", "volume loss", "ground-glass opacity",
+    "consolidation", "nodules", "centrilobular nodules", "mosaic attenuation", "air trapping",
+    "three-density sign", "cysts", "emphysema", "subpleural sparing", "septal thickening",
+    "peribronchovascular abnormalities", "airway abnormalities", "pleural abnormality",
+    "effusion", "calcifications", "lymphadenopathy", "esophageal abnormalities",
+    "vascular abnormalities", "cardiac abnormalities", "extrapulmonary findings",
+    "focal abnormality", "parenchymal abnormalities", "inspiratory quality", "artifacts",
+]
+
+
+def probe_question(region: CTRegion, finding: CTFinding) -> str:
+    """视觉工具只接收由解剖位置与观察目标组成的英文问题。"""
+    return f"Assess {finding} in the {region}. Describe presence, absence, location and any limitations."
+
+
 class CTReaderSession(Protocol):
     """ct_reader 会话契约，供真实 MLX 会话与单测替身共用。"""
 
     @property
     def series_info(self) -> CTSeriesInfo: ...
-
-    @property
-    def observations(self) -> list[CTObservationRecord]: ...
 
     def read_overview(self, *, prompt: str | None = None) -> CTObservationRecord: ...
 
@@ -73,16 +99,18 @@ class CTReaderSession(Protocol):
 
 
 class RadiologyRunResult(SpecialistRunResult):
-    """影像科初评完整产出，含结构化意见、序列元数据、视觉观察、定量清单与检索留痕。"""
+    """影像科初评完整产出，含结构化意见、后置回填表单、序列元数据、视觉观察、定量清单与检索留痕。"""
 
+    reading_record: HRCTReadingRecord | None = None
     series: DicomSeriesInfo | CTSeriesInfo | None = None
     ct_trace: list[CTObservationRecord] = Field(default_factory=list)
     ct_quant: CTQuantRecord | None = None
 
 
 class RadiologyRecheckRunResult(SpecialistRecheckRunResult):
-    """影像科 Pass 2 复核产出，含逐条答复、更新后意见与本轮新增 CT 观察、定量清单及检索留痕。"""
+    """影像科 Pass 2 复核产出，含逐条答复、更新后意见与回填表单及本轮新增 CT 观察、定量清单与检索留痕。"""
 
+    reading_record: HRCTReadingRecord | None = None
     series: DicomSeriesInfo | CTSeriesInfo | None = None
     ct_trace: list[CTObservationRecord] = Field(default_factory=list)
     ct_quant: CTQuantRecord | None = None
@@ -95,11 +123,16 @@ class RadiologyDeps(SpecialistRagDeps):
     ct_session: CTReaderSession | None = None
     ct_trace: list[CTObservationRecord] = field(default_factory=list)
     quant_record: CTQuantRecord | None = None
-    prior_imaging_facts: list[ClinicalFact] = field(default_factory=list)
-    max_ct_probes: int = 3
+    max_ct_probes: int | None = None
     ct_probe_count: int = 0
     on_progress: Callable[[str], None] | None = None
     _ct_lock: Lock = field(default_factory=Lock, repr=False)
+
+
+def _load_pass1_probe_prompts() -> list[str]:
+    """读取 Pass 1 固定顺序的多维度 CT 预读短问清单。"""
+    text = (_PROMPTS_DIR / "ct_pass1_probes.md").read_text(encoding="utf-8")
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
 def _prompt_files(
@@ -135,50 +168,31 @@ def build_system_prompt(
 def _validate_ct_ids(
     referenced_ids: Sequence[str],
     ct_trace: Sequence[CTObservationRecord],
-    prior_imaging_facts: Sequence[ClinicalFact] = (),
     quant_record: CTQuantRecord | None = None,
 ) -> None:
-    """校验所有事实引用仅来自真实产生过的 CT* 观察编号、Q1 定量编号或既往历史影像事实编号。"""
-    valid_ids = {record.obs_id for record in ct_trace} | {
-        fact.fact_id for fact in prior_imaging_facts
-    }
+    """仅接受本次影像实际产生的观察或定量编号。"""
+    valid_ids = {record.obs_id for record in ct_trace}
     if quant_record is not None:
         valid_ids.add(quant_record.obs_id)
     unknown_ids = sorted(set(referenced_ids) - valid_ids)
     if unknown_ids:
         if not valid_ids:
             raise ModelRetry(
-                f"当前未提供任何胸部 CT 影像或既往历史影像记录，不存在可引用的事实编号: {unknown_ids}。"
+                f"当前未提供任何胸部 CT 影像，不存在可引用的事实编号: {unknown_ids}。"
                 "请清空 supporting_fact_ids。"
             )
         raise ModelRetry(
             f"存在未产生过的影像事实编号: {unknown_ids}。"
-            f"仅允许引用真实返回过的 CT 观察编号、定量测量编号或既往历史影像事实编号: {sorted(valid_ids)}。"
+            f"仅允许引用真实返回过的 CT 观察编号或定量测量编号: {sorted(valid_ids)}。"
         )
-
-
-def _opinion_ct_ids(opinion: SpecialistOpinion) -> list[str]:
-    return [
-        fid
-        for item in opinion.reasoning_chain
-        for fid in item.supporting_fact_ids
-    ] + [
-        fid
-        for candidate in opinion.differential_diagnoses
-        for fid in candidate.supporting_fact_ids
-    ]
 
 
 def _validate_ct_citations(
     output: SpecialistOpinion,
     ct_trace: Sequence[CTObservationRecord],
-    prior_imaging_facts: Sequence[ClinicalFact] = (),
     quant_record: CTQuantRecord | None = None,
 ) -> SpecialistOpinion:
-    """校验初评意见所有 supporting_fact_ids 仅引用真实 CT* 观察编号、Q1 定量编号或 I* 既往历史影像编号。"""
-    _validate_ct_ids(
-        _opinion_ct_ids(output), ct_trace, prior_imaging_facts, quant_record
-    )
+    _validate_ct_ids(collect_opinion_fact_ids(output), ct_trace, quant_record)
     return output
 
 
@@ -190,21 +204,19 @@ def _register_radiology_tools(
     if allow_ct_probe:
 
         @agent.tool
-        def inspect_ct(ctx: RunContext[RadiologyDeps], question: str) -> str:
-            """向 3D CT 视觉工具发起聚焦英文客观征象追问以核查细节。
-
-            Args:
-                question: 简短、聚焦的英文客观征象问句（每次聚焦 1 到 2 个明确观察点），禁止带入疾病名称或诱导性结论。
-            """
-            clean_question = question.strip()
-            if not clean_question:
-                raise ModelRetry("追问内容不能为空，请提供聚焦的英文客观影像征象问题。")
+        def inspect_ct(ctx: RunContext[RadiologyDeps], region: CTRegion, finding: CTFinding) -> str:
+            """针对 Pass 1 未充分明确的关键疑点，选择解剖区域和一个客观征象进行聚焦影像复核（避免一次性撒网或重复追问已明确征象）。"""
+            clean_question = probe_question(region, finding)
             assert ctx.deps.ct_session is not None
             with ctx.deps._ct_lock:
-                if ctx.deps.ct_probe_count >= ctx.deps.max_ct_probes:
-                    raise ModelRetry(
-                        "已达到本轮影像追问上限，请基于已有 CT 观察编号完成影像评估。"
-                    )
+                if (
+                    ctx.deps.max_ct_probes is not None
+                    and ctx.deps.ct_probe_count >= ctx.deps.max_ct_probes
+                ):
+                    return "已达到本轮影像追问上限，请基于已有 CT 观察编号完成影像评估。"
+                for existing in ctx.deps.ct_trace:
+                    if existing.prompt == clean_question:
+                        return f"[{existing.obs_id}]\n{existing.text}"
                 if ctx.deps.on_progress is not None:
                     ctx.deps.on_progress(f"影像追问：{clean_question}")
                 record = ctx.deps.ct_session.ask(clean_question)
@@ -248,12 +260,14 @@ def _build_agent(
     model: Model,
     *,
     has_ct: bool,
+    retries: int,
 ) -> Agent[RadiologyDeps, SpecialistOpinion]:
     agent = Agent(
         model=model,
         deps_type=RadiologyDeps,
         output_type=SpecialistOpinion,
         system_prompt=build_system_prompt(has_ct=has_ct, mode="initial"),
+        retries=retries,
     )
     _register_radiology_tools(agent, allow_ct_probe=False)
 
@@ -262,11 +276,12 @@ def _build_agent(
         ctx: RunContext[RadiologyDeps],
         output: SpecialistOpinion,
     ) -> SpecialistOpinion:
+        if not has_ct and output.differential_diagnoses:
+            raise ModelRetry("本次缺图，请留空影像候选结论。")
         validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
         return _validate_ct_citations(
             validated,
             ctx.deps.ct_trace,
-            ctx.deps.prior_imaging_facts,
             ctx.deps.quant_record,
         )
 
@@ -280,12 +295,15 @@ def _build_recheck_agent(
     prior_ct_trace: Sequence[CTObservationRecord],
     prior_retrieval_trace: Sequence[RetrievalResult],
     queries: Sequence[TargetedQuery],
+    retries: int,
 ) -> Agent[RadiologyDeps, SpecialistRecheckResult]:
+    query_by_id = {q.query_id: q for q in queries}
     agent = Agent(
         model=model,
         deps_type=RadiologyDeps,
         output_type=SpecialistRecheckResult,
         system_prompt=build_system_prompt(has_ct=has_ct, mode="recheck"),
+        retries=retries,
     )
     _register_radiology_tools(agent, allow_ct_probe=has_ct)
 
@@ -301,49 +319,30 @@ def _build_recheck_agent(
         )
         all_ct_ids = [
             fid for resp in validated.responses for fid in resp.supporting_fact_ids
-        ] + _opinion_ct_ids(validated.updated_opinion)
+        ] + collect_opinion_fact_ids(validated.updated_opinion)
         _validate_ct_ids(
             all_ct_ids,
             [*prior_ct_trace, *ctx.deps.ct_trace],
-            ctx.deps.prior_imaging_facts,
             ctx.deps.quant_record,
         )
-        if has_ct and ctx.deps.max_ct_probes > 0:
-            new_ct_ids = {rec.obs_id for rec in ctx.deps.ct_trace}
-            direct_non_probe_ids = {
-                fact.fact_id for fact in ctx.deps.prior_imaging_facts
-            }
-            if ctx.deps.quant_record is not None:
-                direct_non_probe_ids.add(ctx.deps.quant_record.obs_id)
-            for resp in validated.responses:
-                if resp.status not in ("confirmed", "excluded"):
-                    continue
-                if not resp.supporting_fact_ids:
-                    raise ModelRetry(
-                        f"核查请求 {resp.query_id} 给出 {resp.status!r} 结论时，"
-                        "必须提供支撑依据编号；若未调用工具核查本次 CT 或受条件限制无法判读，"
-                        "请先调用 inspect_ct 核实或改判为 limited_by_exam / not_recorded。"
-                    )
-                refs = set(resp.supporting_fact_ids)
-                purely_direct = refs.issubset(direct_non_probe_ids)
-                if not purely_direct and not (refs & new_ct_ids):
-                    raise ModelRetry(
-                        f"核查请求 {resp.query_id} 涉及本次胸部 CT 判读并给出 {resp.status!r} 结论，"
-                        "但仅引用了初评旧观察而未调用 inspect_ct 进行 Pass 2 定向看片。"
-                        "请先调用 inspect_ct 核查目标征象并引用本轮新产生的 CT 观察编号；"
-                        "若因扫描条件受限无法判断，请改判为 limited_by_exam。"
-                    )
+        new_ct_ids = {rec.obs_id for rec in ctx.deps.ct_trace}
+        for resp in validated.responses:
+            if resp.status not in ("confirmed", "excluded"):
+                continue
+            refs = set(resp.supporting_fact_ids)
+            if not refs:
+                raise ModelRetry("确认或排除必须提供对应的影像观察编号")
+            query = query_by_id[resp.query_id]
+            if query.quantitative_only:
+                if not ctx.deps.quant_record or refs != {ctx.deps.quant_record.obs_id}:
+                    raise ModelRetry("纯定量核查须引用实际测量编号")
+            elif query.intent == "verify_conflict" and not (refs & new_ct_ids):
+                raise ModelRetry(
+                    f"复核 {resp.query_id} 必须引用本轮新增 CT 观察。无法追问时请说明限制，不能确认或排除。"
+                )
         return validated
 
     return agent
-
-
-def _format_prior_imaging(view: RadiologyView) -> str:
-    """格式化带时间的既往历史影像文字记录（若无可比文字则显式说明）。"""
-    if not view.prior_imaging_facts:
-        return "prior_imaging_facts: 未提供既往历史影像文字记录"
-    payload = [fact.model_dump() for fact in view.prior_imaging_facts]
-    return "prior_imaging_facts:\n" + json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def _format_quant_block(quant_record: CTQuantRecord | None) -> str:
@@ -356,26 +355,23 @@ def _build_user_prompt(
     case_id: str,
     view: RadiologyView,
     series: CTSeriesInfo | None,
-    overview: CTObservationRecord | None,
+    ct_trace: Sequence[CTObservationRecord],
     quant_record: CTQuantRecord | None = None,
 ) -> str:
     anchors_json = view.base_anchors.model_dump_json(indent=2)
-    prior_block = _format_prior_imaging(view)
-    if overview is None:
+    if not ct_trace:
         return (
             f"case_id: {case_id}\n\n"
             f"base_anchors:\n{anchors_json}\n\n"
-            f"{prior_block}\n\n"
             "chest_hrct: 未提供本次胸部 HRCT 影像（hrct_dicom_path 为空）。"
         )
 
-    assert series is not None
+    obs_block = "\n\n".join(f"[{rec.obs_id}]\n{rec.text}" for rec in ct_trace)
     parts = [
         f"case_id: {case_id}",
         f"base_anchors:\n{anchors_json}",
-        prior_block,
-        "scan_metadata:\n" + format_scan_metadata(series, [overview], quant_record),
-        f"ct_observations:\n[{overview.obs_id}]\n{overview.text}",
+        "scan_metadata:\n" + format_scan_metadata_for_agent(series, quant_record),
+        f"ct_observations:\n{obs_block}",
     ]
     quant_block = _format_quant_block(quant_record)
     if quant_block:
@@ -392,89 +388,116 @@ def run_radiology_review(
     retriever: GuidelineRetriever | None = None,
     ct_session: CTReaderSession | None = None,
     ct_config: CTReaderConfig | None = None,
-    use_ct_cache: bool = True,
     quant_record: CTQuantRecord | None = None,
     quant_config: CTQuantConfig | None = None,
-    use_quant_cache: bool = True,
     max_steps: int | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> RadiologyRunResult:
     """执行影像专科独立初评，返回强校验 SpecialistOpinion 及视觉、定量与检索留痕。"""
-    resolved_model, params = resolve_specialist_model("radiology", model, config)
-    effective_max_steps = resolve_effective_max_steps("radiology", params, max_steps)
+    case_id = anonymous_case_id(case_id)
+    with managed_specialist_model("radiology", model, config) as (
+        resolved_model,
+        params,
+    ):
+        effective_max_steps = resolve_effective_max_steps("radiology", params, max_steps)
 
-    has_dicom_path = view.hrct_dicom_path is not None and bool(view.hrct_dicom_path.strip())
-    has_ct = ct_session is not None or has_dicom_path
+        has_dicom_path = view.hrct_dicom_path is not None and bool(view.hrct_dicom_path.strip())
+        has_ct = ct_session is not None or has_dicom_path
 
-    # 先独立跑完 3D 定量分割与几何测量（子进程退出释放显存），再开启 3D 视觉盲读（CT1）
-    active_quant = quant_record
-    if active_quant is None and ct_session is None and has_dicom_path:
-        assert view.hrct_dicom_path is not None
-        if on_progress is not None:
-            on_progress("正在进行 3D CT 定量分割与几何测量（Q1）……")
-        active_quant = run_ct_quant(
-            view.hrct_dicom_path,
-            config=quant_config,
-            use_cache=use_quant_cache,
-        )
-
-    agent = _build_agent(resolved_model, has_ct=has_ct)
-    population_group = infer_population_group(view.base_anchors.age)
-
-    rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-    if has_ct:
-        if ct_session is not None:
-            ct_cm = nullcontext(ct_session)
-        else:
+        # 先独立跑完 3D 定量分割与几何测量（子进程退出释放显存），再开启 3D 视觉盲读（CT1）
+        active_quant = quant_record
+        if active_quant is None and ct_session is None and has_dicom_path:
             assert view.hrct_dicom_path is not None
-            ct_cm = open_ct_session(
-                view.hrct_dicom_path,
-                config=ct_config,
-                use_cache=use_ct_cache,
-            )
-    else:
-        ct_cm = nullcontext(None)
-
-    with rag_cm as active_retriever, ct_cm as active_ct:
-        series_info: CTSeriesInfo | None = None
-        overview: CTObservationRecord | None = None
-        ct_trace: list[CTObservationRecord] = []
-
-        if active_ct is not None:
             if on_progress is not None:
-                on_progress("正在进行基线全胸 CT 视觉观察（CT1）……")
-            series_info = active_ct.series_info
-            prompt = (_PROMPTS_DIR / "ct_overview.md").read_text(encoding="utf-8").strip()
-            overview = active_ct.read_overview(prompt=prompt)
-            if isinstance(active_ct, CTReadSession):
-                overview = record_visual_geometry(overview)
-            ct_trace.append(overview)
+                on_progress("正在进行 3D CT 定量分割与几何测量（Q1）……")
+            active_quant = run_ct_quant(
+                view.hrct_dicom_path,
+                config=quant_config,
+            )
 
-        deps = RadiologyDeps(
-            retriever=active_retriever,
-            population_group=population_group,
-            ct_trace=ct_trace,
-            quant_record=active_quant,
-            prior_imaging_facts=list(view.prior_imaging_facts),
-            on_progress=on_progress,
+        agent = _build_agent(
+            resolved_model,
+            has_ct=has_ct,
+            retries=params.max_retries,
         )
-        user_prompt = _build_user_prompt(
-            case_id, view, series_info, overview, active_quant
-        )
-        if on_progress is not None:
-            on_progress("影像科正在融合观察结果、定量测量与指南标准……")
-        run_result = agent.run_sync(
-            user_prompt,
-            deps=deps,
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=effective_max_steps),
-        )
+        population_group = infer_population_group(view.base_anchors.age)
 
-    opinion = run_result.output.model_copy(
-        update={"case_id": case_id, "specialty": "radiology"}
-    )
+        rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+        if has_ct:
+            if ct_session is not None:
+                ct_cm = nullcontext(ct_session)
+            else:
+                assert view.hrct_dicom_path is not None
+                ct_cm = open_ct_session(
+                    view.hrct_dicom_path,
+                    config=ct_config,
+                )
+        else:
+            ct_cm = nullcontext(None)
+
+        with rag_cm as active_retriever, ct_cm as active_ct:
+            series_info: CTSeriesInfo | None = None
+            ct_trace: list[CTObservationRecord] = []
+
+            if active_ct is not None:
+                if on_progress is not None:
+                    on_progress("正在进行基线全胸 CT 视觉观察（CT1）……")
+                series_info = research_series(active_ct.series_info)
+                prompt = (_PROMPTS_DIR / "ct_overview.md").read_text(encoding="utf-8").strip()
+                overview = active_ct.read_overview(prompt=prompt)
+                if isinstance(active_ct, CTReadSession):
+                    overview = record_visual_geometry(overview)
+                ct_trace.append(overview)
+                pass1_probes = _load_pass1_probe_prompts()
+                for idx, probe_prompt in enumerate(pass1_probes, start=1):
+                    if on_progress is not None:
+                        on_progress(f"正在进行基线 CT 多维度预读（{idx}/{len(pass1_probes)}）……")
+                    ct_trace.append(active_ct.ask(probe_prompt))
+
+            deps = RadiologyDeps(
+                retriever=active_retriever,
+                population_group=population_group,
+                ct_trace=ct_trace,
+                quant_record=active_quant,
+                on_progress=on_progress,
+            )
+            user_prompt = _build_user_prompt(
+                case_id, view, series_info, ct_trace, active_quant
+            )
+            if on_progress is not None:
+                on_progress("影像科正在融合观察结果、定量测量与指南标准……")
+            run_result = run_agent_sync(
+                agent,
+                user_prompt,
+                deps=deps,
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=effective_max_steps),
+                on_progress=on_progress,
+                label="radiology",
+            )
+
+        opinion = run_result.output.model_copy(
+            update={"case_id": case_id, "specialty": "radiology"}
+        )
+        reading_record: HRCTReadingRecord | None = None
+        if deps.ct_trace:
+            if on_progress is not None:
+                on_progress("正在回填医生审阅结构化阅片表单……")
+            reading_record = backfill_hrct_reading(
+                case_id=case_id,
+                view=view,
+                series=series_info,
+                ct_trace=deps.ct_trace,
+                quant_record=active_quant,
+                opinion=opinion,
+                model=resolved_model,
+                params=params,
+                on_progress=on_progress,
+            )
+
     return RadiologyRunResult(
         opinion=opinion,
+        reading_record=reading_record,
         series=series_info,
         ct_trace=list(deps.ct_trace),
         ct_quant=active_quant,
@@ -490,21 +513,24 @@ def _build_recheck_user_prompt(
     prior_opinion: SpecialistOpinion,
     queries: Sequence[TargetedQuery],
     quant_record: CTQuantRecord | None = None,
+    prior_reading: HRCTReadingRecord | None = None,
 ) -> str:
     anchors_json = view.base_anchors.model_dump_json(indent=2)
-    scan_block = "scan_metadata:\n" + format_scan_metadata(series, prior_ct_trace, quant_record)
+    scan_block = "scan_metadata:\n" + format_scan_metadata_for_agent(series, quant_record)
     obs_block = "\n\n".join(f"[{rec.obs_id}]\n{rec.text}" for rec in prior_ct_trace)
-    prior_block = _format_prior_imaging(view)
     parts = [
         f"case_id: {case_id}",
         f"base_anchors:\n{anchors_json}",
-        prior_block,
         scan_block,
         f"prior_ct_observations:\n{obs_block}",
     ]
     quant_block = _format_quant_block(quant_record)
     if quant_block:
         parts.append(quant_block)
+    if prior_reading is not None:
+        parts.append(
+            f"prior_hrct_reading_record:\n{format_reading_for_prompt(prior_reading)}"
+        )
     parts.extend(
         [
             f"prior_radiology_opinion:\n{prior_opinion.model_dump_json(indent=2)}",
@@ -521,6 +547,7 @@ def run_radiology_recheck(
     prior_opinion: SpecialistOpinion,
     prior_ct_trace: Sequence[CTObservationRecord],
     queries: Sequence[TargetedQuery],
+    prior_reading: HRCTReadingRecord | None = None,
     prior_retrieval_trace: Sequence[RetrievalResult] = (),
     series: CTSeriesInfo | None = None,
     quant_record: CTQuantRecord | None = None,
@@ -529,68 +556,98 @@ def run_radiology_recheck(
     retriever: GuidelineRetriever | None = None,
     ct_session: CTReaderSession | None = None,
     max_steps: int | None = None,
-    max_ct_probes: int = 3,
+    max_ct_probes: int | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> RadiologyRecheckRunResult:
-    """执行影像专科 Pass 2 定向复核，复用现有 CT 会话与定量测量结果并更新影像评估意见。"""
+    """执行影像专科 Pass 2 定向复核，复用现有 CT 会话与定量测量结果并更新影像评估意见与后置表单。"""
     if not queries:
         raise ValueError("queries 不能为空")
-    if max_ct_probes < 0:
+    if max_ct_probes is not None and max_ct_probes < 0:
         raise ValueError("max_ct_probes 不能为负数")
     if ct_session is None and not prior_ct_trace:
-        raise ValueError("影像 Pass 2 复核需要有效 CT 会话或既往 CT 观察记录")
+        raise ValueError("影像 Pass 2 复核需要有效 CT 会话或本次初评 CT 观察记录")
 
-    resolved_model, params = resolve_specialist_model("radiology", model, config)
-    effective_max_steps = resolve_effective_max_steps("radiology", params, max_steps)
-
-    has_ct = ct_session is not None
-    effective_series = series or (ct_session.series_info if ct_session is not None else None)
-    agent = _build_recheck_agent(
+    case_id = anonymous_case_id(case_id)
+    with managed_specialist_model("radiology", model, config) as (
         resolved_model,
-        has_ct=has_ct,
-        prior_ct_trace=prior_ct_trace,
-        prior_retrieval_trace=prior_retrieval_trace,
-        queries=queries,
-    )
-    population_group = infer_population_group(view.base_anchors.age)
-    rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+        params,
+    ):
+        effective_max_steps = resolve_effective_max_steps("radiology", params, max_steps)
 
-    with rag_cm as active_retriever:
-        deps = RadiologyDeps(
-            retriever=active_retriever,
-            population_group=population_group,
-            ct_session=ct_session,
-            ct_trace=[],
-            quant_record=quant_record,
-            prior_imaging_facts=list(view.prior_imaging_facts),
-            max_ct_probes=max_ct_probes,
-            on_progress=on_progress,
+        has_ct = ct_session is not None
+        effective_series = series or (ct_session.series_info if ct_session is not None else None)
+        if effective_series:
+            effective_series = research_series(effective_series)
+        agent = _build_recheck_agent(
+            resolved_model,
+            has_ct=has_ct and (max_ct_probes is None or max_ct_probes > 0),
+            prior_ct_trace=prior_ct_trace,
+            prior_retrieval_trace=prior_retrieval_trace,
+            queries=queries,
+            retries=params.max_retries,
         )
-        user_prompt = _build_recheck_user_prompt(
-            case_id,
-            view,
-            effective_series,
-            prior_ct_trace,
-            prior_opinion,
-            queries,
-            quant_record=quant_record,
-        )
-        if on_progress is not None:
-            on_progress("影像科正在开展 Pass 2 定向核查……")
-        run_result = agent.run_sync(
-            user_prompt,
-            deps=deps,
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=effective_max_steps),
-        )
+        population_group = infer_population_group(view.base_anchors.age)
+        rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
 
-    aligned = align_recheck_result(
-        run_result.output,
-        case_id=case_id,
-        specialty="radiology",
-    )
+        with rag_cm as active_retriever:
+            deps = RadiologyDeps(
+                retriever=active_retriever,
+                population_group=population_group,
+                ct_session=ct_session,
+                ct_trace=[],
+                quant_record=quant_record,
+                max_ct_probes=max_ct_probes,
+                on_progress=on_progress,
+            )
+            user_prompt = _build_recheck_user_prompt(
+                case_id,
+                view,
+                effective_series,
+                prior_ct_trace,
+                prior_opinion,
+                queries,
+                quant_record=quant_record,
+                prior_reading=prior_reading,
+            )
+            if on_progress is not None:
+                on_progress("影像科正在开展 Pass 2 定向核查……")
+            run_result = run_agent_sync(
+                agent,
+                user_prompt,
+                deps=deps,
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=effective_max_steps),
+                on_progress=on_progress,
+                label="radiology:recheck",
+            )
+
+        aligned = align_recheck_result(
+            run_result.output,
+            case_id=case_id,
+            specialty="radiology",
+        )
+        reading_record = prior_reading
+        if has_ct:
+            if on_progress is not None:
+                on_progress("正在同步更新医生审阅结构化阅片表单……")
+            reading_record = backfill_hrct_reading(
+                case_id=case_id,
+                view=view,
+                series=effective_series,
+                ct_trace=[*prior_ct_trace, *deps.ct_trace],
+                quant_record=quant_record,
+                opinion=aligned.updated_opinion,
+                model=resolved_model,
+                params=params,
+                prior_reading=prior_reading,
+                recheck_queries=queries,
+                recheck_responses=aligned.responses,
+                on_progress=on_progress,
+            )
+
     return RadiologyRecheckRunResult(
         result=aligned,
+        reading_record=reading_record,
         series=effective_series,
         ct_trace=list(deps.ct_trace),
         ct_quant=quant_record,

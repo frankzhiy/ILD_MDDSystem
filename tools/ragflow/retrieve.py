@@ -60,6 +60,17 @@ EvidenceLevel = Literal[
 DIAGNOSTIC_CLINICAL_STAGES: frozenset[str] = frozenset(
     {"筛查与基线评估", "检查与判读", "诊断与鉴别", "不限/横断"}
 )
+ALL_CLINICAL_STAGES: frozenset[str] = frozenset(
+    {
+        "筛查与基线评估",
+        "检查与判读",
+        "诊断与鉴别",
+        "治疗与干预",
+        "监测与随访",
+        "支持照护与转诊",
+        "不限/横断",
+    }
+)
 
 
 def parse_pipe_values(raw: str) -> tuple[str, ...]:
@@ -116,18 +127,27 @@ class DocumentMeta(BaseModel):
 
 
 class RetrievalFilter(BaseModel):
-    """受控元数据检索条件（仅开放诊断相关安全子集）。"""
+    """受控元数据检索条件（默认锁定诊断相关阶段；主持人终判可显式放开治疗与监护阶段）。"""
 
     model_config = ConfigDict(extra="forbid")
 
     disease_domains: list[DiseaseDomain] | None = None
     special_scenarios: list[SpecialScenario] | None = None
-    clinical_stages: list[DiagnosticClinicalStage] | None = None
+    clinical_stages: list[ClinicalStage] | None = None
+    allow_treatment_stages: bool = False
     population_group: PopulationGroup = "adult"
     allowed_domains: list[DiseaseDomain] | None = None
 
     @model_validator(mode="after")
-    def _validate_allowed_domains(self) -> RetrievalFilter:
+    def _validate_guards(self) -> RetrievalFilter:
+        if not self.allow_treatment_stages and self.clinical_stages:
+            disallowed_stages = [
+                s for s in self.clinical_stages if s not in DIAGNOSTIC_CLINICAL_STAGES
+            ]
+            if disallowed_stages:
+                raise ValueError(
+                    f"未开放治疗阶段检索时，clinical_stages 不能包含: {disallowed_stages}"
+                )
         if self.allowed_domains is not None:
             if not self.allowed_domains:
                 raise ValueError("allowed_domains 不能为空列表")
@@ -187,11 +207,10 @@ class RetrievalResult(BaseModel):
 
 
 def _matches_hard_guards(doc: DocumentMeta, filt: RetrievalFilter) -> bool:
-    """恒定生效的三条硬护栏：防 Stage 4 纯治疗文献 + R12 儿科人群隔离 + 专科可见池。"""
-    has_diagnostic_stage = any(
-        stage in DIAGNOSTIC_CLINICAL_STAGES for stage in doc.clinical_stages
-    )
-    if not has_diagnostic_stage:
+    """分级护栏：默认拦截纯治疗文献；放开治疗阶段后仍执行人群隔离与专科可见池护栏。"""
+    allowed_stages = ALL_CLINICAL_STAGES if filt.allow_treatment_stages else DIAGNOSTIC_CLINICAL_STAGES
+    has_allowed_stage = any(stage in allowed_stages for stage in doc.clinical_stages)
+    if not has_allowed_stage:
         return False
 
     if filt.population_group == "adult":
@@ -358,6 +377,7 @@ class RagFlowRetriever:
             raise RuntimeError(f"Malformed retrieval payload from RAGFlow: {payload!r}")
 
         chunks: list[RetrievedChunk] = []
+        requested = set(doc_ids)
         for raw in raw_chunks:
             if not isinstance(raw, dict):
                 raise RuntimeError(f"Unexpected chunk entry in RAGFlow response: {raw!r}")
@@ -369,6 +389,8 @@ class RagFlowRetriever:
                 raise RuntimeError(f"RAGFlow chunk missing id: {raw!r}")
             if not isinstance(document_id, str) or document_id not in catalog_by_id:
                 raise RuntimeError(f"RAGFlow chunk {chunk_id} references unknown document_id {document_id!r}")
+            if document_id not in requested:
+                raise RuntimeError(f"RAGFlow 返回本次筛选范围外的文献: {document_id!r}")
             if not isinstance(content, str):
                 raise RuntimeError(f"RAGFlow chunk {chunk_id} missing content")
             if similarity is None:

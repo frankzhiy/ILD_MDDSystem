@@ -23,9 +23,11 @@ from agents.radiology_agent import (
     run_radiology_recheck,
     run_radiology_review,
 )
+from agents.radiology_agent.reading_sheet import finalize_reading_record
 from configs.llm_config import LLMParams
-from schemas.case_views import BaseAnchors, ClinicalFact, RadiologyView
+from schemas.case_views import BaseAnchors, RadiologyView, anonymous_case_id
 from schemas.mdd_state import TargetedQuery
+from schemas.radiology_reading import HRCTReadingAssessment
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_quant import (
     CTQuantRecord,
@@ -223,6 +225,163 @@ def _opinion_payload(
     }
 
 
+def _reading_payload(*, fact_ids: list[str] | None = None) -> dict[str, Any]:
+    refs = ["CT1"] if fact_ids is None else fact_ids
+    return {
+        "inspiratory_quality": "good",
+        "inspiratory_quality_note": "",
+        "distribution": {
+            "craniocaudal": "lower_predominant",
+            "craniocaudal_other": None,
+            "symmetry": "symmetric",
+            "axial": "subpleural_predominant",
+            "axial_other": None,
+            "subpleural_sparing": "no",
+            "supporting_fact_ids": refs,
+        },
+        "fibrosis": {
+            "reticulation": {
+                "status": "present",
+                "reticulation_type": "coarse",
+                "distribution": ["subpleural"],
+                "supporting_fact_ids": refs,
+            },
+            "traction_bronchiectasis": {
+                "status": "present",
+                "severity": "moderate",
+                "distribution": ["peripheral"],
+                "supporting_fact_ids": refs,
+            },
+            "honeycombing": {
+                "status": "absent",
+                "morphology": None,
+                "wall": None,
+                "distribution": [],
+                "size": None,
+                "supporting_fact_ids": refs,
+            },
+            "architectural_distortion": {
+                "status": "not_reported",
+                "manifestations": [],
+                "severity": None,
+                "supporting_fact_ids": [],
+            },
+            "lobar_volume_loss": {
+                "status": "absent",
+                "laterality": None,
+                "supporting_fact_ids": refs,
+            },
+        },
+        "infiltrative_active": {
+            "ggo": {
+                "status": "absent",
+                "density": None,
+                "margin": None,
+                "distribution": [],
+                "with_fine_reticulation": None,
+                "supporting_fact_ids": refs,
+            },
+            "consolidation": {
+                "status": "absent",
+                "morphology": [],
+                "distribution": [],
+                "air_bronchogram": None,
+                "supporting_fact_ids": refs,
+            },
+            "nodules": {
+                "status": "absent",
+                "distribution": [],
+                "morphology": [],
+                "supporting_fact_ids": refs,
+            },
+        },
+        "small_airway": {
+            "mosaic_attenuation": {
+                "status": "not_reported",
+                "mosaic_type": None,
+                "distribution": [],
+                "supporting_fact_ids": [],
+            },
+            "air_trapping": {
+                "status": "unassessable",
+                "expiratory_confirmed": None,
+                "severity": None,
+                "unassessable_reason": "未提供呼气相序列，无法直接确认空气潴留。",
+                "supporting_fact_ids": [],
+            },
+            "three_density_sign": {
+                "status": "not_reported",
+                "supporting_fact_ids": [],
+            },
+        },
+        "cystic_emphysema": {
+            "cysts": {
+                "status": "absent",
+                "shape": None,
+                "wall": None,
+                "distribution": [],
+                "size": None,
+                "supporting_fact_ids": refs,
+            },
+            "emphysema_bullae": {
+                "status": "absent",
+                "emphysema_types": [],
+                "distribution": [],
+                "supporting_fact_ids": refs,
+            },
+        },
+        "other_findings": {
+            "lymphadenopathy": {
+                "status": "not_reported",
+                "locations": [],
+                "supporting_fact_ids": [],
+            },
+            "pleural_effusion": {
+                "status": "absent",
+                "amount": None,
+                "supporting_fact_ids": refs,
+            },
+            "pleural_thickening": {
+                "status": "absent",
+                "extent": None,
+                "supporting_fact_ids": refs,
+            },
+            "pleural_calcification": {
+                "status": "absent",
+                "supporting_fact_ids": refs,
+            },
+            "pulmonary_artery": {
+                "mpa_enlarged": "unassessable",
+                "mpa_measured_note": None,
+                "pa_ao_ratio_enlarged": "unassessable",
+                "pa_ao_measured_note": None,
+                "unassessable_reason": "待定量测量或纵隔窗核实大血管径线。",
+                "supporting_fact_ids": [],
+            },
+            "esophagus": {
+                "status": "not_reported",
+                "note": None,
+                "supporting_fact_ids": [],
+            },
+        },
+        "pattern_synthesis": {
+            "primary_pattern": "可能UIP型",
+            "primary_mixed_components": [],
+            "primary_differentials": ["特发性肺纤维化", "CTD-ILD"],
+            "secondary_pattern": None,
+            "secondary_mixed_components": [],
+            "secondary_differentials": [],
+            "summary_rationale": "双下肺胸膜下网格伴牵拉性支扩，未见明确蜂窝。",
+            "supporting_fact_ids": refs,
+        },
+    }
+
+
+def _is_backfill_schema(info: AgentInfo) -> bool:
+    final_tool = next(t for t in info.output_tools if t.name == "final_result")
+    return "pattern_synthesis" in str(final_tool.parameters_json_schema)
+
+
 def _collect_user_prompt(messages: list[ModelMessage]) -> str:
     parts: list[str] = []
     for msg in messages:
@@ -252,6 +411,10 @@ def test_tool_schema_allows_all_eleven_domains_without_initial_ct_probes() -> No
     seen_tools: dict[str, dict[str, Any]] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload())]
+            )
         for tool in info.function_tools:
             seen_tools[tool.name] = tool.parameters_json_schema
         return ModelResponse(
@@ -274,6 +437,8 @@ def test_tool_schema_allows_all_eleven_domains_without_initial_ct_probes() -> No
         ct_session=ct_session,
     )
     assert isinstance(result.opinion, SpecialistOpinion)
+    assert result.reading_record is not None
+    assert result.reading_record.pattern_synthesis.primary_pattern == "可能UIP型"
     assert "inspect_ct" not in seen_tools
     assert "search_guidelines" in seen_tools
 
@@ -302,6 +467,10 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal step
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload())]
+            )
         captured_prompts.append(_collect_user_prompt(messages))
         step += 1
         if step == 1:
@@ -341,28 +510,46 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
         ct_session=ct_session,
     )
 
-    assert run_result.opinion.case_id == "case_03"
+    assert run_result.opinion.case_id == anonymous_case_id("case_03")
     assert run_result.opinion.specialty == "radiology"
-    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1"]
-    assert ct_session.asked_questions == []
-    assert len(ct_session.observations) == 1
+    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2", "CT3", "CT4", "CT5"]
+    assert len(ct_session.asked_questions) == 4
+    assert len(ct_session.observations) == 5
     assert len(run_result.retrieval_trace) == 1
     assert retriever.calls[0][1] is not None
     assert retriever.calls[0][1].population_group == "pediatric"
     assert infer_population_group("12岁") == "pediatric"
 
-    # Blind-read check: patient_name and local path must never leak into user_prompt
+    # Blind-read check: patient_name, local path, and ML resampling geometry must never leak into brain prompt
     prompt_text = captured_prompts[0]
     assert "HIDDEN_PATIENT_NAME" not in prompt_text
     assert "/secret/path/patient_dir" not in prompt_text
-    assert "[CT1]" in prompt_text
+    assert "重采样" not in prompt_text
+    assert "192×192×192" not in prompt_text
+    for obs_id in ("[CT1]", "[CT2]", "[CT3]", "[CT4]", "[CT5]"):
+        assert obs_id in prompt_text
 
 
 def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
     attempts = 0
+    backfill_attempts = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
+        nonlocal attempts, backfill_attempts
+        if _is_backfill_schema(info):
+            backfill_attempts += 1
+            if backfill_attempts == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args=_reading_payload(fact_ids=["CT88"]),
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload())]
+            )
         attempts += 1
         if attempts == 1:
             # Fabricated CT99 and fabricated chunk_id
@@ -394,7 +581,9 @@ def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
         ct_session=ct_session,
     )
     assert attempts == 2
+    assert backfill_attempts == 2
     assert result.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1"]
+    assert result.reading_record is not None
 
 
 def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
@@ -444,6 +633,7 @@ def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
     assert "search_guidelines" in seen_tools
     assert result.ct_trace == []
     assert result.series is None
+    assert result.reading_record is None
     assert result.opinion.differential_diagnoses == []
     assert result.opinion.specialty == "radiology"
 
@@ -487,10 +677,18 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
     prior_opinion = SpecialistOpinion.model_validate(
         _opinion_payload(case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1"])
     )
+    prior_reading = finalize_reading_record(
+        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1"])),
+        case_id="case_03",
+        view=RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
+        series=ct_session.series_info,
+        quant_record=None,
+    )
     queries = [
         TargetedQuery(
             query_id="Q1",
             target_specialty="radiology",
+            intent="verify_conflict",
             question="请核查上叶是否存在马赛克衰减或小叶中心结节。",
             objective_context="呼吸科提示存在吸气相与呼气相通气不均疑点。",
             source_specialties=["pulmonology"],
@@ -502,6 +700,10 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts, probe_limit_seen
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1", "CT2"]))]
+            )
         attempts += 1
         probe_limit_seen = any(
             isinstance(part, ToolReturnPart) and "已达到本轮影像追问上限" in str(part.content)
@@ -513,7 +715,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
                 parts=[
                     ToolCallPart(
                         tool_name="inspect_ct",
-                        args={"question": "Check upper lobes for mosaic attenuation or centrilobular nodules."},
+                        args={"region": "upper lobes", "finding": "centrilobular nodules"},
                     )
                 ]
             )
@@ -559,6 +761,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
         "case_03",
         RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
         prior_opinion=prior_opinion,
+        prior_reading=prior_reading,
         prior_ct_trace=prior_ct,
         queries=queries,
         prior_retrieval_trace=prior_retrieval,
@@ -574,8 +777,9 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
     assert len(ct_session.asked_questions) == 1
     assert len(recheck_res.ct_trace) == 1
     assert recheck_res.ct_trace[0].obs_id == "CT2"
+    assert recheck_res.reading_record is not None
     assert recheck_res.result.responses[0].target_specialty == "radiology"
-    assert recheck_res.result.updated_opinion.case_id == "case_03"
+    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_03")
     assert recheck_res.result.updated_opinion.specialty == "radiology"
 
     with pytest.raises(ValueError, match="有效 CT 会话"):
@@ -591,204 +795,43 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
         )
 
 
-def test_prior_imaging_facts_blind_read_order_prompt_injection_and_id_validation() -> None:
-    prior_fact = ClinicalFact(
-        fact_id="I1",
-        content="2023-05 外院胸部CT：双下肺胸膜下网格影，未见磨玻璃影",
-        polarity="positive",
-        source_quote="2023-05 外院胸部CT示双下肺胸膜下网格影，未见磨玻璃影",
-    )
+def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() -> None:
     view = RadiologyView(
         base_anchors=BaseAnchors(age="67岁", sex="男"),
         hrct_dicom_path="/fake",
-        prior_imaging_facts=[prior_fact],
-    )
-
-    overview_prompt = (
-        Path(__file__).resolve().parents[1] / "agents" / "radiology_agent" / "prompts" / "ct_overview.md"
-    ).read_text(encoding="utf-8").strip()
-    overview_calls: list[str | None] = []
-
-    class _TrackingCTSession(_StubCTSession):
-        def read_overview(self, *, prompt: str | None = None) -> CTObservationRecord:
-            overview_calls.append(prompt)
-            return super().read_overview(prompt=prompt)
-
-    ct_session = _TrackingCTSession()
-    captured_prompts: list[str] = []
-    attempts = 0
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
-        attempts += 1
-        captured_prompts.append(_collect_user_prompt(messages))
-        if attempts == 1:
-            # 确认调用 agent 时已完成盲看 CT1，再尝试引用伪造编号 I99 触发 ModelRetry
-            assert overview_calls == [overview_prompt]
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args=_opinion_payload(fact_ids=["CT1", "I99"], include_citation=False),
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_opinion_payload(fact_ids=["CT1", "I1"], include_citation=False),
-                )
-            ]
-        )
-
-    retriever = _StubRetriever(_make_retrieval_result())
-    pass1 = run_radiology_review(
-        "case_03",
-        view,
-        model=FunctionModel(respond),
-        config=LLMParams(max_steps=6),
-        retriever=retriever,
-        ct_session=ct_session,
-    )
-
-    assert attempts == 2
-    assert overview_calls == [overview_prompt]
-    assert "I1" in captured_prompts[0]
-    assert "2023-05 外院胸部CT" in captured_prompts[0]
-    assert pass1.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1", "I1"]
-
-    # Pass 2 同样注入 prior_imaging_facts，且允许 responses 与 updated_opinion 引用真实 I1
-    recheck_prompts: list[str] = []
-    recheck_attempts = 0
-    queries = [
-        TargetedQuery(
-            query_id="Q1",
-            target_specialty="radiology",
-            question="请结合既往记录核对本次是否出现网格外磨玻璃影。",
-            objective_context="呼吸科提示患者有2023-05外院CT基线记录。",
-            source_specialties=["pulmonology"],
-        )
-    ]
-
-    def respond_recheck(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal recheck_attempts
-        recheck_attempts += 1
-        recheck_prompts.append(_collect_user_prompt(messages))
-        has_probe = any(
-            isinstance(part, ToolReturnPart)
-            and "[CT" in str(part.content)
-            for msg in messages
-            for part in getattr(msg, "parts", [])
-        )
-        if recheck_attempts == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="inspect_ct",
-                        args={"question": "Any new ground-glass opacity beyond fibrotic areas?"},
-                    )
-                ]
-            )
-        if recheck_attempts == 2:
-            assert has_probe
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "responses": [
-                                {
-                                    "query_id": "Q1",
-                                    "target_specialty": "radiology",
-                                    "status": "confirmed",
-                                    "answer": "对比 I99 无效测试。",
-                                    "supporting_fact_ids": ["I99"],
-                                    "cited_chunk_ids": [],
-                                }
-                            ],
-                            "updated_opinion": _opinion_payload(
-                                case_id="case_03", fact_ids=["CT1", "I1"], include_citation=False
-                            ),
-                        },
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args={
-                        "responses": [
-                            {
-                                "query_id": "Q1",
-                                "target_specialty": "radiology",
-                                "status": "confirmed",
-                                "answer": "结合 2023-05 记录（I1）与本次 Pass 2 复核 CT2，新增磨玻璃影线索需进一步随访。",
-                                "supporting_fact_ids": ["CT2", "I1"],
-                                "cited_chunk_ids": [],
-                            }
-                        ],
-                        "updated_opinion": _opinion_payload(
-                            case_id="case_03", fact_ids=["CT1", "CT2", "I1"], include_citation=False
-                        ),
-                    },
-                )
-            ]
-        )
-
-    recheck_res = run_radiology_recheck(
-        "case_03",
-        view,
-        prior_opinion=pass1.opinion,
-        prior_ct_trace=pass1.ct_trace,
-        queries=queries,
-        prior_retrieval_trace=pass1.retrieval_trace,
-        model=FunctionModel(respond_recheck),
-        config=LLMParams(max_steps=6),
-        retriever=retriever,
-        ct_session=ct_session,
-    )
-
-    assert recheck_attempts == 3
-    assert "I1" in recheck_prompts[0]
-    assert "2023-05 外院胸部CT" in recheck_prompts[0]
-    assert recheck_res.result.responses[0].supporting_fact_ids == ["CT2", "I1"]
-    assert recheck_res.result.updated_opinion.reasoning_chain[0].supporting_fact_ids == ["CT1", "CT2", "I1"]
-
-
-def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_prior_or_limited() -> None:
-    prior_fact = ClinicalFact(
-        fact_id="I1",
-        content="2023-05 外院胸部CT：双侧胸膜斑",
-        polarity="positive",
-        source_quote="2023-05 外院胸部CT见胸膜斑",
-    )
-    view = RadiologyView(
-        base_anchors=BaseAnchors(age="67岁", sex="男"),
-        hrct_dicom_path="/fake",
-        prior_imaging_facts=[prior_fact],
     )
     ct_session = _StubCTSession(probe_texts=["Centrilobular nodules absent in upper lobes."])
     prior_ct = [ct_session.read_overview()]
     prior_opinion = SpecialistOpinion.model_validate(
         _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
     )
+    prior_reading = finalize_reading_record(
+        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1"])),
+        case_id="case_03",
+        view=view,
+        series=ct_session.series_info,
+        quant_record=None,
+    )
     retriever = _StubRetriever(_make_retrieval_result("chk-rad-01"))
 
-    # 1) 仅引用 CT1 给出 confirmed → 被拦截，必须调 inspect_ct 后引用 CT2 才放行
+    # 1) verify_conflict 仅引用 CT1 给出 confirmed → 被拦截，必须调 inspect_ct 后引用 CT2 才放行
     attempts = 0
-    q_ct = [
+    q_conflict = [
         TargetedQuery(
             query_id="Q1",
             target_specialty="radiology",
+            intent="verify_conflict",
             question="请核查上叶是否存在小叶中心结节。",
             source_specialties=["pulmonology"],
         )
     ]
 
-    def respond_ct(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def respond_conflict(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1", "CT2"]))]
+            )
         attempts += 1
         if attempts == 1:
             return ModelResponse(
@@ -818,7 +861,7 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
                 parts=[
                     ToolCallPart(
                         tool_name="inspect_ct",
-                        args={"question": "Any centrilobular nodules in upper lobes?"},
+                        args={"region": "upper lobes", "finding": "centrilobular nodules"},
                     )
                 ]
             )
@@ -849,9 +892,10 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
         "case_03",
         view,
         prior_opinion=prior_opinion,
+        prior_reading=prior_reading,
         prior_ct_trace=prior_ct,
-        queries=q_ct,
-        model=FunctionModel(respond_ct),
+        queries=q_conflict,
+        model=FunctionModel(respond_conflict),
         config=LLMParams(max_steps=6),
         retriever=retriever,
         ct_session=ct_session,
@@ -859,23 +903,38 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
     assert attempts == 3
     assert [r.obs_id for r in res_ct.ct_trace] == ["CT2"]
 
-    # 2) 纯核对既往历史影像 I1 或返回 limited_by_exam，不强制调 inspect_ct
-    q_prior_and_limit = [
+    # 2) consult 常规咨询可凭内部结构化阅片记录中的 CT1 直接作答，或回 limited_by_exam，不强制调 inspect_ct
+    consult_prompts: list[str] = []
+    q_consult = [
         TargetedQuery(
             query_id="Q1",
             target_specialty="radiology",
-            question="请核对既往影像是否记录过胸膜斑。",
+            intent="consult",
+            question="初评记录中是否存在胸膜增厚或胸腔积液？",
             source_specialties=["pulmonology"],
         ),
         TargetedQuery(
             query_id="Q2",
             target_specialty="radiology",
+            intent="consult",
+            question="请核对本次影像是否存在网格影。",
+            source_specialties=["pulmonology"],
+        ),
+        TargetedQuery(
+            query_id="Q3",
+            target_specialty="radiology",
+            intent="consult",
             question="请核查呼气相是否见气体陷闭。",
             source_specialties=["pulmonology"],
         ),
     ]
 
     def respond_no_probe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1"]))]
+            )
+        consult_prompts.append(_collect_user_prompt(messages))
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -885,13 +944,21 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
                             {
                                 "query_id": "Q1",
                                 "target_specialty": "radiology",
-                                "status": "confirmed",
-                                "answer": "既往外院记录明确提及双侧胸膜斑（I1）。",
-                                "supporting_fact_ids": ["I1"],
+                                "status": "excluded",
+                                "answer": "初评结构化阅片记录已明确记为无胸膜增厚及胸腔积液（CT1）。",
+                                "supporting_fact_ids": ["CT1"],
                                 "cited_chunk_ids": [],
                             },
                             {
                                 "query_id": "Q2",
+                                "target_specialty": "radiology",
+                                "status": "confirmed",
+                                "answer": "本次影像可见网格影。",
+                                "supporting_fact_ids": ["CT1"],
+                                "cited_chunk_ids": [],
+                            },
+                            {
+                                "query_id": "Q3",
                                 "target_specialty": "radiology",
                                 "status": "limited_by_exam",
                                 "answer": "仅见吸气相序列，缺呼气相无法评估气体陷闭。",
@@ -900,7 +967,7 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
                             },
                         ],
                         "updated_opinion": _opinion_payload(
-                            case_id="case_03", fact_ids=["CT1", "I1"], include_citation=False
+                            case_id="case_03", fact_ids=["CT1"], include_citation=False
                         ),
                     },
                 )
@@ -911,16 +978,20 @@ def test_radiology_pass2_plan_a_requires_new_probe_for_ct_confirm_but_allows_pri
         "case_03",
         view,
         prior_opinion=prior_opinion,
+        prior_reading=prior_reading,
         prior_ct_trace=prior_ct,
-        queries=q_prior_and_limit,
+        queries=q_consult,
         model=FunctionModel(respond_no_probe),
         config=LLMParams(max_steps=4),
         retriever=retriever,
         ct_session=ct_session,
     )
     assert res_no_probe.ct_trace == []
-    assert res_no_probe.result.responses[0].status == "confirmed"
-    assert res_no_probe.result.responses[1].status == "limited_by_exam"
+    assert "prior_hrct_reading_record" in consult_prompts[0]
+    assert '"intent": "consult"' in consult_prompts[0]
+    assert res_no_probe.result.responses[0].status == "excluded"
+    assert res_no_probe.result.responses[1].status == "confirmed"
+    assert res_no_probe.result.responses[2].status == "limited_by_exam"
 
 
 def _make_quant_record() -> CTQuantRecord:
@@ -940,16 +1011,18 @@ def _make_quant_record() -> CTQuantRecord:
                     lobe_zh="右上叶",
                     volume_ml=1380.9,
                     mean_hu=-811.3,
-                    emphysema_pct=0.13,
+                    low_attenuation_pct=0.13,
                     high_attenuation_pct=10.99,
+                    very_high_attenuation_pct=0.5,
                 ),
                 LungLobeMetrics(
                     lobe="lung_lower_lobe_right",
                     lobe_zh="右下叶",
                     volume_ml=503.0,
                     mean_hu=-636.6,
-                    emphysema_pct=0.4,
+                    low_attenuation_pct=0.4,
                     high_attenuation_pct=41.11,
+                    very_high_attenuation_pct=3.2,
                 ),
             ],
         ),
@@ -990,7 +1063,15 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
     captured_prompts: list[str] = []
 
     def respond_initial(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=_reading_payload(fact_ids=["CT1", "Q1"]),
+                    )
+                ]
+            )
         captured_prompts.append(
             " ".join(
                 str(part.content)
@@ -1027,19 +1108,35 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
     assert "31.8 mm" in captured_prompts[0]
     assert "[Q1]" in captured_prompts[0]
     assert "Q1" in run_res.opinion.reasoning_chain[0].supporting_fact_ids
+    assert run_res.reading_record is not None
+    assert run_res.reading_record.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
+    assert run_res.reading_record.other_findings.pulmonary_artery.pa_ao_ratio_enlarged == "unassessable"
+    assert "31.8 mm" in (run_res.reading_record.other_findings.pulmonary_artery.mpa_measured_note or "")
+    assert "Q1" in run_res.reading_record.other_findings.pulmonary_artery.supporting_fact_ids
 
     # Pass 2 针对纯定量问题的核查可直接凭 Q1 作答，无需强制重查 inspect_ct
     q_quant = [
         TargetedQuery(
             query_id="Q1",
             target_specialty="radiology",
+            intent="verify_conflict",
+            quantitative_only=True,
             question="请核实主肺动脉直径与 PA/Ao 比值。",
             source_specialties=["pulmonology"],
         )
     ]
 
     def respond_recheck(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
+        del messages
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=_reading_payload(fact_ids=["CT1", "Q1"]),
+                    )
+                ]
+            )
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -1067,8 +1164,10 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
         "case_03",
         view,
         prior_opinion=run_res.opinion,
+        prior_reading=run_res.reading_record,
         prior_ct_trace=run_res.ct_trace,
         queries=q_quant,
+        max_ct_probes=0,
         quant_record=quant,
         model=FunctionModel(respond_recheck),
         config=LLMParams(max_steps=4),
@@ -1108,30 +1207,42 @@ def test_demo_markdown_renders_quant_table_qc_images_and_followup_probe_cap(
 
     ct_session = _StubCTSession()
     ct_rec = ct_session.read_overview()
+    reading_rec = finalize_reading_record(
+        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1", "Q1"])),
+        case_id="case_03",
+        view=RadiologyView(base_anchors=BaseAnchors(age="71岁", sex="男")),
+        series=ct_session.series_info,
+        quant_record=quant,
+    )
     run_result = RadiologyRunResult(
         opinion=SpecialistOpinion.model_validate(
             _opinion_payload(case_id="case_03", fact_ids=["CT1", "Q1"], include_citation=False)
         ),
+        reading_record=reading_rec,
         series=ct_session.series_info,
         ct_trace=[ct_rec],
         ct_quant=quant,
     )
     md = format_demo_markdown(
         run_result,
-        patient_label="CHEN QUAN ZHONG",
         qa_turns=[("主肺动脉宽不宽？", "PA/Ao为0.92，临界。")],
         qc_image_relpaths={"vessels": "qc_vessels.png", "esophagus": "qc_esophagus.png"},
     )
-    assert "三维 CT 定量测量清单（Q1）" in md
+    assert "三维 CT 定量测量清单" in md
+    assert "（Q1）" not in md
+    assert "观察依据:" not in md
+    assert "对应 CT 观察" not in md
+    assert "[依据:" not in md
     assert "31.8 mm" in md
     assert "![大血管定量测量质控图](qc_vessels.png)" in md
     assert "![胸段食管定量测量质控图](qc_esophagus.png)" in md
+    assert "附录：影像科完整 HRCT 结构化阅片表单" in md
+    assert "<details>" in md
 
     out_dir = tmp_path / "demo_out"
     report_path = _save_demo_artifacts(
         out_dir,
         run_result,
-        patient_label="CHEN QUAN ZHONG",
         qa_turns=[],
         retrieval_trace=[],
     )
@@ -1159,12 +1270,12 @@ def test_demo_markdown_renders_quant_table_qc_images_and_followup_probe_cap(
             parts=[
                 ToolCallPart(
                     tool_name="inspect_ct",
-                    args={"question": f"Check region {probe_call_count}"},
+                    args={"region": "upper lobes", "finding": "centrilobular nodules"},
                 )
             ]
         )
 
-    followup_agent = _build_followup_agent(FunctionModel(greedy_followup_text))
+    followup_agent = _build_followup_agent(FunctionModel(greedy_followup_text), retries=2)
     deps = DemoFollowupDeps(
         retriever=_StubRetriever(_make_retrieval_result()),
         population_group="成人",
@@ -1181,3 +1292,191 @@ def test_demo_markdown_renders_quant_table_qc_images_and_followup_probe_cap(
     assert "已完成5次上限内复核" in out.output
     assert deps.turn_ct_probe_count == 5
     assert len(ct_session.asked_questions) == 5
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_zero_probe_budget_cannot_confirm_morphology_or_duplicate_an_answer(duplicate: bool) -> None:
+    session = _StubCTSession()
+    initial = session.read_overview()
+    payload = _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
+    attempts = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal attempts
+        if _is_backfill_schema(info):
+            return ModelResponse(parts=[ToolCallPart("final_result", _reading_payload(fact_ids=["CT1"]))])
+        assert "inspect_ct" not in {tool.name for tool in info.function_tools}
+        attempts += 1
+        response = dict(query_id="Q1", target_specialty="radiology",
+                        status="confirmed" if attempts == 1 and not duplicate else "limited_by_exam",
+                        answer="本轮未能重看图像", supporting_fact_ids=["CT1"])
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(
+            responses=[response] * (2 if attempts == 1 and duplicate else 1), updated_opinion=payload,
+        ))])
+
+    result = run_radiology_recheck(
+        "case_03", RadiologyView(base_anchors=BaseAnchors()),
+        prior_opinion=SpecialistOpinion.model_validate(payload), prior_ct_trace=[initial],
+        queries=[TargetedQuery(query_id="Q1", target_specialty="radiology",
+                               intent="verify_conflict", question="请重核网格影")],
+        max_ct_probes=0, ct_session=session, model=FunctionModel(respond),
+        config=LLMParams(max_steps=4, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert attempts == 2
+    assert result.result.responses[0].status == "limited_by_exam"
+
+
+def test_recheck_backfill_receives_qa_and_blocks_limited_by_exam_marked_absent() -> None:
+    session = _StubCTSession()
+    initial = session.read_overview()
+    payload = _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
+    backfill_attempts = 0
+    seen_backfill_prompt = ""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal backfill_attempts, seen_backfill_prompt
+        if _is_backfill_schema(info):
+            backfill_attempts += 1
+            seen_backfill_prompt = "\n".join(
+                str(part.content)
+                for msg in messages
+                for part in getattr(msg, "parts", [])
+                if hasattr(part, "content")
+            )
+            reading = _reading_payload(fact_ids=["CT1"])
+            if backfill_attempts == 1:
+                reading["infiltrative_active"]["consolidation"]["status"] = "absent"
+                reading["infiltrative_active"]["consolidation"]["unassessable_reason"] = None
+            else:
+                reading["infiltrative_active"]["consolidation"]["status"] = "unassessable"
+                reading["infiltrative_active"]["consolidation"]["unassessable_reason"] = (
+                    "层厚受限无法可靠区分坠积影与小范围实变。"
+                )
+            return ModelResponse(parts=[ToolCallPart("final_result", reading)])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "limited_by_exam",
+                                "answer": "现有 5 mm 图像不能可靠区分坠积性密度增高与小范围实变。",
+                                "supporting_fact_ids": ["CT1"],
+                                "cited_chunk_ids": [],
+                            }
+                        ],
+                        "updated_opinion": payload,
+                    },
+                )
+            ]
+        )
+
+    result = run_radiology_recheck(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors()),
+        prior_opinion=SpecialistOpinion.model_validate(payload),
+        prior_ct_trace=[initial],
+        queries=[
+            TargetedQuery(
+                query_id="Q1",
+                target_specialty="radiology",
+                intent="verify_conflict",
+                question="请复核双下叶是否存在实变。",
+            )
+        ],
+        max_ct_probes=0,
+        ct_session=session,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert "recheck_qa:" in seen_backfill_prompt
+    assert "limited_by_exam" in seen_backfill_prompt
+    assert backfill_attempts == 2
+    assert result.reading_record is not None
+    assert result.reading_record.infiltrative_active.consolidation.status == "unassessable"
+
+
+def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> None:
+    session = _StubCTSession()
+    initial = session.read_overview()
+    prior_opinion = SpecialistOpinion.model_validate(
+        _opinion_payload(case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1"])
+    )
+    queries = [
+        TargetedQuery(
+            query_id="Q1",
+            target_specialty="radiology",
+            intent="verify_conflict",
+            question="请复核多个肺野征象。",
+        )
+    ]
+
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        del messages
+        if _is_backfill_schema(info):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "final_result",
+                        _reading_payload(fact_ids=["CT1", "CT2", "CT3", "CT4", "CT5"]),
+                    )
+                ]
+            )
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("inspect_ct", {"region": "upper lobes", "finding": "honeycombing"}),
+                    ToolCallPart("inspect_ct", {"region": "lower lobes", "finding": "honeycombing"}),
+                    ToolCallPart("inspect_ct", {"region": "subpleural lung", "finding": "subpleural sparing"}),
+                    ToolCallPart("inspect_ct", {"region": "lung bases", "finding": "traction bronchiectasis"}),
+                    # 同轮完全重复提问，应直接复用已有 obs_id 而不再调 ct_session.ask
+                    ToolCallPart("inspect_ct", {"region": "upper lobes", "finding": "honeycombing"}),
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "responses": [
+                            {
+                                "query_id": "Q1",
+                                "target_specialty": "radiology",
+                                "status": "confirmed",
+                                "answer": "已完成四处复核。",
+                                "supporting_fact_ids": ["CT2", "CT3", "CT4", "CT5"],
+                                "cited_chunk_ids": [],
+                            }
+                        ],
+                        "updated_opinion": _opinion_payload(
+                            case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2"]
+                        ),
+                    },
+                )
+            ]
+        )
+
+    res = run_radiology_recheck(
+        "case_03",
+        RadiologyView(base_anchors=BaseAnchors(age="60岁")),
+        prior_opinion=prior_opinion,
+        prior_ct_trace=[initial],
+        queries=queries,
+        prior_retrieval_trace=[_make_retrieval_result("chk-rad-01")],
+        ct_session=session,
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result("chk-rad-01")),
+    )
+    assert len(session.asked_questions) == 4
+    assert len(res.ct_trace) == 4
+    assert [rec.obs_id for rec in res.ct_trace] == ["CT2", "CT3", "CT4", "CT5"]

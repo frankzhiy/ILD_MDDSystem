@@ -1,6 +1,7 @@
 """RAGFlow 知识库只读检索模块。"""
 
 from tools.ragflow.retrieve import (
+    ALL_CLINICAL_STAGES,
     DIAGNOSTIC_CLINICAL_STAGES,
     ClinicalStage,
     DiagnosticClinicalStage,
@@ -22,6 +23,7 @@ from tools.ragflow.retrieve import (
 )
 
 __all__ = [
+    "ALL_CLINICAL_STAGES",
     "DIAGNOSTIC_CLINICAL_STAGES",
     "ClinicalStage",
     "DiagnosticClinicalStage",

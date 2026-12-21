@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from schemas.case_views import CaseId
+
 Specialty = Literal["radiology", "pulmonology", "rheumatology", "pathology"]
 SupportStrength = Literal["strong", "moderate", "weak"]
 
@@ -75,7 +77,7 @@ class GuidelineCitation(BaseModel):
 class SpecialistOpinion(BaseModel):
     """专科独立评估结果（仅覆盖诊断与进一步检查评估）。"""
 
-    case_id: str = Field(description="病例编号。")
+    case_id: CaseId = Field(description="病例编号。")
     specialty: Specialty = Field(description="产出本评估意见的专科。")
     clinical_summary: str = Field(description="基于给定资料的本专科核心评估摘要。")
     reasoning_chain: list[ReasoningItem] = Field(

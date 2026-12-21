@@ -19,14 +19,15 @@ from agents.specialist_runtime import (
     collect_opinion_fact_ids,
     execute_guideline_search,
     infer_population_group,
+    managed_specialist_model,
     resolve_effective_max_steps,
-    resolve_specialist_model,
     run_clinical_recheck_session,
     validate_fact_ids,
     validate_guideline_citations,
 )
 from configs.llm_config import LLMConfig, LLMParams
-from schemas.case_views import PathologyView
+from llm.client import ProgressCallback, run_agent_sync
+from schemas.case_views import PathologyView, anonymous_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ragflow.retrieve import (
@@ -114,12 +115,14 @@ def _build_agent(
     model: Model,
     *,
     valid_fact_ids: Sequence[str],
+    retries: int,
 ) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
     agent = Agent(
         model=model,
         deps_type=SpecialistRagDeps,
         output_type=SpecialistOpinion,
         system_prompt=build_system_prompt("initial"),
+        retries=retries,
     )
     _register_rag_tool(agent)
     fact_id_pool = list(valid_fact_ids)
@@ -148,6 +151,7 @@ def run_pathology_review(
     config: LLMConfig | LLMParams | None = None,
     retriever: GuidelineRetriever | None = None,
     max_steps: int | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> PathologyRunResult:
     """执行病理专科条件初评，仅接收含已回报组织病理记录的 PathologyView。"""
     if not any(fact.polarity != "pending" for fact in view.pathology_facts):
@@ -155,25 +159,36 @@ def run_pathology_review(
             "PathologyView 不含已回报（非 pending）的肺/纵隔组织病理记录，病理科不应被激活"
         )
 
-    resolved_model, params = resolve_specialist_model("pathology", model, config)
-    effective_max_steps = resolve_effective_max_steps("pathology", params, max_steps)
+    case_id = anonymous_case_id(case_id)
+    with managed_specialist_model("pathology", model, config) as (
+        resolved_model,
+        params,
+    ):
+        effective_max_steps = resolve_effective_max_steps("pathology", params, max_steps)
 
-    agent = _build_agent(resolved_model, valid_fact_ids=_pathology_fact_ids(view))
-    user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
-    population_group = infer_population_group(view.base_anchors.age)
+        agent = _build_agent(
+            resolved_model,
+            valid_fact_ids=_pathology_fact_ids(view),
+            retries=params.max_retries,
+        )
+        user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
+        population_group = infer_population_group(view.base_anchors.age)
 
-    cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-    with cm as active_retriever:
-        deps = SpecialistRagDeps(
-            retriever=active_retriever,
-            population_group=population_group,
-        )
-        run_result = agent.run_sync(
-            user_prompt,
-            deps=deps,
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=effective_max_steps),
-        )
+        cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+        with cm as active_retriever:
+            deps = SpecialistRagDeps(
+                retriever=active_retriever,
+                population_group=population_group,
+            )
+            run_result = run_agent_sync(
+                agent,
+                user_prompt,
+                deps=deps,
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=effective_max_steps),
+                on_progress=on_progress,
+                label="pathology",
+            )
 
     opinion = run_result.output.model_copy(
         update={"case_id": case_id, "specialty": "pathology"}
@@ -195,6 +210,7 @@ def run_pathology_recheck(
     config: LLMConfig | LLMParams | None = None,
     retriever: GuidelineRetriever | None = None,
     max_steps: int | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> SpecialistRecheckRunResult:
     """执行病理专科受控解封复核，逐条回复定向核查并更新评估意见。"""
     if not any(fact.polarity != "pending" for fact in view.pathology_facts):
@@ -216,4 +232,5 @@ def run_pathology_recheck(
         config=config,
         retriever=retriever,
         max_steps=max_steps,
+        on_progress=on_progress,
     )

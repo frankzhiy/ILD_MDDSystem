@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from intake.project import build_case_views
 from mdd_orchestrator.workflow import run_mdd_workflow
 from schemas.case_views import CaseInput, CaseViews
 from schemas.mdd_state import AblationMode
-from tests.factories import make_intake
+from tests.factories import make_case_input
 from tools.ct_quant import (
     CTQuantRecord,
     EsophagusMetrics,
@@ -126,14 +127,8 @@ class _StubCTSession:
 
 
 def _make_views(*, has_hrct: bool = True) -> CaseViews:
-    intake = make_intake("03")
     return build_case_views(
-        CaseInput(
-            case_id="03",
-            raw_text="大病历原文",
-            hrct_dicom_path="/fake/03" if has_hrct else None,
-        ),
-        intake,
+        make_case_input("03", hrct_dicom_path="/fake/03" if has_hrct else None)
     )
 
 
@@ -167,6 +162,162 @@ def _opinion_args(
     }
 
 
+def _reading_args(
+    *,
+    fact_ids: list[str] | None = None,
+    primary_pattern: str = "可能UIP型",
+) -> dict[str, Any]:
+    refs = ["CT1"] if fact_ids is None else fact_ids
+    return {
+        "inspiratory_quality": "good",
+        "inspiratory_quality_note": "",
+        "distribution": {
+            "craniocaudal": "lower_predominant",
+            "craniocaudal_other": None,
+            "symmetry": "symmetric",
+            "axial": "subpleural_predominant",
+            "axial_other": None,
+            "subpleural_sparing": "no",
+            "supporting_fact_ids": refs,
+        },
+        "fibrosis": {
+            "reticulation": {
+                "status": "present",
+                "reticulation_type": "fine",
+                "distribution": ["subpleural"],
+                "supporting_fact_ids": refs,
+            },
+            "traction_bronchiectasis": {
+                "status": "absent",
+                "severity": None,
+                "distribution": [],
+                "supporting_fact_ids": refs,
+            },
+            "honeycombing": {
+                "status": "absent",
+                "morphology": None,
+                "wall": None,
+                "distribution": [],
+                "size": None,
+                "supporting_fact_ids": refs,
+            },
+            "architectural_distortion": {
+                "status": "not_reported",
+                "manifestations": [],
+                "severity": None,
+                "supporting_fact_ids": [],
+            },
+            "lobar_volume_loss": {
+                "status": "absent",
+                "laterality": None,
+                "supporting_fact_ids": refs,
+            },
+        },
+        "infiltrative_active": {
+            "ggo": {
+                "status": "present",
+                "density": "faint",
+                "margin": "ill_defined",
+                "distribution": ["diffuse"],
+                "with_fine_reticulation": "yes",
+                "supporting_fact_ids": refs,
+            },
+            "consolidation": {
+                "status": "absent",
+                "morphology": [],
+                "distribution": [],
+                "air_bronchogram": None,
+                "supporting_fact_ids": refs,
+            },
+            "nodules": {
+                "status": "absent",
+                "distribution": [],
+                "morphology": [],
+                "supporting_fact_ids": refs,
+            },
+        },
+        "small_airway": {
+            "mosaic_attenuation": {
+                "status": "not_reported",
+                "mosaic_type": None,
+                "distribution": [],
+                "supporting_fact_ids": [],
+            },
+            "air_trapping": {
+                "status": "unassessable",
+                "expiratory_confirmed": None,
+                "severity": None,
+                "unassessable_reason": "未提供呼气相序列，无法直接确认空气潴留。",
+                "supporting_fact_ids": [],
+            },
+            "three_density_sign": {
+                "status": "not_reported",
+                "supporting_fact_ids": [],
+            },
+        },
+        "cystic_emphysema": {
+            "cysts": {
+                "status": "absent",
+                "shape": None,
+                "wall": None,
+                "distribution": [],
+                "size": None,
+                "supporting_fact_ids": refs,
+            },
+            "emphysema_bullae": {
+                "status": "absent",
+                "emphysema_types": [],
+                "distribution": [],
+                "supporting_fact_ids": refs,
+            },
+        },
+        "other_findings": {
+            "lymphadenopathy": {
+                "status": "not_reported",
+                "locations": [],
+                "supporting_fact_ids": [],
+            },
+            "pleural_effusion": {
+                "status": "absent",
+                "amount": None,
+                "supporting_fact_ids": refs,
+            },
+            "pleural_thickening": {
+                "status": "absent",
+                "extent": None,
+                "supporting_fact_ids": refs,
+            },
+            "pleural_calcification": {
+                "status": "absent",
+                "supporting_fact_ids": refs,
+            },
+            "pulmonary_artery": {
+                "mpa_enlarged": "unassessable",
+                "mpa_measured_note": None,
+                "pa_ao_ratio_enlarged": "unassessable",
+                "pa_ao_measured_note": None,
+                "unassessable_reason": "待定量测量或纵隔窗核实大血管径线。",
+                "supporting_fact_ids": [],
+            },
+            "esophagus": {
+                "status": "not_reported",
+                "note": None,
+                "supporting_fact_ids": [],
+            },
+        },
+        "pattern_synthesis": {
+            "primary_pattern": primary_pattern,
+            "primary_mixed_components": [],
+            "primary_differentials": ["CTD-ILD"],
+            "secondary_pattern": None,
+            "secondary_mixed_components": [],
+            "secondary_differentials": [],
+            "summary_rationale": "双下肺胸膜下细网格伴磨玻璃影。",
+            "supporting_fact_ids": refs,
+        },
+    }
+
+
 def _role_configs() -> dict[str, LLMParams]:
     return {
         "radiology": LLMParams(max_steps=6),
@@ -174,7 +325,7 @@ def _role_configs() -> dict[str, LLMParams]:
         "rheumatology": LLMParams(max_steps=6),
         "pathology": LLMParams(max_steps=6),
         "chair": LLMParams(max_steps=6),
-        "reporter": LLMParams(temperature=0.2),
+        "reporter": LLMParams(max_steps=5, temperature=0.2),
     }
 
 
@@ -194,6 +345,8 @@ def _chair_model_for_workflow(
             merged_conflicts = (
                 [
                     {
+                        "conflict_id": "D1",
+                        "is_core": True,
                         "topic": "影像气道受累征象",
                         "involved_specialties": ["radiology", "pulmonology"],
                         "summary": (
@@ -268,6 +421,7 @@ def _chair_model_for_workflow(
                                     "priority": "targeted",
                                     "purpose": "评估肌炎活动度",
                                     "expected_impact": "进一步支持 CTD-ILD 分类",
+                                    "feasibility_note": "评估耐受后进行",
                                     "cited_guidelines": [],
                                 }
                             ],
@@ -289,6 +443,8 @@ def _chair_model_for_workflow(
                             "dispatched_queries": dispatch_round1,
                             "conflicts": [
                                 {
+                                    "conflict_id": "D1",
+                                    "is_core": True,
                                     "topic": "影像气道受累征象",
                                     "involved_specialties": ["radiology", "pulmonology"],
                                     "summary": "需影像复核是否见小叶中心结节",
@@ -314,6 +470,8 @@ def _chair_model_for_workflow(
                         "conflicts": (
                             [
                                 {
+                                    "conflict_id": "D1",
+                                    "is_core": True,
                                     "topic": "影像气道受累征象",
                                     "involved_specialties": ["radiology", "pulmonology"],
                                     "summary": (
@@ -344,13 +502,31 @@ def _chair_model_for_workflow(
 def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel:
     default_facts = {
         "radiology": ["CT1"] if has_hrct else [],
-        "pulmonology": ["P1"],
+        "pulmonology": ["S1"],
         "rheumatology": ["R2"],
     }.get(specialty, [])
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         final_tool = next(t for t in info.output_tools if t.name == "final_result")
-        is_recheck = "updated_opinion" in str(final_tool.parameters_json_schema)
+        schema_str = str(final_tool.parameters_json_schema)
+        if "pattern_synthesis" in schema_str:
+            is_after_recheck = any(
+                "prior_hrct_reading_record:" in str(part.content)
+                for msg in messages
+                for part in getattr(msg, "parts", [])
+            )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="final_result",
+                        args=_reading_args(
+                            fact_ids=["CT1", "CT6"] if is_after_recheck else ["CT1"],
+                            primary_pattern="NSIP型" if is_after_recheck else "可能UIP型",
+                        ),
+                    )
+                ]
+            )
+        is_recheck = "updated_opinion" in schema_str
         if is_recheck:
             if specialty == "radiology":
                 has_probe = any(
@@ -364,11 +540,11 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
                         parts=[
                             ToolCallPart(
                                 tool_name="inspect_ct",
-                                args={"question": "Any centrilobular nodules or subpleural sparing?"},
+                                args={"region": "both lungs", "finding": "centrilobular nodules"},
                             )
                         ]
                     )
-            recheck_facts = ["CT2"] if specialty == "radiology" else default_facts
+            recheck_facts = ["CT6"] if specialty == "radiology" else default_facts
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -456,8 +632,10 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
                     {
                         "query_id": "Q1",
                         "target_specialty": "radiology",
+                        "intent": "verify_conflict",
                         "question": "请核查是否存在小叶中心结节或胸膜下保留区。",
-                        "objective_context": "弥散显著减低。",
+                        "context_fact_ids": ["S1"],
+                        "clinical_hypothesis": "请核查是否符合气道受累。",
                         "source_specialties": ["pulmonology"],
                     }
                 ]
@@ -467,6 +645,21 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     )
 
     assert out_dir is not None
+    assert out_dir.name.endswith(trace.run_id)
+    assert json.loads((out_dir / "decision.json").read_text())["metrics"] == trace.metrics.model_dump()
+    assert trace.case_views.radiology_view.hrct_dicom_path is None
+    for path in out_dir.iterdir():
+        raw = path.read_text()
+        assert "/fake/03" not in raw and "ANON" not in raw and '"1.2.3"' not in raw
+    query = trace.arbitration_rounds[0].dispatched_queries[0]
+    assert query.objective_context == "[S1] " + next(
+        f.content for f in views.pulmonology_view.clinical_facts if f.fact_id == "S1"
+    )
+    assert query.clinical_hypothesis
+    assert ct_session.asked[-1].isascii()
+    assert [rnd.conflicts[0].conflict_id for rnd in trace.arbitration_rounds] == ["D1", "D1"]
+    assert not trace.arbitration_rounds[0].conflicts[0].resolved
+    assert trace.metrics.conflicts_identified == trace.metrics.conflicts_resolved == 1
     assert (out_dir / "decision.json").is_file()
     assert (out_dir / "report.md").is_file()
     assert (out_dir / "trace.json").is_file()
@@ -478,11 +671,32 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     assert "pathology" not in trace.initial_opinions
     assert trace.metrics.arbitration_rounds_used == 2
     assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1}
-    assert trace.metrics.ct_probes_pass1 == 0
+    assert trace.metrics.ct_probes_pass1 == 4
     assert trace.metrics.ct_probes_pass2 == 1
-    assert [r.obs_id for r in trace.raw_ct_observations] == ["CT1", "CT2"]
+    assert [r.obs_id for r in trace.raw_ct_observations] == [
+        "CT1",
+        "CT2",
+        "CT3",
+        "CT4",
+        "CT5",
+        "CT6",
+    ]
     assert trace.decision.final_stage == 2
     assert len(trace.decision.resolved_false_gaps) == 1
+    assert trace.radiology_reading_initial is not None
+    assert trace.radiology_reading_initial.pattern_synthesis.primary_pattern == "可能UIP型"
+    assert trace.radiology_reading_latest is not None
+    assert trace.radiology_reading_latest.pattern_synthesis.primary_pattern == "NSIP型"
+    assert set(trace.latest_opinions["radiology"].model_dump().keys()) == {
+        "case_id",
+        "specialty",
+        "clinical_summary",
+        "reasoning_chain",
+        "differential_diagnoses",
+        "evidence_gaps",
+        "cross_specialty_queries",
+        "cited_guidelines",
+    }
 
 
 def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
@@ -505,6 +719,7 @@ def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
                     {
                         "query_id": "Q1",
                         "target_specialty": "radiology",
+                        "intent": "verify_conflict",
                         "question": "请核查是否存在小叶中心结节。",
                         "objective_context": "",
                         "source_specialties": ["pulmonology"],
@@ -542,13 +757,14 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
                     {
                         "query_id": "Q1",
                         "target_specialty": "radiology",
+                        "intent": "verify_conflict",
                         "question": "请核查是否存在小叶中心结节。",
                         "objective_context": "",
                         "source_specialties": ["pulmonology"],
                     }
                 ],
                 unresolved_on_stop=False,
-                conclusion_fact_ids=["R2", "CT2"],
+                conclusion_fact_ids=["R2", "CT6"],
             ),
             "reporter": _reporter_model(),
         },
@@ -562,15 +778,16 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
     assert trace.metrics.conflicts_identified == 1
     assert trace.metrics.conflicts_resolved == 1
     assert trace.metrics.conflicts_unresolved == 0
-    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT2"]
+    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT6"]
 
 
-def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1() -> None:
+@pytest.mark.parametrize("rounds", [0, 2])
+def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1(rounds: int) -> None:
     views = _make_views(has_hrct=False)
     trace, _ = run_mdd_workflow(
         case_views=views,
         ablation_mode="A",
-        max_rounds=2,
+        max_rounds=rounds,
         save_outputs=False,
         retriever=_StubRetriever(),
         role_configs=_role_configs(),
@@ -582,8 +799,12 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
             "reporter": _reporter_model(),
         },
     )
+    assert trace.metrics.arbitration_rounds_used == min(rounds, 1)
     assert trace.metrics.has_hrct is False
     assert trace.raw_ct_observations == []
+    assert trace.radiology_reading_initial is None
+    assert trace.radiology_reading_latest is None
+    assert trace.metrics.ct_probes_pass1 == 0
     assert trace.metrics.ct_probes_pass2 == 0
     assert trace.decision.final_stage == 2
 
@@ -643,8 +864,9 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
                     lobe_zh="右上叶",
                     volume_ml=1380.9,
                     mean_hu=-811.3,
-                    emphysema_pct=0.13,
+                    low_attenuation_pct=0.13,
                     high_attenuation_pct=10.99,
+                    very_high_attenuation_pct=0.5,
                 )
             ],
         ),
@@ -696,3 +918,11 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
         },
     )
     assert trace.ct_quant is quant
+    assert set(trace.tool_metadata.keys()) == {"ragflow", "ct_reader", "ct_quant"}
+    assert "dataset_id" in trace.tool_metadata["ragflow"]
+    assert "weights_path" in trace.tool_metadata["ct_reader"]
+    assert "totalseg_python" in trace.tool_metadata["ct_quant"]
+    assert trace.radiology_reading_latest is not None
+    assert trace.radiology_reading_latest.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
+    assert "31.8 mm" in (trace.radiology_reading_latest.other_findings.pulmonary_artery.mpa_measured_note or "")
+    assert "Q1" in trace.radiology_reading_latest.other_findings.pulmonary_artery.supporting_fact_ids

@@ -1,54 +1,56 @@
-"""IntakeRecord → CaseViews 的确定性投影。
+"""StructuredCaseRecord → CaseViews 的确定性非对称临床隔离投影。
 
 纯函数：不调用模型、不读文件、不写缓存，同一输入必得同一输出。
 """
 
 from __future__ import annotations
 
+from intake.parse import parse_ild_record
 from schemas.case_views import (
     CaseInput,
     CaseViews,
-    IntakeRecord,
     PathologyView,
     PulmonologyView,
     RadiologyView,
     RheumatologyView,
+    StructuredCaseRecord,
 )
 
 
-def build_case_views(case_input: CaseInput, intake: IntakeRecord) -> CaseViews:
-    """把 IntakeRecord 投影为四份隔离视图（病理视图按条件生成）。"""
-    if case_input.case_id != intake.case_id:
+def build_case_views(
+    case_input: CaseInput,
+    record: StructuredCaseRecord | None = None,
+) -> CaseViews:
+    """将脱敏结构化记录投影为四份非对称隔离视图（病理视图按条件生成）。"""
+    resolved = record if record is not None else parse_ild_record(case_input)
+    if case_input.case_id != resolved.case_id:
         raise ValueError(
-            f"case_id mismatch: CaseInput({case_input.case_id!r}) != IntakeRecord({intake.case_id!r})"
+            f"case_id mismatch: CaseInput({case_input.case_id!r}) != StructuredCaseRecord({resolved.case_id!r})"
         )
 
     radiology_view = RadiologyView(
-        base_anchors=intake.base_anchors,
+        base_anchors=resolved.base_anchors,
         hrct_dicom_path=case_input.hrct_dicom_path,
-        prior_imaging_facts=list(intake.prior_imaging_facts),
     )
     pulmonology_view = PulmonologyView(
-        base_anchors=intake.base_anchors,
-        prior_imaging_facts=list(intake.prior_imaging_facts),
-        pulmonology_facts=list(intake.pulmonology_facts),
-        shared_clinical_facts=list(intake.shared_clinical_facts),
+        base_anchors=resolved.base_anchors,
+        chief_complaint=resolved.chief_complaint,
+        clinical_facts=list(resolved.clinical_facts),
+        missing_fields=list(resolved.missing_fields),
     )
     rheumatology_view = RheumatologyView(
-        base_anchors=intake.base_anchors,
-        chief_complaint_brief=intake.chief_complaint_brief,
-        rheumatology_facts=list(intake.rheumatology_facts),
-        shared_clinical_facts=list(intake.shared_clinical_facts),
+        base_anchors=resolved.base_anchors,
+        chief_complaint=resolved.chief_complaint,
+        clinical_facts=list(resolved.clinical_facts),
+        missing_fields=list(resolved.missing_fields),
     )
 
-    has_reported_pathology = any(f.polarity != "pending" for f in intake.pathology_facts)
     pathology_view = (
         PathologyView(
-            base_anchors=intake.base_anchors,
-            sampling_context=intake.pathology_sampling_context,
-            pathology_facts=list(intake.pathology_facts),
+            base_anchors=resolved.base_anchors,
+            pathology_facts=resolved.pathology_facts,
         )
-        if has_reported_pathology
+        if resolved.pathology_facts
         else None
     )
 
