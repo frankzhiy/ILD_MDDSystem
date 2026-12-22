@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from configs.llm_config import DEFAULT_APIYI_BASE_URL, load_llm_config, load_llm_params
+from configs.llm_config import (
+    DEFAULT_APIYI_BASE_URL,
+    DEFAULT_OLLAMA_BASE_URL,
+    load_llm_config,
+    load_llm_params,
+)
 
 _REPO_YAML = """pulmonology:
   model: gpt-4o-mini
@@ -27,13 +32,13 @@ def test_unconfigured_role_fails_fast() -> None:
 def test_missing_api_key_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("APIYI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="APIYI_API_KEY"):
-        load_llm_config("pulmonology")
+        load_llm_config("pulmonology", profile="qwen4-max")
 
 
 def test_placeholder_api_key_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("APIYI_API_KEY", "sk-your-apiyi-key-here")
     with pytest.raises(ValueError, match="APIYI_API_KEY"):
-        load_llm_config("pulmonology")
+        load_llm_config("pulmonology", profile="qwen4-max")
 
 
 def test_env_credentials_plus_yaml_params(
@@ -67,13 +72,20 @@ def test_env_credentials_plus_yaml_params(
         assert "api_key" not in role_cfg.safe_metadata()
 
     chair_params = load_llm_params("chair")
-    assert chair_params.model == "qwen4-max"
-    assert chair_params.reasoning_effort == "medium"
+    assert chair_params.provider == "ollama"
+    assert chair_params.model == "qwen4:35b-a3b-nvfp4"
+    assert chair_params.reasoning_effort == "high"
     assert chair_params.temperature == 0.6
     assert chair_params.top_p == 0.95
     assert chair_params.max_tokens == 32768
-    assert chair_params.max_steps == 8
-    assert load_llm_params("radiology").reasoning_effort == "low"
+    assert chair_params.timeout == 300.0
+    assert chair_params.max_steps == 12
+    for specialist_role in ("radiology", "pulmonology", "rheumatology", "pathology"):
+        sp_params = load_llm_params(specialist_role)
+        assert sp_params.provider == "ollama"
+        assert sp_params.model == "qwen4:35b-a3b-nvfp4"
+        assert sp_params.reasoning_effort == "low"
+        assert sp_params.max_steps == (14 if specialist_role == "radiology" else 10)
     with pytest.raises(ValueError, match="reporter"):
         load_llm_params("reporter")
 
@@ -160,29 +172,65 @@ def test_reasoning_role_params_and_max_steps_validation(
 
 
 def test_repo_model_profiles_switch_and_keep_role_overrides() -> None:
+    local_chair = load_llm_params("chair", profile="qwen4-35b-a3b-nvfp4")
+    assert local_chair.provider == "ollama"
+    assert local_chair.model == "qwen4:35b-a3b-nvfp4"
+    assert local_chair.temperature == 0.6
+    assert local_chair.top_p == 0.95
+    assert local_chair.reasoning_effort == "high"
+    assert local_chair.max_tokens == 32768
+    assert local_chair.timeout == 300.0
+    assert local_chair.max_steps == 12
+
     qwen_chair = load_llm_params("chair", profile="qwen4-max")
+    assert qwen_chair.provider == "apiyi"
     assert qwen_chair.model == "qwen4-max"
     assert qwen_chair.temperature == 0.6
     assert qwen_chair.top_p == 0.95
-    assert qwen_chair.reasoning_effort == "medium"
+    assert qwen_chair.reasoning_effort == "high"
     assert qwen_chair.max_tokens == 32768
-    assert qwen_chair.timeout == 180.0
-    assert qwen_chair.max_steps == 8
+    assert qwen_chair.timeout == 300.0
+    assert qwen_chair.max_steps == 12
 
     gpt_chair = load_llm_params("chair", profile="gpt-6.2-sol")
+    assert gpt_chair.provider == "apiyi"
     assert gpt_chair.model == "gpt-6.2-sol"
-    assert gpt_chair.reasoning_effort == "medium"
+    assert gpt_chair.reasoning_effort == "high"
     assert gpt_chair.temperature is None
     assert gpt_chair.max_tokens == 32768
-    assert gpt_chair.timeout == 180.0
-    assert gpt_chair.max_steps == 8
+    assert gpt_chair.timeout == 300.0
+    assert gpt_chair.max_steps == 12
     assert load_llm_params("pulmonology", profile="gpt-6.2-sol").reasoning_effort == "medium"
 
     neon_chair = load_llm_params("chair", profile="gemini-4-neon")
+    assert neon_chair.provider == "apiyi"
     assert neon_chair.model == "gemini-4-neon"
     assert neon_chair.temperature == 0.35
     assert neon_chair.top_p == 1.0
     assert neon_chair.max_tokens == 32768
+
+
+def test_ollama_provider_skips_apiyi_key_and_supports_base_url_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("APIYI_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+
+    for role in ("pulmonology", "chair"):
+        cfg = load_llm_config(role)
+        assert cfg.provider == "ollama"
+        assert cfg.base_url == DEFAULT_OLLAMA_BASE_URL
+        meta = cfg.safe_metadata()
+        assert meta["provider"] == "ollama"
+        assert "api_key" not in meta
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/v1")
+    custom_cfg = load_llm_config("chair")
+    assert custom_cfg.base_url == "http://127.0.0.1:11435/v1"
+
+    with pytest.raises(ValidationError):
+        load_llm_params("chair", provider="unknown-provider")
 
 
 def test_model_profile_merge_precedence_and_validation(tmp_path: Path) -> None:

@@ -10,8 +10,13 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.providers.ollama import OllamaProvider
 
-from configs.llm_config import DEFAULT_APIYI_BASE_URL, load_llm_config
+from configs.llm_config import (
+    DEFAULT_APIYI_BASE_URL,
+    DEFAULT_OLLAMA_BASE_URL,
+    load_llm_config,
+)
 from llm import capture_llm_usage, close_model, create_model, run_agent_sync
 
 
@@ -23,7 +28,7 @@ def test_create_model_uses_apiyi_credentials_without_openai_env(
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
-    model, cfg = create_model(role="chair")
+    model, cfg = create_model(load_llm_config("chair", profile="qwen4-max"))
 
     assert cfg.api_key == "sk-apiyi-test"
     assert model.model_name == cfg.model
@@ -38,7 +43,7 @@ def test_create_model_accepts_explicit_config(
 ) -> None:
     monkeypatch.setenv("APIYI_API_KEY", "sk-explicit")
     monkeypatch.setenv("APIYI_BASE_URL", "https://custom.apiyi.example/v1")
-    cfg = load_llm_config("chair", model="deepseek-chat", max_retries=1)
+    cfg = load_llm_config("chair", profile="qwen4-max", model="deepseek-chat", max_retries=1)
 
     model, effective = create_model(cfg)
 
@@ -47,6 +52,25 @@ def test_create_model_accepts_explicit_config(
     assert str(model.client.base_url).rstrip("/") == "https://custom.apiyi.example/v1"
     assert model.client.max_retries == 0
     assert effective.max_retries == 1
+
+
+def test_create_model_uses_ollama_provider_for_local_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("APIYI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+
+    for role in ("chair", "pulmonology"):
+        model, cfg = create_model(role=role)
+        assert isinstance(model, OpenAIChatModel)
+        assert isinstance(model.provider, OllamaProvider)
+        assert cfg.provider == "ollama"
+        assert model.model_name == "qwen4:35b-a3b-nvfp4"
+        assert str(model.client.base_url).rstrip("/") == DEFAULT_OLLAMA_BASE_URL
+        assert model.client.max_retries == 0
+        close_model(model)
+        assert model.client.is_closed()
 
 
 def test_create_model_requires_config_or_role() -> None:

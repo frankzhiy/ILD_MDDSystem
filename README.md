@@ -26,14 +26,14 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 ## 环境与凭据准备
 
 1. 使用 conda 环境 `ILD`（Python 解释器路径：`/opt/anaconda3/envs/ILD/bin/python`）。
-2. 复制根目录 `.env.example` 为 `.env` 填入凭据（`APIYI_API_KEY`、`RAGFLOW_API_KEY` 等）。团队 CLI 会自动加载根目录 `.env`，保留已有环境变量。运行独立专科或工具时先在 shell 中导入。
+2. 复制根目录 `.env.example` 为 `.env` 填入凭据（`RAGFLOW_API_KEY`；仅当切换至云端 `apiyi` 预设时需要 `APIYI_API_KEY` / `APIYI_BASE_URL`，本地 `ollama` 预设默认直连 `http://localhost:11434/v1`，可选 `OLLAMA_BASE_URL` 覆盖）。团队 CLI 会自动加载根目录 `.env`，保留已有环境变量。运行独立专科或工具时先在 shell 中导入。
 
 ```bash
 set -a; source .env; set +a
 ```
 
 3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重、过滤衍生与非胸部序列、做轻量物理抽样与跨采集呼吸相校验，并按临床层厚分档与重建核分别选片（保留仅有 5mm 等厚层的病例，多于一次胸部检查时报错要求人工确认）。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。批跑前可用 `agents/radiology_agent/audit_images.py` 执行只读批量预检。初评使用 [全胸盲读提示词](agents/radiology_agent/prompts/ct_overview.md)与四项固定预读，保留指南检索。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
-4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数；报告由代码确定性渲染，不调用 LLM），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
+4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，支持云端 `apiyi` 与本地 `ollama` 两类 provider；当前默认全部角色指向本地 Ollama `qwen4:35b-a3b-nvfp4`，主持人 `reasoning_effort: high`、其余专科 `low`；报告由代码确定性渲染，不调用 LLM），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
 
 ---
 

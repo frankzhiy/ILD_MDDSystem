@@ -1,8 +1,10 @@
-"""APIYI 凭据与各角色采样参数的唯一读取入口。
+"""LLM 接入凭据与各角色采样参数的唯一读取入口。
 
 两类配置各有且只有一个来源：
-* 凭据（`APIYI_API_KEY` / `APIYI_BASE_URL`）只来自环境变量；
-* 采样参数（模型名、temperature 等）来自 `configs/llm.yaml` 及其引用的 `configs/models/<profile>.yaml`。
+* 凭据与地址：
+  * `provider == "apiyi"`：`APIYI_API_KEY` / `APIYI_BASE_URL` 只来自环境变量；
+  * `provider == "ollama"`：默认直连 `http://localhost:11434/v1`（可选 `OLLAMA_BASE_URL` / `OLLAMA_API_KEY` 覆盖），不校验 `APIYI_API_KEY`。
+* 采样参数（provider、模型名、temperature 等）来自 `configs/llm.yaml` 及其引用的 `configs/models/<profile>.yaml`。
 
 本模块不解析 `.env` 文件。本地开发需要时由 shell 载入，参考 `.env.example`。
 """
@@ -19,12 +21,18 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_APIYI_BASE_URL = "https://api.apiyi.com/v1"
+DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_CONFIG_PATH = _REPO_ROOT / "configs" / "llm.yaml"
 
 _API_KEY_ENV = "APIYI_API_KEY"
 _BASE_URL_ENV = "APIYI_BASE_URL"
 _PLACEHOLDER_KEY = "sk-your-apiyi-key-here"
 
+_OLLAMA_BASE_URL_ENV = "OLLAMA_BASE_URL"
+_OLLAMA_API_KEY_ENV = "OLLAMA_API_KEY"
+_DEFAULT_OLLAMA_API_KEY = "ollama"
+
+LLMProvider = Literal["apiyi", "ollama"]
 ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
 
@@ -33,6 +41,7 @@ class LLMParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    provider: LLMProvider = "apiyi"
     model: str = "gpt-4o-mini"
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
@@ -67,6 +76,7 @@ class LLMConfig(LLMParams):
     def safe_metadata(self) -> dict[str, Any]:
         """返回可安全写入 Trace 的非敏感运行设置。"""
         return {
+            "provider": self.provider,
             "base_url": self.base_url,
             "model": self.model,
             "temperature": self.temperature,
@@ -148,12 +158,15 @@ def load_llm_config(
     **overrides: Any,
 ) -> LLMConfig:
     """从环境变量取凭据、从 configs/llm.yaml 取参数，合成运行配置。"""
-    api_key = os.environ.get(_API_KEY_ENV, "").strip()
-    if not api_key or api_key == _PLACEHOLDER_KEY:
-        raise ValueError(
-            f"{_API_KEY_ENV} 缺失或仍是占位值。运行前请在环境中导出该变量。"
-        )
-
-    base_url = os.environ.get(_BASE_URL_ENV, "").strip() or DEFAULT_APIYI_BASE_URL
     params = load_llm_params(role, config_path=config_path, **overrides)
+    if params.provider == "ollama":
+        base_url = os.environ.get(_OLLAMA_BASE_URL_ENV, "").strip() or DEFAULT_OLLAMA_BASE_URL
+        api_key = os.environ.get(_OLLAMA_API_KEY_ENV, "").strip() or _DEFAULT_OLLAMA_API_KEY
+    else:
+        api_key = os.environ.get(_API_KEY_ENV, "").strip()
+        if not api_key or api_key == _PLACEHOLDER_KEY:
+            raise ValueError(
+                f"{_API_KEY_ENV} 缺失或仍是占位值。运行前请在环境中导出该变量。"
+            )
+        base_url = os.environ.get(_BASE_URL_ENV, "").strip() or DEFAULT_APIYI_BASE_URL
     return LLMConfig(api_key=api_key, base_url=base_url, **params.model_dump())

@@ -37,6 +37,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RunUsage
 
@@ -165,7 +166,11 @@ def create_model(
         timeout=cfg.timeout,
         max_retries=0,
     )
-    provider = OpenAIProvider(openai_client=openai_client)
+    provider: OpenAIProvider | OllamaProvider = (
+        OllamaProvider(openai_client=openai_client)
+        if cfg.provider == "ollama"
+        else OpenAIProvider(openai_client=openai_client)
+    )
     profile = provider.model_profile(cfg.model)
     if profile and profile.get("openai_chat_function_tools_require_reasoning_off", False):
         model: OpenAIChatModel | OpenAIResponsesModel = OpenAIResponsesModel(

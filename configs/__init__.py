@@ -11,8 +11,10 @@ from configs.ct_reader_config import (
 from configs.llm_config import (
     DEFAULT_APIYI_BASE_URL,
     DEFAULT_CONFIG_PATH,
+    DEFAULT_OLLAMA_BASE_URL,
     LLMConfig,
     LLMParams,
+    LLMProvider,
     load_llm_config,
     load_llm_params,
 )
@@ -28,8 +30,10 @@ __all__ = [
     "CTReaderConfig",
     "DEFAULT_APIYI_BASE_URL",
     "DEFAULT_CONFIG_PATH",
+    "DEFAULT_OLLAMA_BASE_URL",
     "LLMConfig",
     "LLMParams",
+    "LLMProvider",
     "RagFlowConfig",
     "RagFlowParams",
     "load_ct_quant_config",

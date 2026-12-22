@@ -1,26 +1,27 @@
 # 各角色 LLM 模型选择与角色级覆盖（每个调用 LLM 的角色独立配置，不设全局兜底）
 # 各模型详细参数在 configs/models/<profile>.yaml 中维护；换模型只需修改对应角色的 profile 名
-# 接入凭据（APIYI_API_KEY / APIYI_BASE_URL）仅在根目录 /.env 中配置
+# 云端 apiyi 预设使用根目录 /.env 中的 APIYI_API_KEY / APIYI_BASE_URL；
+# 本地 ollama 预设默认直连 http://localhost:11434/v1（可选 OLLAMA_BASE_URL 覆盖）
 
 radiology:
   profile: qwen4-max
-  max_steps: 8
+  max_steps: 14
 
 pulmonology:
   profile: qwen4-max
-  max_steps: 6
+  max_steps: 10
 
 rheumatology:
   profile: qwen4-max
-  max_steps: 6
+  max_steps: 10
 
 pathology:
   profile: qwen4-max
-  max_steps: 6
+  max_steps: 10
 
 chair:
   profile: qwen4-max
-  reasoning_effort: medium
+  reasoning_effort: medium   # 之前云端用的 medium；保留 high 也可以
   max_tokens: 32768
-  timeout: 180.0
-  max_steps: 8
+  timeout: 180.0             # 保留 300.0 也没问题
+  max_steps: 12
