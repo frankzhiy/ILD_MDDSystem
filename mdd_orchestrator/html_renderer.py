@@ -18,6 +18,7 @@ from schemas.mdd_state import (
     QueryResponseStatus,
     RecommendedWorkup,
     TreatmentGuidance,
+    WorkupCategory,
 )
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ct_metadata import format_scan_metadata
@@ -53,6 +54,18 @@ _WORKUP_PRIORITY_LABELS: dict[str, tuple[str, str]] = {
     "optional": ("补充参考", "pill-gray"),
 }
 
+_WORKUP_CATEGORY_LABELS: dict[WorkupCategory, tuple[str, str]] = {
+    "diagnostic": ("诊断鉴别与分流", "pill-indigo"),
+    "safety_baseline": ("安全基线与合并症评估", "pill-amber"),
+    "auxiliary_followup": ("辅助评估与暂缓项", "pill-gray"),
+}
+
+_WORKUP_CATEGORY_ORDER: tuple[WorkupCategory, ...] = (
+    "diagnostic",
+    "safety_baseline",
+    "auxiliary_followup",
+)
+
 _RESPONSE_STATUS_LABELS: dict[QueryResponseStatus, tuple[str, str]] = {
     "confirmed": ("已证实", "pill-green"),
     "excluded": ("已排除", "pill-blue"),
@@ -67,6 +80,74 @@ _CODE_RE = re.compile(r"`([^`]+)`")
 
 def _esc(text: object) -> str:
     return html.escape(str(text), quote=True)
+
+
+def _render_falsification_audit(trace: MDDTrace) -> str:
+    fr = trace.falsification_result
+    if fr is None:
+        return ""
+    pivot_rows = "".join(
+        f"<tr><td>{_esc(p.evidence.evidence_id)}</td>"
+        f"<td>{_esc(p.evidence.statement)}</td>"
+        f"<td>{'是 (' + ', '.join(p.flipped_axes) + ')' if p.flipped else '否'}</td>"
+        f"<td>{p.reliability_before:.2f}"
+        + (f" → {p.reliability_after:.2f}" if p.reliability_after is not None else "")
+        + "</td>"
+        f"<td>{'是' if p.recheck_dispatched else '否'}</td></tr>"
+        for p in fr.pivots
+    )
+    fusion_rows = "".join(
+        f"<tr><td>{_esc(f.axis)}</td><td>{_esc(f.original_top)}</td>"
+        f"<td>{_esc(f.fused_top)}</td><td>{_esc(f.outcome)}</td>"
+        f"<td>{_esc(f.audit_note)}</td></tr>"
+        for f in fr.fusion_records
+    )
+    return (
+        "<details class=\"cite-item\">"
+        f"<summary>机制 B 对比证伪与可靠度折扣融合审计（触发：{'是' if fr.triggered else '否'}，探针 {fr.probes_used} 次）</summary>"
+        "<table><thead><tr><th>编号</th><th>候选证据</th><th>翻转</th><th>可靠度</th><th>派发复核</th></tr></thead>"
+        f"<tbody>{pivot_rows or '<tr><td colspan=\"5\" class=\"muted\">无候选支点</td></tr>'}</tbody></table>"
+        + (
+            "<table><thead><tr><th>轴</th><th>原主导</th><th>融合主导</th><th>结果</th><th>审计说明</th></tr></thead>"
+            f"<tbody>{fusion_rows}</tbody></table>"
+            if fusion_rows
+            else ""
+        )
+        + "</details>"
+    )
+
+
+def _render_gating_audit(trace: MDDTrace) -> str:
+    ga = trace.gating_audit
+    if ga is None:
+        return ""
+    gap_rows = "".join(
+        f"<tr><td>{_esc(g.gap_id)}</td><td>{_esc(g.item)}</td><td>{_esc(g.bucket)}</td>"
+        f"<td>{_esc(g.worst_case_hypothesis or '-')}</td><td>{_esc(g.rationale)}</td></tr>"
+        for g in ga.partitioned_gaps
+    )
+    probe_rows = "".join(
+        f"<tr><td>{_esc(p.gap_id)}</td><td>{_esc(p.item)}</td><td>{'翻转' if p.flipped else '不变'}</td>"
+        f"<td>{_esc(p.baseline_etiology)} → {_esc(p.perturbed_etiology)}</td></tr>"
+        for p in ga.diagnostic_probes
+    )
+    mfs = "、".join(ga.minimal_flipping_set) if ga.minimal_flipping_set else "空"
+    return (
+        "<details class=\"cite-item\">"
+        f"<summary>机制 C 诊断与安全解耦门控审计（锁定 Stage {ga.locked_stage}，探针 {ga.probes_used} 次）</summary>"
+        f"<p><strong>锁定依据：</strong>{_esc(ga.locking_rationale)}</p>"
+        f"<p><strong>最小翻转集：</strong>{_esc(mfs)} | <strong>联合最坏兜底：</strong>"
+        f"{'已测·翻转' if ga.joint_worst_case_flipped else ('已测·不变' if ga.joint_worst_case_checked else '未触发')}</p>"
+        "<table><thead><tr><th>编号</th><th>缺口项</th><th>分桶</th><th>最坏假设</th><th>依据</th></tr></thead>"
+        f"<tbody>{gap_rows or '<tr><td colspan=\"5\" class=\"muted\">无全局缺口</td></tr>'}</tbody></table>"
+        + (
+            "<table><thead><tr><th>编号</th><th>诊断缺口</th><th>结果</th><th>主病因变化</th></tr></thead>"
+            f"<tbody>{probe_rows}</tbody></table>"
+            if probe_rows
+            else ""
+        )
+        + "</details>"
+    )
 
 
 def _format_inline_md(text: str) -> str:
@@ -305,6 +386,7 @@ def _render_workup_card(
     chunk_lookup: dict[str, RetrievedChunk],
 ) -> str:
     p_label, p_cls = _WORKUP_PRIORITY_LABELS.get(item.priority, (item.priority, "pill-gray"))
+    c_label, c_cls = _WORKUP_CATEGORY_LABELS.get(item.category, (item.category, "pill-gray"))
     feasibility_html = (
         f'<p><strong>可行性与安全评估：</strong>{_esc(item.feasibility_note)}</p>'
         if item.feasibility_note
@@ -312,7 +394,8 @@ def _render_workup_card(
     )
     return (
         '<div class="card workup-card">'
-        f'<div class="card-head"><span class="pill {p_cls}">{_esc(p_label)}</span></div>'
+        f'<div class="card-head"><div><span class="pill {p_cls}">{_esc(p_label)}</span> '
+        f'<span class="pill {c_cls}">{_esc(c_label)}</span></div></div>'
         f'<h4>{_esc(item.item)}</h4>'
         f'<p><strong>检查目的：</strong>{_esc(item.purpose)}</p>'
         f'<p><strong>对鉴别分流的预期影响：</strong>{_esc(item.expected_impact)}</p>'
@@ -321,6 +404,23 @@ def _render_workup_card(
         f'{_render_citations(item.cited_guidelines, chunk_lookup)}</div>'
         "</div>"
     )
+
+
+def _render_workups_by_category(
+    workups: Sequence[RecommendedWorkup],
+    chunk_lookup: dict[str, RetrievedChunk],
+) -> str:
+    if not workups:
+        return '<p class="muted">当前证据已满足收敛条件，无必需追加的诊断性检查。</p>'
+    blocks: list[str] = []
+    for cat in _WORKUP_CATEGORY_ORDER:
+        items = [w for w in workups if w.category == cat]
+        if not items:
+            continue
+        c_label, _ = _WORKUP_CATEGORY_LABELS[cat]
+        cards = "".join(_render_workup_card(w, chunk_lookup) for w in items)
+        blocks.append(f'<h4 style="margin: 14px 0 8px 0;">{_esc(c_label)}</h4>{cards}')
+    return "".join(blocks)
 
 
 def _render_treatment_guidance(
@@ -653,11 +753,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
         if decision.conclusions
         else '<p class="muted">当前决策深度下未确立候选诊断结论，请优先完成下方最小必要补查。</p>'
     )
-    workups_html = (
-        "".join(_render_workup_card(w, chunk_lookup) for w in decision.recommended_workups)
-        if decision.recommended_workups
-        else '<p class="muted">当前证据已满足收敛条件，无必需追加的诊断性检查。</p>'
-    )
+    workups_html = _render_workups_by_category(decision.recommended_workups, chunk_lookup)
     treatment_html = _render_treatment_guidance(decision.treatment_guidance, chunk_lookup)
 
     narrative_html = _markdown_to_html(decision.narrative_report_md)
@@ -1219,6 +1315,8 @@ def render_mdd_html(trace: MDDTrace) -> str:
     <h2>六、科研评测指标与全链路审计留痕</h2>
     <div class="metrics-grid">
       <div class="metric-card"><div class="metric-val">{metrics.arbitration_rounds_used}</div><div class="metric-label">讨论仲裁轮次</div></div>
+      <div class="metric-card"><div class="metric-val">{metrics.falsification_rounds_used}</div><div class="metric-label">机制 B 证伪轮次</div></div>
+      <div class="metric-card"><div class="metric-val">{metrics.boundary_probes_used}</div><div class="metric-label">边界探针调用数</div></div>
       <div class="metric-card"><div class="metric-val">{sum(metrics.recheck_calls_by_specialty.values())}</div><div class="metric-label">专科复核总次数</div></div>
       <div class="metric-card"><div class="metric-val">{metrics.ct_probes_pass1} / {metrics.ct_probes_pass2}</div><div class="metric-label">CT 追问（Pass 1 / Pass 2）</div></div>
       <div class="metric-card"><div class="metric-val">{sum(metrics.rag_calls_by_role.values())}</div><div class="metric-label">指南检索总次数</div></div>
@@ -1249,6 +1347,9 @@ def render_mdd_html(trace: MDDTrace) -> str:
       <summary>影像科完整 HRCT 结构化阅片记录（医生审阅回填表单）</summary>
       {radiology_reading_html}
     </details>
+
+    {_render_falsification_audit(trace)}
+    {_render_gating_audit(trace)}
 
     <details class="cite-item">
       <summary>各角色完整 RAG 指南检索召回原文</summary>

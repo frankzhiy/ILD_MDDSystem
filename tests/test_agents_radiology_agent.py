@@ -25,7 +25,7 @@ from agents.radiology_agent import (
 )
 from agents.radiology_agent.reading_sheet import finalize_reading_record
 from configs.llm_config import LLMParams
-from schemas.case_views import BaseAnchors, RadiologyView, anonymous_case_id
+from schemas.case_views import BaseAnchors, RadiologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.radiology_reading import HRCTReadingAssessment
 from schemas.specialist_opinion import SpecialistOpinion
@@ -510,7 +510,7 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
         ct_session=ct_session,
     )
 
-    assert run_result.opinion.case_id == anonymous_case_id("case_03")
+    assert run_result.opinion.case_id == "case_03"
     assert run_result.opinion.specialty == "radiology"
     assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2", "CT3", "CT4", "CT5"]
     assert len(ct_session.asked_questions) == 4
@@ -779,7 +779,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
     assert recheck_res.ct_trace[0].obs_id == "CT2"
     assert recheck_res.reading_record is not None
     assert recheck_res.result.responses[0].target_specialty == "radiology"
-    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_03")
+    assert recheck_res.result.updated_opinion.case_id == "case_03"
     assert recheck_res.result.updated_opinion.specialty == "radiology"
 
     with pytest.raises(ValueError, match="有效 CT 会话"):

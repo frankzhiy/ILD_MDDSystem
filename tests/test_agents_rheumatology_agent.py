@@ -25,7 +25,7 @@ from agents.rheumatology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, RheumatologyView, anonymous_case_id
+from schemas.case_views import BaseAnchors, CaseInput, RheumatologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tests.factories import make_case_input
@@ -268,7 +268,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == anonymous_case_id("case_16")
+    assert run_result.opinion.case_id == "case_16"
     assert run_result.opinion.specialty == "rheumatology"
     assert len(run_result.retrieval_trace) == 1
     assert run_result.retrieval_trace[0].chunks[0].chunk_id == "chk-ctd-01"
@@ -283,8 +283,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert filt.allowed_domains == ["风湿免疫相关ILD", "通用ILD"]
 
     prompt_text = captured_user_prompts[0]
-    assert "case_16" not in prompt_text
-    assert anonymous_case_id("case_16") in prompt_text
+    assert "case_16" in prompt_text
     assert "胸闷气短伴发烧1周" in prompt_text
     assert "MPO阳性" in prompt_text
     assert "无吸烟史" in prompt_text
@@ -534,7 +533,7 @@ def test_sparse_empty_rheumatology_facts_allows_empty_differentials() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == anonymous_case_id("case_sparse")
+    assert run_result.opinion.case_id == "case_sparse"
     assert run_result.opinion.specialty == "rheumatology"
     assert run_result.opinion.differential_diagnoses == []
     assert len(run_result.opinion.evidence_gaps) == 1
@@ -589,7 +588,7 @@ def test_rheumatology_recheck_verifies_prior_citations_and_aligns_specialty() ->
     )
 
     assert recheck_res.result.responses[0].target_specialty == "rheumatology"
-    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_16")
+    assert recheck_res.result.updated_opinion.case_id == "case_16"
     assert recheck_res.result.updated_opinion.specialty == "rheumatology"
 
 
@@ -613,19 +612,10 @@ def test_rheumatology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> No
                     )
                 ]
             )
-        if doc_attempts == 2:
-            bad_doc = _opinion_payload(chunk_id="chk-ctd-01")
-            bad_doc["cited_guidelines"][0]["document_name"] = "mismatched.pdf"
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
-            )
+        bad_doc = _opinion_payload(chunk_id="chk-ctd-01")
+        bad_doc["cited_guidelines"][0]["document_name"] = "mismatched.pdf"
         return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_opinion_payload(chunk_id="chk-ctd-01"),
-                )
-            ]
+            parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
         )
 
     res_doc = run_rheumatology_review(
@@ -635,7 +625,8 @@ def test_rheumatology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> No
         config=LLMParams(max_steps=6),
         retriever=_StubRetriever(_make_retrieval_result("chk-ctd-01")),
     )
-    assert doc_attempts == 3
+    assert doc_attempts == 2
+    assert res_doc.opinion.cited_guidelines[0].document_name == "050_特发性炎性肌病相关间质性肺疾病诊断和治疗中国专家共识.pdf"
 
     fact_attempts = 0
 

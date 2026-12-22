@@ -25,7 +25,7 @@ from agents.pathology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, ClinicalFact, PathologyView, anonymous_case_id
+from schemas.case_views import BaseAnchors, CaseInput, ClinicalFact, PathologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tests.factories import make_case_input
@@ -282,7 +282,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == anonymous_case_id("case_16")
+    assert run_result.opinion.case_id == "case_16"
     assert run_result.opinion.specialty == "pathology"
     assert len(run_result.retrieval_trace) == 1
     assert run_result.retrieval_trace[0].chunks[0].chunk_id == "chk-path-01"
@@ -300,8 +300,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert "纤维化性ILD与IPF/PPF" in filt.allowed_domains
 
     prompt_text = captured_user_prompts[0]
-    assert "case_16" not in prompt_text
-    assert anonymous_case_id("case_16") in prompt_text
+    assert "case_16" in prompt_text
     assert "右肺下叶基底段经支气管肺活检" in prompt_text
     assert "肺泡间隔增宽伴轻度淋巴细胞浸润" in prompt_text
     assert "DLCO占预计值33.8%" not in prompt_text
@@ -587,7 +586,7 @@ def test_limited_specimen_allows_empty_differentials_and_pending_gaps() -> None:
         retriever=retriever,
     )
 
-    assert run_result.opinion.case_id == anonymous_case_id("case_limited")
+    assert run_result.opinion.case_id == "case_limited"
     assert run_result.opinion.specialty == "pathology"
     assert run_result.opinion.differential_diagnoses == []
     assert run_result.opinion.evidence_gaps[0].is_pending is True
@@ -660,7 +659,7 @@ def test_pathology_recheck_enforces_reported_pathology_guard() -> None:
         retriever=_StubRetriever(_make_retrieval_result("chk-path-02")),
     )
     assert recheck_res.result.responses[0].status == "excluded"
-    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_16")
+    assert recheck_res.result.updated_opinion.case_id == "case_16"
     assert recheck_res.result.updated_opinion.specialty == "pathology"
 
 
@@ -684,19 +683,10 @@ def test_pathology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
                     )
                 ]
             )
-        if doc_attempts == 2:
-            bad_doc = _opinion_payload(chunk_id="chk-path-01")
-            bad_doc["cited_guidelines"][0]["document_name"] = "wrong.pdf"
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
-            )
+        bad_doc = _opinion_payload(chunk_id="chk-path-01")
+        bad_doc["cited_guidelines"][0]["document_name"] = "wrong.pdf"
         return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_opinion_payload(chunk_id="chk-path-01"),
-                )
-            ]
+            parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
         )
 
     res_doc = run_pathology_review(
@@ -706,7 +696,8 @@ def test_pathology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
         config=LLMParams(max_steps=6),
         retriever=_StubRetriever(_make_retrieval_result("chk-path-01")),
     )
-    assert doc_attempts == 3
+    assert doc_attempts == 2
+    assert res_doc.opinion.cited_guidelines[0].document_name == "006_间质性肺疾病冷冻肺活检标本病理诊断中国专家共识.pdf"
 
     fact_attempts = 0
 

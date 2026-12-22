@@ -27,7 +27,7 @@ from agents.specialist_runtime import (
 )
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
-from schemas.case_views import PathologyView, anonymous_case_id
+from schemas.case_views import PathologyView, normalize_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ragflow.retrieve import (
@@ -159,7 +159,7 @@ def run_pathology_review(
             "PathologyView 不含已回报（非 pending）的肺/纵隔组织病理记录，病理科不应被激活"
         )
 
-    case_id = anonymous_case_id(case_id)
+    case_id = normalize_case_id(case_id)
     with managed_specialist_model("pathology", model, config) as (
         resolved_model,
         params,

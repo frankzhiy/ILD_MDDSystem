@@ -15,7 +15,7 @@ from pydantic_ai.models import Model
 
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
 from llm.client import ProgressCallback, close_model, create_model, run_agent_sync
-from schemas.case_views import anonymous_case_id
+from schemas.case_views import normalize_case_id
 from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ragflow.retrieve import (
@@ -210,8 +210,8 @@ def validate_chunk_ids(
 def validate_guideline_citation_items(
     citations: Sequence[GuidelineCitation],
     retrieval_traces: Sequence[RetrievalResult],
-) -> None:
-    """校验结构化指南引用的 chunk_id 真实存在且 document_name 与召回原文一致。"""
+) -> list[GuidelineCitation]:
+    """校验结构化指南引用的 chunk_id 真实存在，并按召回原文权威对齐 document_name。"""
     chunks_by_id = collect_valid_chunks_by_id(retrieval_traces)
     unknown_ids = sorted({c.chunk_id for c in citations} - set(chunks_by_id))
     if unknown_ids:
@@ -219,16 +219,10 @@ def validate_guideline_citation_items(
             f"存在未实际检索返回过的 chunk_id: {unknown_ids}。"
             "仅允许引用真实返回过的指南片段；若未检索到，请清空对应引用。"
         )
-    mismatches = [
-        f"{c.chunk_id}: 填写为 {c.document_name!r}，实际应为 {chunks_by_id[c.chunk_id].document_name!r}"
+    return [
+        c.model_copy(update={"document_name": chunks_by_id[c.chunk_id].document_name})
         for c in citations
-        if c.document_name.strip() != chunks_by_id[c.chunk_id].document_name
     ]
-    if mismatches:
-        raise ModelRetry(
-            "指南引用存在 chunk_id 与 document_name 不一致（禁止张冠李戴）："
-            + "；".join(mismatches)
-        )
 
 
 def collect_opinion_fact_ids(opinion: SpecialistOpinion) -> list[str]:
@@ -269,11 +263,14 @@ def validate_guideline_citations(
     output: SpecialistOpinion,
     retrieval_trace: Sequence[RetrievalResult],
 ) -> SpecialistOpinion:
-    """校验输出引用的所有 chunk_id 真实可溯源且文件名一致，否则触发重试。"""
-    validate_guideline_citation_items(output.cited_guidelines, retrieval_trace)
+    """校验输出引用的所有 chunk_id 真实可溯源并权威对齐文件名，否则触发重试。"""
+    aligned_citations = validate_guideline_citation_items(
+        output.cited_guidelines,
+        retrieval_trace,
+    )
     chain_ids = [cid for item in output.reasoning_chain for cid in item.cited_chunk_ids]
     validate_chunk_ids(chain_ids, retrieval_trace)
-    return output
+    return output.model_copy(update={"cited_guidelines": aligned_citations})
 
 
 def validate_recheck_output(
@@ -298,7 +295,7 @@ def validate_recheck_output(
             f"存在未派发过的核查请求编号 {unexpected_ids}，请仅使用本次下发的请求编号。"
         )
 
-    validate_guideline_citation_items(
+    aligned_citations = validate_guideline_citation_items(
         result.updated_opinion.cited_guidelines,
         retrieval_traces,
     )
@@ -310,7 +307,10 @@ def validate_recheck_output(
         for cid in item.cited_chunk_ids
     ]
     validate_chunk_ids(referenced_chunk_ids, retrieval_traces)
-    return result
+    aligned_opinion = result.updated_opinion.model_copy(
+        update={"cited_guidelines": aligned_citations}
+    )
+    return result.model_copy(update={"updated_opinion": aligned_opinion})
 
 
 def align_recheck_result(
@@ -373,7 +373,7 @@ def run_clinical_recheck_session(
     if not queries:
         raise ValueError("queries 不能为空")
 
-    case_id = anonymous_case_id(case_id)
+    case_id = normalize_case_id(case_id)
     with managed_specialist_model(role, model, config) as (resolved_model, params):
         effective_max_steps = resolve_effective_max_steps(role, params, max_steps)
 

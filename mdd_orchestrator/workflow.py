@@ -25,7 +25,6 @@ from agents.rheumatology_agent import run_rheumatology_recheck, run_rheumatology
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRecheckRunResult,
-    collect_valid_chunk_ids,
     managed_specialist_model,
 )
 from configs.ct_quant_config import CTQuantConfig, load_ct_quant_config
@@ -39,6 +38,11 @@ from mdd_orchestrator.chair import (
     run_chair_arbitration,
     run_evidence_merge,
 )
+from mdd_orchestrator.mechanism_b import (
+    finalize_mechanism_b_falsification,
+    plan_mechanism_b_falsification,
+)
+from mdd_orchestrator.mechanism_c import run_mechanism_c_gating
 from mdd_orchestrator.reporter import generate_narrative_report, save_mdd_outputs
 from schemas.case_views import CaseInput, CaseViews
 from schemas.mdd_decision import MDDDecision, MDDRunMetrics, MDDTrace
@@ -64,7 +68,6 @@ _ALL_ROLES = (
     "rheumatology",
     "pathology",
     "chair",
-    "reporter",
 )
 
 
@@ -73,8 +76,10 @@ class _GraphState(TypedDict, total=False):
     case_views: CaseViews | None
     shared_state: SharedMDDState
     last_round_dispatched: bool
+    mechanism_b_done: bool
     radiology_reading_initial: HRCTReadingRecord | None
     radiology_reading_latest: HRCTReadingRecord | None
+    radiology_reading_dirty: bool
     radiology_recheck_queries: list[TargetedQuery]
     radiology_recheck_responses: list[QueryResponse]
     ct_series: CTSeriesInfo | None
@@ -82,6 +87,8 @@ class _GraphState(TypedDict, total=False):
     raw_ct_observations: list[CTObservationRecord]
     retrieval_traces_by_role: dict[str, list[RetrievalResult]]
     recheck_calls_by_specialty: dict[Specialty, int]
+    falsification_rounds_used: int
+    boundary_probes_used: int
     ct_probes_pass1: int
     ct_probes_pass2: int
     elapsed_seconds_by_node: dict[str, float]
@@ -272,10 +279,10 @@ def run_mdd_workflow(
     role_configs: dict[str, LLMConfig | LLMParams] | None = None,
 ) -> tuple[MDDTrace, Path | None]:
     """执行确定性 ILD-MDD 状态机，返回完整 Trace 及可选落盘目录。"""
-    if ablation_mode != "A":
-        raise NotImplementedError(
-            f"消融模式 {ablation_mode!r} 尚未实现（机制 B/C 将按插拔契约后续接入），当前仅支持 'A'。"
-        )
+    if ablation_mode not in ("A", "A+B", "A+C", "A+B+C"):
+        raise ValueError(f"不支持的消融模式: {ablation_mode!r}")
+    use_b = ablation_mode in ("A+B", "A+B+C")
+    use_c = ablation_mode in ("A+C", "A+B+C")
     if (case_input is None) == (case_views is None):
         raise ValueError("必须且只能提供 case_input 或 case_views 之一")
     if max_rounds < 0:
@@ -345,13 +352,18 @@ def run_mdd_workflow(
             return {
                 "case_views": views,
                 "shared_state": shared,
+                "last_round_dispatched": False,
+                "mechanism_b_done": False,
                 "radiology_reading_initial": None,
                 "radiology_reading_latest": None,
+                "radiology_reading_dirty": False,
                 "radiology_recheck_queries": [],
                 "radiology_recheck_responses": [],
                 "raw_ct_observations": [],
                 "retrieval_traces_by_role": {},
                 "recheck_calls_by_specialty": {},
+                "falsification_rounds_used": 0,
+                "boundary_probes_used": 0,
                 "ct_probes_pass1": 0,
                 "ct_probes_pass2": 0,
                 "elapsed_seconds_by_node": elapsed,
@@ -464,6 +476,7 @@ def run_mdd_workflow(
                 "shared_state": updated_shared,
                 "radiology_reading_initial": radiology_reading,
                 "radiology_reading_latest": radiology_reading,
+                "radiology_reading_dirty": False,
                 "ct_series": ct_series,
                 "ct_quant": ct_quant,
                 "raw_ct_observations": raw_ct_obs,
@@ -472,58 +485,148 @@ def run_mdd_workflow(
                 "elapsed_seconds_by_node": elapsed,
             }
 
+        def _fill_radiology_context(
+            queries: Sequence[TargetedQuery],
+            views: CaseViews,
+        ) -> list[TargetedQuery]:
+            clinical = {
+                f.fact_id: f.content
+                for f in (
+                    *views.pulmonology_view.clinical_facts,
+                    *views.rheumatology_view.clinical_facts,
+                    *(views.pathology_view.pathology_facts if views.pathology_view else []),
+                )
+            }
+            return [
+                q.model_copy(
+                    update={
+                        "objective_context": "\n".join(
+                            clinical[fid] for fid in q.context_fact_ids
+                        )
+                    }
+                )
+                if q.target_specialty == "radiology"
+                else q
+                for q in queries
+            ]
+
+        def _dispatch_recheck_batch(
+            dispatched: list[TargetedQuery],
+            *,
+            views: CaseViews,
+            latest_opinions: dict[Specialty, SpecialistOpinion],
+            radiology_reading_latest: HRCTReadingRecord | None,
+            radiology_recheck_queries: list[TargetedQuery],
+            radiology_recheck_responses: list[QueryResponse],
+            raw_ct_obs: list[CTObservationRecord],
+            retrieval_traces: dict[str, list[RetrievalResult]],
+            recheck_calls: dict[Specialty, int],
+            pass2_probes: int,
+            ct_series: CTSeriesInfo | None,
+            ct_quant: CTQuantRecord | None,
+            label: str,
+        ) -> tuple[list[QueryResponse], int, bool]:
+            responses_out: list[QueryResponse] = []
+            radiology_rechecked = False
+            if not dispatched:
+                return responses_out, pass2_probes, radiology_rechecked
+            grouped: dict[Specialty, list[TargetedQuery]] = defaultdict(list)
+            for query in dispatched:
+                grouped[query.target_specialty].append(query)
+
+            _notify(
+                on_progress,
+                f"[{label}] 唤醒专科进行定向复核（{', '.join(grouped.keys())}）……",
+            )
+            active_ct = _ensure_ct_session(views) if "radiology" in grouped else None
+            prior_ct_snapshot = list(raw_ct_obs)
+
+            with ThreadPoolExecutor(max_workers=len(grouped)) as pool:
+                recheck_futures = {
+                    spec: pool.submit(
+                        copy_context().run,
+                        _run_recheck_for_specialty,
+                        spec,
+                        case_views=views,
+                        prior_opinion=latest_opinions[spec],
+                        prior_radiology_reading=(
+                            radiology_reading_latest if spec == "radiology" else None
+                        ),
+                        prior_ct_trace=prior_ct_snapshot,
+                        prior_retrieval_trace=retrieval_traces.get(spec, ()),
+                        queries=spec_queries,
+                        ct_series=ct_series,
+                        ct_quant=ct_quant,
+                        ct_session=active_ct,
+                        retriever=active_retriever,
+                        max_ct_probes=max_ct_probes,
+                        role_models=models_map,
+                        role_configs=configs_map,
+                        on_progress=on_progress,
+                    )
+                    for spec, spec_queries in grouped.items()
+                }
+                for spec, fut in recheck_futures.items():
+                    rec_res = fut.result()
+                    latest_opinions[spec] = rec_res.result.updated_opinion
+                    responses_out.extend(rec_res.result.responses)
+                    retrieval_traces.setdefault(spec, []).extend(rec_res.retrieval_trace)
+                    recheck_calls[spec] = recheck_calls.get(spec, 0) + 1
+                    if spec == "radiology":
+                        radiology_rechecked = True
+                        radiology_recheck_queries.extend(grouped[spec])
+                        radiology_recheck_responses.extend(rec_res.result.responses)
+                        new_ct_records = getattr(rec_res, "ct_trace", [])
+                        raw_ct_obs.extend(new_ct_records)
+                        pass2_probes += sum(
+                            1 for rec in new_ct_records if rec.kind == "probe"
+                        )
+            return responses_out, pass2_probes, radiology_rechecked
+
+        def _backfill_reading(
+            *,
+            views: CaseViews,
+            ct_series: CTSeriesInfo | None,
+            raw_ct_obs: Sequence[CTObservationRecord],
+            ct_quant: CTQuantRecord | None,
+            opinion: SpecialistOpinion,
+            prior_reading: HRCTReadingRecord | None,
+            recheck_queries: Sequence[TargetedQuery],
+            recheck_responses: Sequence[QueryResponse],
+        ) -> HRCTReadingRecord:
+            _notify(on_progress, "正在同步更新医生审阅最终结构化阅片表单……")
+            with managed_specialist_model(
+                "radiology",
+                models_map.get("radiology"),
+                configs_map.get("radiology"),
+            ) as (resolved_model, rad_params):
+                return backfill_hrct_reading(
+                    case_id=views.case_id,
+                    view=views.radiology_view,
+                    series=ct_series,
+                    ct_trace=raw_ct_obs,
+                    quant_record=ct_quant,
+                    opinion=opinion,
+                    model=resolved_model,
+                    params=rad_params,
+                    prior_reading=prior_reading,
+                    recheck_queries=recheck_queries,
+                    recheck_responses=recheck_responses,
+                    on_progress=on_progress,
+                )
+
         def _node_chair_arbitration(state: _GraphState) -> dict[str, Any]:
             t0 = time.perf_counter()
             views = state["case_views"]
             assert views is not None
             shared = state["shared_state"]
-            round_idx = shared.current_round + 1
-            _notify(
-                on_progress,
-                f"[chair_arbitration] 主持人正在组织第 {round_idx} 轮跨学科仲裁……",
-            )
-
-            arb_res = run_chair_arbitration(
-                shared,
-                age=views.radiology_view.base_anchors.age,
-                model=models_map.get("chair"),
-                config=configs_map.get("chair"),
-                retriever=active_retriever,
-                on_progress=on_progress,
-            )
             retrieval_traces = {
                 k: list(v)
                 for k, v in state.get("retrieval_traces_by_role", {}).items()
             }
-            retrieval_traces.setdefault("chair", []).extend(arb_res.retrieval_trace)
-
-            can_dispatch = round_idx <= shared.max_rounds
-            active_set = set(shared.active_specialties)
-            dispatched: list[TargetedQuery] = (
-                [
-                    q
-                    for q in arb_res.plan.dispatched_queries
-                    if q.target_specialty in active_set
-                    and not (q.target_specialty == "radiology" and not shared.has_hrct)
-                ]
-                if can_dispatch
-                else []
-            )
-
-            # 主持人只选择已上板的编号，定向传递原始客观事实，避免自由文本改写。
-            clinical = {f.fact_id: f.content for f in (
-                *views.pulmonology_view.clinical_facts,
-                *views.rheumatology_view.clinical_facts,
-                *(views.pathology_view.pathology_facts if views.pathology_view else []),
-            )}
-            dispatched = [
-                q.model_copy(update={"objective_context": "\n".join(
-                    clinical[fid] for fid in q.context_fact_ids
-                )}) if q.target_specialty == "radiology" else q
-                for q in dispatched
-            ]
             latest_opinions = dict(shared.latest_opinions)
             radiology_reading_latest = state.get("radiology_reading_latest")
+            radiology_reading_dirty = state.get("radiology_reading_dirty", False)
             radiology_recheck_queries = list(state.get("radiology_recheck_queries", []))
             radiology_recheck_responses = list(state.get("radiology_recheck_responses", []))
             raw_ct_obs = list(state.get("raw_ct_observations", []))
@@ -531,78 +634,171 @@ def run_mdd_workflow(
             pass2_probes = state.get("ct_probes_pass2", 0)
             ct_series = state.get("ct_series")
             ct_quant = state.get("ct_quant")
-            all_responses: list[QueryResponse] = []
+            arbitration_rounds = list(shared.arbitration_rounds)
+            conflicts = list(shared.conflicts)
+            current_round = shared.current_round
+            falsification_rounds_used = state.get("falsification_rounds_used", 0)
+            boundary_probes_used = state.get("boundary_probes_used", 0)
+            mechanism_b_done = state.get("mechanism_b_done", False)
+            falsification_result = shared.falsification_result
+            dispatched: list[TargetedQuery] = []
 
-            if dispatched:
-                grouped: dict[Specialty, list[TargetedQuery]] = defaultdict(list)
-                for query in dispatched:
-                    grouped[query.target_specialty].append(query)
-
+            if shared.max_rounds > 0 and current_round < shared.max_rounds:
+                round_idx = current_round + 1
                 _notify(
                     on_progress,
-                    f"[chair_arbitration] 唤醒专科进行定向复核（{', '.join(grouped.keys())}）……",
+                    f"[chair_arbitration] 主持人正在组织第 {round_idx} 轮跨学科仲裁……",
                 )
-                active_ct = _ensure_ct_session(views) if "radiology" in grouped else None
-                prior_ct_snapshot = list(raw_ct_obs)
+                arb_res = run_chair_arbitration(
+                    shared,
+                    age=views.radiology_view.base_anchors.age,
+                    model=models_map.get("chair"),
+                    config=configs_map.get("chair"),
+                    retriever=active_retriever,
+                    on_progress=on_progress,
+                )
+                retrieval_traces.setdefault("chair", []).extend(arb_res.retrieval_trace)
 
-                with ThreadPoolExecutor(max_workers=len(grouped)) as pool:
-                    recheck_futures = {
-                        spec: pool.submit(
-                            copy_context().run,
-                            _run_recheck_for_specialty,
-                            spec,
-                            case_views=views,
-                            prior_opinion=latest_opinions[spec],
-                            prior_radiology_reading=(
-                                radiology_reading_latest if spec == "radiology" else None
-                            ),
-                            prior_ct_trace=prior_ct_snapshot,
-                            prior_retrieval_trace=retrieval_traces.get(spec, ()),
-                            queries=spec_queries,
-                            ct_series=ct_series,
-                            ct_quant=ct_quant,
-                            ct_session=active_ct,
-                            retriever=active_retriever,
-                            max_ct_probes=max_ct_probes,
-                            role_models=models_map,
-                            role_configs=configs_map,
-                            on_progress=on_progress,
-                        )
-                        for spec, spec_queries in grouped.items()
-                    }
-                    for spec, fut in recheck_futures.items():
-                        rec_res = fut.result()
-                        latest_opinions[spec] = rec_res.result.updated_opinion
-                        all_responses.extend(rec_res.result.responses)
-                        retrieval_traces.setdefault(spec, []).extend(rec_res.retrieval_trace)
-                        recheck_calls[spec] = recheck_calls.get(spec, 0) + 1
-                        if spec == "radiology":
-                            radiology_recheck_queries.extend(grouped[spec])
-                            radiology_recheck_responses.extend(rec_res.result.responses)
-                            new_ct_records = getattr(rec_res, "ct_trace", [])
-                            raw_ct_obs.extend(new_ct_records)
-                            pass2_probes += sum(
-                                1 for rec in new_ct_records if rec.kind == "probe"
-                            )
+                can_dispatch = round_idx <= shared.max_rounds
+                active_set = set(shared.active_specialties)
+                dispatched = (
+                    [
+                        q
+                        for q in arb_res.plan.dispatched_queries
+                        if q.target_specialty in active_set
+                        and not (q.target_specialty == "radiology" and not shared.has_hrct)
+                    ]
+                    if can_dispatch
+                    else []
+                )
+                dispatched = _fill_radiology_context(dispatched, views)
+                all_responses, pass2_probes, rad_rechecked = _dispatch_recheck_batch(
+                    dispatched,
+                    views=views,
+                    latest_opinions=latest_opinions,
+                    radiology_reading_latest=radiology_reading_latest,
+                    radiology_recheck_queries=radiology_recheck_queries,
+                    radiology_recheck_responses=radiology_recheck_responses,
+                    raw_ct_obs=raw_ct_obs,
+                    retrieval_traces=retrieval_traces,
+                    recheck_calls=recheck_calls,
+                    pass2_probes=pass2_probes,
+                    ct_series=ct_series,
+                    ct_quant=ct_quant,
+                    label="chair_arbitration",
+                )
+                if rad_rechecked:
+                    radiology_reading_dirty = True
+                round_record = ArbitrationRoundRecord(
+                    round_index=round_idx,
+                    round_source="chair",
+                    conflicts=list(arb_res.plan.conflicts),
+                    consensus_points=list(arb_res.plan.consensus_points),
+                    identified_conflicts=list(arb_res.plan.identified_conflicts),
+                    auto_resolved_queries=list(arb_res.plan.auto_resolved_queries),
+                    dispatched_queries=dispatched,
+                    responses=all_responses,
+                    chair_notes=arb_res.plan.chair_notes,
+                )
+                arbitration_rounds.append(round_record)
+                conflicts = list(arb_res.plan.conflicts)
+                current_round = round_idx
 
-            round_record = ArbitrationRoundRecord(
-                round_index=round_idx,
-                conflicts=list(arb_res.plan.conflicts),
-                consensus_points=list(arb_res.plan.consensus_points),
-                identified_conflicts=list(arb_res.plan.identified_conflicts),
-                auto_resolved_queries=list(arb_res.plan.auto_resolved_queries),
-                dispatched_queries=dispatched,
-                responses=all_responses,
-                chair_notes=arb_res.plan.chair_notes,
-            )
             updated_shared = shared.model_copy(
                 update={
-                    "current_round": round_idx,
+                    "current_round": current_round,
                     "latest_opinions": latest_opinions,
-                    "arbitration_rounds": [*shared.arbitration_rounds, round_record],
-                    "conflicts": list(arb_res.plan.conflicts),
+                    "arbitration_rounds": arbitration_rounds,
+                    "conflicts": conflicts,
                 }
             )
+
+            baseline_finished = (
+                shared.max_rounds == 0
+                or not dispatched
+                or current_round >= shared.max_rounds
+            )
+            if use_b and baseline_finished and not mechanism_b_done:
+                _notify(
+                    on_progress,
+                    "[mechanism_b] 正在执行对比边界证伪与客观可靠度审计……",
+                )
+                b_plan = plan_mechanism_b_falsification(
+                    updated_shared,
+                    reading=radiology_reading_latest,
+                    raw_ct_observations=raw_ct_obs,
+                    model=models_map.get("chair"),
+                    config=configs_map.get("chair"),
+                    on_progress=on_progress,
+                )
+                boundary_probes_used += b_plan.probes_used
+                b_dispatched = _fill_radiology_context(b_plan.dispatched_queries, views)
+                b_responses: list[QueryResponse] = []
+                if b_dispatched:
+                    b_responses, pass2_probes, rad_rechecked = _dispatch_recheck_batch(
+                        b_dispatched,
+                        views=views,
+                        latest_opinions=latest_opinions,
+                        radiology_reading_latest=radiology_reading_latest,
+                        radiology_recheck_queries=radiology_recheck_queries,
+                        radiology_recheck_responses=radiology_recheck_responses,
+                        raw_ct_obs=raw_ct_obs,
+                        retrieval_traces=retrieval_traces,
+                        recheck_calls=recheck_calls,
+                        pass2_probes=pass2_probes,
+                        ct_series=ct_series,
+                        ct_quant=ct_quant,
+                        label="mechanism_b",
+                    )
+                    falsification_rounds_used += 1
+                    current_round += 1
+                    arbitration_rounds.append(
+                        ArbitrationRoundRecord(
+                            round_index=current_round,
+                            round_source="mechanism_b",
+                            conflicts=list(conflicts),
+                            dispatched_queries=b_dispatched,
+                            responses=b_responses,
+                            chair_notes="机制 B 主动对比证伪复核轮次。",
+                        )
+                    )
+                    if rad_rechecked and raw_ct_obs and "radiology" in latest_opinions:
+                        radiology_reading_latest = _backfill_reading(
+                            views=views,
+                            ct_series=ct_series,
+                            raw_ct_obs=raw_ct_obs,
+                            ct_quant=ct_quant,
+                            opinion=latest_opinions["radiology"],
+                            prior_reading=state.get("radiology_reading_initial"),
+                            recheck_queries=radiology_recheck_queries,
+                            recheck_responses=radiology_recheck_responses,
+                        )
+                        radiology_reading_dirty = False
+                    elif rad_rechecked:
+                        radiology_reading_dirty = True
+
+                updated_shared = updated_shared.model_copy(
+                    update={
+                        "current_round": current_round,
+                        "latest_opinions": latest_opinions,
+                        "arbitration_rounds": arbitration_rounds,
+                    }
+                )
+                falsification_result = finalize_mechanism_b_falsification(
+                    b_plan,
+                    updated_state=updated_shared,
+                    updated_reading=radiology_reading_latest,
+                    raw_ct_observations=raw_ct_obs,
+                    responses=b_responses,
+                    model=models_map.get("chair"),
+                    config=configs_map.get("chair"),
+                    on_progress=on_progress,
+                )
+                updated_shared = updated_shared.model_copy(
+                    update={"falsification_result": falsification_result}
+                )
+                mechanism_b_done = True
+
             elapsed = dict(state.get("elapsed_seconds_by_node", {}))
             elapsed["chair_arbitration"] = round(
                 elapsed.get("chair_arbitration", 0.0) + (time.perf_counter() - t0),
@@ -611,12 +807,16 @@ def run_mdd_workflow(
             return {
                 "shared_state": updated_shared,
                 "last_round_dispatched": bool(dispatched),
+                "mechanism_b_done": mechanism_b_done,
                 "radiology_reading_latest": radiology_reading_latest,
+                "radiology_reading_dirty": radiology_reading_dirty,
                 "radiology_recheck_queries": radiology_recheck_queries,
                 "radiology_recheck_responses": radiology_recheck_responses,
                 "raw_ct_observations": raw_ct_obs,
                 "retrieval_traces_by_role": retrieval_traces,
                 "recheck_calls_by_specialty": recheck_calls,
+                "falsification_rounds_used": falsification_rounds_used,
+                "boundary_probes_used": boundary_probes_used,
                 "ct_probes_pass2": pass2_probes,
                 "elapsed_seconds_by_node": elapsed,
             }
@@ -627,6 +827,8 @@ def run_mdd_workflow(
             shared = state["shared_state"]
             if state.get("last_round_dispatched") and shared.current_round < shared.max_rounds:
                 return "chair_arbitration"
+            if use_b and not state.get("mechanism_b_done"):
+                return "chair_arbitration"
             return "evidence_merge"
 
         def _node_evidence_merge(state: _GraphState) -> dict[str, Any]:
@@ -635,33 +837,13 @@ def run_mdd_workflow(
             assert views is not None
             shared = state["shared_state"]
             radiology_reading_latest = state.get("radiology_reading_latest")
+            raw_ct_obs = state.get("raw_ct_observations", [])
+            radiology_reading_dirty = state.get("radiology_reading_dirty", False)
             need_reading_backfill = (
-                state.get("recheck_calls_by_specialty", {}).get("radiology", 0) > 0
-                and bool(state.get("raw_ct_observations"))
+                radiology_reading_dirty
+                and bool(raw_ct_obs)
                 and "radiology" in shared.latest_opinions
             )
-
-            def _run_final_reading_backfill() -> HRCTReadingRecord:
-                _notify(on_progress, "正在同步更新医生审阅最终结构化阅片表单……")
-                with managed_specialist_model(
-                    "radiology",
-                    models_map.get("radiology"),
-                    configs_map.get("radiology"),
-                ) as (resolved_model, rad_params):
-                    return backfill_hrct_reading(
-                        case_id=views.case_id,
-                        view=views.radiology_view,
-                        series=state.get("ct_series"),
-                        ct_trace=state.get("raw_ct_observations", []),
-                        quant_record=state.get("ct_quant"),
-                        opinion=shared.latest_opinions["radiology"],
-                        model=resolved_model,
-                        params=rad_params,
-                        prior_reading=state.get("radiology_reading_initial"),
-                        recheck_queries=state.get("radiology_recheck_queries", ()),
-                        recheck_responses=state.get("radiology_recheck_responses", ()),
-                        on_progress=on_progress,
-                    )
 
             _notify(on_progress, "[evidence_merge] 正在合并全局证据并核销假缺失……")
             if need_reading_backfill:
@@ -676,10 +858,19 @@ def run_mdd_workflow(
                     )
                     backfill_fut = pool.submit(
                         copy_context().run,
-                        _run_final_reading_backfill,
+                        _backfill_reading,
+                        views=views,
+                        ct_series=state.get("ct_series"),
+                        raw_ct_obs=raw_ct_obs,
+                        ct_quant=state.get("ct_quant"),
+                        opinion=shared.latest_opinions["radiology"],
+                        prior_reading=state.get("radiology_reading_initial"),
+                        recheck_queries=state.get("radiology_recheck_queries", ()),
+                        recheck_responses=state.get("radiology_recheck_responses", ()),
                     )
                     merge_res = merge_fut.result()
                     radiology_reading_latest = backfill_fut.result()
+                    radiology_reading_dirty = False
             else:
                 merge_res = run_evidence_merge(
                     shared,
@@ -698,6 +889,7 @@ def run_mdd_workflow(
             return {
                 "shared_state": updated_shared,
                 "radiology_reading_latest": radiology_reading_latest,
+                "radiology_reading_dirty": radiology_reading_dirty,
                 "elapsed_seconds_by_node": elapsed,
             }
 
@@ -715,25 +907,45 @@ def run_mdd_workflow(
             all_prior_traces = [
                 res for traces in retrieval_traces.values() for res in traces
             ]
-            # 机制 C 未来将在此节点按 ablation_mode 乐高式替换裁决实现
-            gating_res = run_baseline_gating(
-                shared,
-                age=views.radiology_view.base_anchors.age,
-                prior_retrieval_traces=all_prior_traces,
-                model=models_map.get("chair"),
-                config=configs_map.get("chair"),
-                retriever=active_retriever,
-                on_progress=on_progress,
-            )
-            retrieval_traces.setdefault("chair", []).extend(gating_res.retrieval_trace)
-            updated_shared = shared.model_copy(
-                update={"gating_decision": gating_res.decision}
-            )
+            boundary_probes_used = state.get("boundary_probes_used", 0)
+            if use_c:
+                c_res = run_mechanism_c_gating(
+                    shared,
+                    age=views.radiology_view.base_anchors.age,
+                    prior_retrieval_traces=all_prior_traces,
+                    model=models_map.get("chair"),
+                    config=configs_map.get("chair"),
+                    retriever=active_retriever,
+                    on_progress=on_progress,
+                )
+                retrieval_traces.setdefault("chair", []).extend(c_res.retrieval_trace)
+                boundary_probes_used += c_res.audit.probes_used
+                updated_shared = shared.model_copy(
+                    update={
+                        "gating_decision": c_res.decision,
+                        "gating_audit": c_res.audit,
+                    }
+                )
+            else:
+                gating_res = run_baseline_gating(
+                    shared,
+                    age=views.radiology_view.base_anchors.age,
+                    prior_retrieval_traces=all_prior_traces,
+                    model=models_map.get("chair"),
+                    config=configs_map.get("chair"),
+                    retriever=active_retriever,
+                    on_progress=on_progress,
+                )
+                retrieval_traces.setdefault("chair", []).extend(gating_res.retrieval_trace)
+                updated_shared = shared.model_copy(
+                    update={"gating_decision": gating_res.decision}
+                )
             elapsed = dict(state.get("elapsed_seconds_by_node", {}))
             elapsed["evidence_gating"] = round(time.perf_counter() - t0, 3)
             return {
                 "shared_state": updated_shared,
                 "retrieval_traces_by_role": retrieval_traces,
+                "boundary_probes_used": boundary_probes_used,
                 "elapsed_seconds_by_node": elapsed,
             }
 
@@ -744,7 +956,7 @@ def run_mdd_workflow(
             shared = state["shared_state"]
             assert shared.merged_evidence is not None
             assert shared.gating_decision is not None
-            _notify(on_progress, "[emit_decision] 正在撰写临床会诊纪要与生成产物报告……")
+            _notify(on_progress, "[emit_decision] 正在生成临床会诊纪要与离线报告……")
 
             resolved_conflicts = [c for c in shared.conflicts if c.resolved]
             unresolved_conflicts = [c for c in shared.conflicts if not c.resolved]
@@ -770,18 +982,9 @@ def run_mdd_workflow(
             )
 
             retrieval_traces = state.get("retrieval_traces_by_role", {})
-            all_traces = [res for traces in retrieval_traces.values() for res in traces]
-            valid_chunk_ids = collect_valid_chunk_ids(all_traces)
             narrative_md = generate_narrative_report(
                 decision_core,
-                initial_opinions=shared.initial_opinions,
                 latest_opinions=shared.latest_opinions,
-                arbitration_rounds=shared.arbitration_rounds,
-                merged_evidence=shared.merged_evidence,
-                valid_chunk_ids=valid_chunk_ids,
-                model=models_map.get("reporter"),
-                config=configs_map.get("reporter"),
-                on_progress=on_progress,
             )
             decision = decision_core.model_copy(
                 update={"narrative_report_md": narrative_md}
@@ -796,6 +999,8 @@ def run_mdd_workflow(
                 active_specialties=list(shared.active_specialties),
                 has_hrct=shared.has_hrct,
                 arbitration_rounds_used=len(shared.arbitration_rounds),
+                falsification_rounds_used=state.get("falsification_rounds_used", 0),
+                boundary_probes_used=state.get("boundary_probes_used", 0),
                 recheck_calls_by_specialty=dict(
                     state.get("recheck_calls_by_specialty", {})
                 ),
@@ -843,6 +1048,8 @@ def run_mdd_workflow(
                 arbitration_rounds=shared.arbitration_rounds,
                 conflicts=shared.conflicts,
                 merged_evidence=shared.merged_evidence,
+                falsification_result=shared.falsification_result,
+                gating_audit=shared.gating_audit,
                 raw_ct_observations=list(state.get("raw_ct_observations", [])),
                 retrieval_traces_by_role=retrieval_traces,
                 decision=decision,
@@ -864,7 +1071,10 @@ def run_mdd_workflow(
 
         graph.add_edge(START, "intake")
         graph.add_edge("intake", "specialist_review")
-        graph.add_edge("specialist_review", "chair_arbitration" if max_rounds else "evidence_merge")
+        graph.add_edge(
+            "specialist_review",
+            "chair_arbitration" if (max_rounds > 0 or use_b) else "evidence_merge",
+        )
         graph.add_conditional_edges(
             "chair_arbitration",
             _route_after_arbitration,

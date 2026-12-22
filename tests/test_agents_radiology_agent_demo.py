@@ -211,5 +211,6 @@ def test_demo_renders_pattern_first_and_collapsible_reading_sheet(tmp_path: Path
 
     for artifact in ("result.json", "report.md"):
         body = (out_dir / artifact).read_text()
-        for identifier in ("TEST", "P01", "/anon", "1.2.3", "case_demo"):
+        for identifier in ("TEST", "P01", "/anon", "1.2.3"):
             assert identifier not in body
+        assert "case_demo" in body

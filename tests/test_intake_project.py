@@ -57,10 +57,13 @@ def test_case_id_mismatch_raises() -> None:
 
 
 def test_pending_pathology_stays_clinical_and_local_paths_never_export() -> None:
-    case = make_case_input("PRIVATE-NAME", biopsy_done=True, biopsy_result="已送检，待回报",
-                           hrct_dicom_path="/local/PRIVATE-NAME")
+    case = make_case_input("CASE-01", biopsy_done=True, biopsy_result="已送检，待回报",
+                           hrct_dicom_path="/local/PRIVATE-PATH")
     views = build_case_views(case)
     assert views.pathology_view is None
     assert any(f.polarity == "pending" for f in views.pulmonology_view.clinical_facts)
-    assert "PRIVATE-NAME" not in views.model_dump_json() + case.model_dump_json()
+    dumped = views.model_dump_json() + case.model_dump_json()
+    assert views.case_id == "CASE-01"
+    assert "/local/PRIVATE-PATH" not in dumped
+    assert "白元占" not in dumped
     assert "registration" not in case.model_dump_json()

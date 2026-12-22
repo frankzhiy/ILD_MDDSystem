@@ -210,6 +210,59 @@ def test_stage1_workup_requires_nonblank_feasibility() -> None:
                        recommended_workups=[_workup().model_dump() | {"feasibility_note": "  "}])
 
 
+def test_ablation_audit_contracts_default_none_on_shared_state() -> None:
+    from schemas.mdd_state import (
+        ArbitrationRoundRecord,
+        DiagnosticAxisState,
+        FalsificationResult,
+        GatingAuditResult,
+        ObservedEvidenceItem,
+    )
+
+    state = SharedMDDState(case_id="03", active_specialties=["pulmonology"])
+    assert state.falsification_result is None
+    assert state.gating_audit is None
+    rnd = ArbitrationRoundRecord(round_index=1)
+    assert rnd.round_source == "chair"
+
+    # 权威 HRCTPattern 闭集覆盖全部 14 项模式，拒绝任意自由文本
+    for valid_pat in ("NSIP型", "结节病模式", "LAM模式", "无法归类"):
+        assert DiagnosticAxisState(imaging_pattern=valid_pat, primary_etiology="结节病").imaging_pattern == valid_pat
+    with pytest.raises(ValidationError):
+        DiagnosticAxisState(imaging_pattern="典型UIP模式", primary_etiology="未知")  # type: ignore[arg-type]
+
+    # 权威 HRCTSignKey 闭集校验
+    for valid_key in ("cysts", "mosaic_attenuation", "pulmonary_artery"):
+        item = ObservedEvidenceItem(
+            evidence_id="E1",
+            source_specialty="radiology",
+            modality="radiology_sign",
+            sign_key=valid_key,  # type: ignore[arg-type]
+            statement="客观影像发现",
+        )
+        assert item.sign_key == valid_key
+    with pytest.raises(ValidationError):
+        ObservedEvidenceItem(
+            evidence_id="E1",
+            source_specialty="radiology",
+            modality="radiology_sign",
+            sign_key="invalid_sign",  # type: ignore[arg-type]
+            statement="非法键名",
+        )
+
+    fr = FalsificationResult(
+        triggered=False,
+        baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="结节病"),
+    )
+    ga = GatingAuditResult(
+        baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="结节病"),
+        locked_stage=3,
+        locking_rationale="无翻转项",
+    )
+    assert fr.probes_used == 0
+    assert ga.locked_stage == 3
+
+
 def test_individualized_dose_requires_patient_evidence_and_no_unknown_inputs() -> None:
     plan = dict(drug="模拟药", scope="individualized", route="口服", dose="5 mg",
                 frequency="每日一次", duration="一周复评", adjustment="不耐受时暂停",

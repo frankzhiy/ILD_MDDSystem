@@ -23,7 +23,7 @@ def test_create_model_uses_apiyi_credentials_without_openai_env(
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
-    model, cfg = create_model(role="reporter")
+    model, cfg = create_model(role="chair")
 
     assert cfg.api_key == "sk-apiyi-test"
     assert model.model_name == cfg.model
@@ -38,7 +38,7 @@ def test_create_model_accepts_explicit_config(
 ) -> None:
     monkeypatch.setenv("APIYI_API_KEY", "sk-explicit")
     monkeypatch.setenv("APIYI_BASE_URL", "https://custom.apiyi.example/v1")
-    cfg = load_llm_config("reporter", model="deepseek-chat", max_retries=1)
+    cfg = load_llm_config("chair", model="deepseek-chat", max_retries=1)
 
     model, effective = create_model(cfg)
 
@@ -62,14 +62,15 @@ def test_create_model_uses_responses_model_for_reasoning_tool_models(
 
     gpt_cfg = load_llm_config("pulmonology", profile="gpt-6.2-sol")
     qwen_cfg = load_llm_config("pulmonology", profile="qwen4-max")
+    neon_cfg = load_llm_config("chair", profile="gemini-4-neon")
 
     gpt_model, _ = create_model(gpt_cfg)
     qwen_model, _ = create_model(qwen_cfg)
-    reporter_model, _ = create_model(role="reporter")
+    neon_model, _ = create_model(neon_cfg)
 
     assert isinstance(gpt_model, OpenAIResponsesModel)
     assert isinstance(qwen_model, OpenAIChatModel)
-    assert isinstance(reporter_model, OpenAIChatModel)
+    assert isinstance(neon_model, OpenAIChatModel)
 
 
 def test_close_model_closes_openai_client_and_is_idempotent(
@@ -78,7 +79,7 @@ def test_close_model_closes_openai_client_and_is_idempotent(
     monkeypatch.setenv("APIYI_API_KEY", "sk-apiyi-test")
     monkeypatch.delenv("APIYI_BASE_URL", raising=False)
 
-    model, _ = create_model(role="reporter")
+    model, _ = create_model(role="chair")
     assert not model.client.is_closed()
 
     close_model(model)
@@ -100,7 +101,7 @@ def test_close_model_in_worker_thread_closes_cleanly(
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            model, _ = create_model(role="reporter")
+            model, _ = create_model(role="chair")
             close_model(model)
             return model.client.is_closed()
         finally:
@@ -193,4 +194,107 @@ def test_capture_llm_usage_records_steps_retries_and_threads() -> None:
     assert records[0].label == "worker-agent"
     assert records[0].requests == 2
     assert records[0].retries == 1
+    assert records[0].retry_reasons == ["不能为零"]
     assert records[0].elapsed_seconds >= 0.0
+
+
+def test_run_agent_sync_resumes_step_on_mid_stream_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic_ai.exceptions import ModelConnectionError
+
+    from llm import client as client_mod
+
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _: None)
+
+    class Out(BaseModel):
+        value: int
+
+    model_calls = 0
+    tool_calls = 0
+    logs: list[str] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        nonlocal model_calls
+        del messages, info
+        model_calls += 1
+        if model_calls == 1:
+            yield {0: DeltaToolCall(name="ping", json_args="{}")}
+        elif model_calls == 2:
+            yield "partial..."
+            raise ModelConnectionError(
+                "test-model",
+                "incomplete chunked read",
+                in_stream=True,
+            )
+        else:
+            yield {0: DeltaToolCall(name="final_result", json_args='{"value": 42}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=Out)
+
+    @agent.tool_plain
+    def ping() -> str:
+        nonlocal tool_calls
+        tool_calls += 1
+        return "pong"
+
+    res = run_agent_sync(agent, "go", on_progress=logs.append, label="rad")
+
+    assert res.output.value == 42
+    assert model_calls == 3
+    assert tool_calls == 1
+    assert any("模型连接中断（ModelConnectionError）" in line and "第 1/2 次" in line for line in logs)
+
+
+def test_run_agent_sync_does_not_retry_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic_ai.exceptions import ModelTimeoutError
+
+    from llm import client as client_mod
+
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _: None)
+
+    attempts = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        nonlocal attempts
+        del messages, info
+        attempts += 1
+        yield "waiting..."
+        raise ModelTimeoutError("test-model", "read timed out", in_stream=True)
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    with pytest.raises(ModelTimeoutError):
+        run_agent_sync(agent, "go", label="timeout-test")
+
+    assert attempts == 1
+
+
+def test_run_agent_sync_raises_after_transport_retry_budget_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic_ai.exceptions import ModelConnectionError
+
+    from llm import client as client_mod
+
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _: None)
+
+    attempts = 0
+    logs: list[str] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo):
+        nonlocal attempts
+        del messages, info
+        attempts += 1
+        yield "partial..."
+        raise ModelConnectionError("test-model", "peer closed", in_stream=True)
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    with pytest.raises(ModelConnectionError):
+        run_agent_sync(agent, "go", on_progress=logs.append, label="exhaust-test")
+
+    assert attempts == 3
+    assert sum("模型连接中断（ModelConnectionError）" in line for line in logs) == 2

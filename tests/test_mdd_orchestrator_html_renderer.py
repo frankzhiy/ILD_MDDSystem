@@ -490,3 +490,223 @@ def test_render_mdd_html_embeds_qc_images_base64_without_path_leak(tmp_path: Pat
     assert "ds-test" in html_out
     assert "&lt;script&gt;x&lt;/script&gt;" in html_out
     assert "<script>x</script>" not in html_out
+
+
+def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
+    from schemas.mdd_state import (
+        DiagnosticAxisState,
+        DiscountedFusionRecord,
+        FalsificationResult,
+        GatingAuditResult,
+        PartitionedGapItem,
+    )
+
+    views = build_case_views(make_case_input("03"))
+    opinion = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="摘要")
+    decision = MDDDecision(
+        case_id="03",
+        ablation_mode="A+B+C",
+        final_stage=2,
+        stage_rationale="待核实核心鉴别",
+        conclusions=[
+            DiagnosticConclusion(
+                diagnosis="抗合成酶综合征相关ILD",
+                priority="primary",
+                support_strength="moderate",
+                rationale="依据临床抗体线索",
+                supporting_fact_ids=["P1"],
+                supporting_specialties=["pulmonology"],
+            )
+        ],
+        recommended_workups=[
+            RecommendedWorkup(
+                item="抗Scl-70抗体",
+                priority="essential",
+                purpose="明确病因",
+                expected_impact="区分主诊断",
+                feasibility_note="抽血可行",
+            )
+        ],
+        narrative_report_md="# Stage 2",
+    )
+    trace = MDDTrace(
+        run_id="abc01",
+        timestamp="20261222_110000",
+        case_id="03",
+        ablation_mode="A+B+C",
+        case_views=views,
+        initial_opinions={"pulmonology": opinion},
+        latest_opinions={"pulmonology": opinion},
+        merged_evidence=MergedEvidenceSummary(),
+        falsification_result=FalsificationResult(
+            triggered=True,
+            baseline_state=DiagnosticAxisState(imaging_pattern="UIP型", primary_etiology="ASS"),
+            fusion_records=[
+                DiscountedFusionRecord(
+                    axis="imaging_pattern",
+                    candidates=["UIP型", "NSIP型"],
+                    original_top="UIP型",
+                    fused_top="NSIP型",
+                    revised=True,
+                    fused_beliefs={"nsip": 0.65, "uip": 0.15},
+                    fused_uncertainty=0.20,
+                    discounted_sources={"radiology": 0.30},
+                    outcome="revised_by_discounting",
+                    audit_note="剥夺低可靠粗标签否决权",
+                )
+            ],
+            probes_used=2,
+        ),
+        gating_audit=GatingAuditResult(
+            baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="ASS"),
+            partitioned_gaps=[
+                PartitionedGapItem(
+                    gap_id="G1",
+                    item="抗Scl-70抗体",
+                    bucket="diagnostic",
+                    source_items=["抗Scl-70抗体"],
+                    rationale="鉴别主病因",
+                    worst_case_hypothesis="强阳性",
+                )
+            ],
+            minimal_flipping_set=["抗Scl-70抗体"],
+            locked_stage=2,
+            locking_rationale="最小翻转集非空锁定 Stage 2",
+            probes_used=2,
+        ),
+        decision=decision,
+        metrics=MDDRunMetrics(
+            ablation_mode="A+B+C",
+            active_specialties=["pulmonology"],
+            has_hrct=False,
+            arbitration_rounds_used=1,
+            falsification_rounds_used=1,
+            boundary_probes_used=4,
+        ),
+    )
+    html_out = render_mdd_html(trace)
+    assert "机制 B 对比证伪与可靠度折扣融合审计" in html_out
+    assert "机制 C 诊断与安全解耦门控审计" in html_out
+    assert "剥夺低可靠粗标签否决权" in html_out
+    assert "最小翻转集非空锁定 Stage 2" in html_out
+    # 确认均位于 audit-only 区块内，盲评模式隐藏
+    audit_idx = html_out.index("六、科研评测指标与全链路审计留痕")
+    assert html_out.index("机制 B 对比证伪与可靠度折扣融合审计") > audit_idx
+    assert html_out.index("机制 C 诊断与安全解耦门控审计") > audit_idx
+
+
+def test_render_mdd_html_renders_real_case_id() -> None:
+    views = build_case_views(make_case_input("10128866"))
+    opinion = SpecialistOpinion(case_id="10128866", specialty="pulmonology", clinical_summary="摘要")
+    decision = MDDDecision(
+        case_id="10128866",
+        ablation_mode="A",
+        final_stage=1,
+        stage_rationale="材料不足",
+        recommended_workups=[
+            RecommendedWorkup(
+                item="基线病史",
+                priority="essential",
+                purpose="明确方向",
+                expected_impact="决定初判",
+                feasibility_note="床旁问诊可行",
+            )
+        ],
+        narrative_report_md="# 纪要\n\n**病例编号**：10128866\n\n正文。",
+    )
+    trace = MDDTrace(
+        run_id="r1",
+        timestamp="20261222_152058",
+        case_id="10128866",
+        ablation_mode="A",
+        case_views=views,
+        initial_opinions={"pulmonology": opinion},
+        latest_opinions={"pulmonology": opinion},
+        merged_evidence=MergedEvidenceSummary(),
+        decision=decision,
+        metrics=MDDRunMetrics(
+            ablation_mode="A",
+            active_specialties=["pulmonology"],
+            has_hrct=False,
+            arbitration_rounds_used=0,
+        ),
+    )
+
+    shown_html = render_mdd_html(trace)
+    assert "<title>ILD-MDD 会诊产物报告 · 10128866</title>" in shown_html
+    assert "<span><strong>病例编号：</strong>10128866</span>" in shown_html
+    assert "<strong>病例编号</strong>：10128866" in shown_html
+    assert "研究标识：" not in shown_html
+
+
+def test_render_mdd_html_groups_workups_by_category() -> None:
+    views = build_case_views(make_case_input("03"))
+    opinion = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="摘要")
+    decision = MDDDecision(
+        case_id="03",
+        ablation_mode="A+C",
+        final_stage=2,
+        stage_rationale="待补诊断鉴别项",
+        conclusions=[
+            DiagnosticConclusion(
+                diagnosis="抗合成酶综合征相关ILD",
+                priority="primary",
+                support_strength="strong",
+                rationale="抗体阳性",
+                supporting_fact_ids=["S1"],
+                supporting_specialties=["pulmonology"],
+            )
+        ],
+        recommended_workups=[
+            RecommendedWorkup(
+                item="抗Scl-70抗体",
+                priority="essential",
+                category="diagnostic",
+                purpose="排查重叠",
+                expected_impact="决定归属",
+                feasibility_note="抽血可行",
+            ),
+            RecommendedWorkup(
+                item="静息动脉血气",
+                priority="essential",
+                category="safety_baseline",
+                purpose="评估低氧",
+                expected_impact="安全底座",
+                feasibility_note="床旁可行",
+            ),
+            RecommendedWorkup(
+                item="完整肺功能",
+                priority="optional",
+                category="auxiliary_followup",
+                purpose="定量严重度",
+                expected_impact="建立基线",
+                feasibility_note="稳定后补查",
+            ),
+        ],
+        narrative_report_md="# 纪要\n\n正文。",
+    )
+    trace = MDDTrace(
+        run_id="r2",
+        timestamp="20261222_160000",
+        case_id="03",
+        ablation_mode="A+C",
+        case_views=views,
+        initial_opinions={"pulmonology": opinion},
+        latest_opinions={"pulmonology": opinion},
+        merged_evidence=MergedEvidenceSummary(),
+        decision=decision,
+        metrics=MDDRunMetrics(
+            ablation_mode="A+C",
+            active_specialties=["pulmonology"],
+            has_hrct=False,
+            arbitration_rounds_used=0,
+        ),
+    )
+
+    shown_html = render_mdd_html(trace)
+    idx_diag = shown_html.index('<h4 style="margin: 14px 0 8px 0;">诊断鉴别与分流</h4>')
+    idx_safe = shown_html.index('<h4 style="margin: 14px 0 8px 0;">安全基线与合并症评估</h4>')
+    idx_aux = shown_html.index('<h4 style="margin: 14px 0 8px 0;">辅助评估与暂缓项</h4>')
+    assert idx_diag < idx_safe < idx_aux
+    assert "pill-indigo" in shown_html
+    assert "pill-amber" in shown_html

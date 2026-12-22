@@ -9,7 +9,7 @@ from pydantic_ai.models import Model
 
 from configs.llm_config import LLMParams
 from llm.client import ProgressCallback, run_agent_sync
-from schemas.case_views import RadiologyView, anonymous_case_id
+from schemas.case_views import RadiologyView, normalize_case_id
 from schemas.radiology_reading import (
     FindingStatus,
     HRCTPattern,
@@ -461,7 +461,7 @@ def backfill_hrct_reading(
         return output
 
     parts = [
-        f"case_id: {anonymous_case_id(case_id)}",
+        f"case_id: {normalize_case_id(case_id)}",
         f"scan_metadata:\n{format_scan_metadata_for_agent(series, quant_record)}",
     ]
     obs_block = "\n\n".join(f"[{rec.obs_id}]\n{rec.text}" for rec in ct_trace)

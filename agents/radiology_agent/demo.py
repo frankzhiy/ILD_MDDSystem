@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -43,7 +44,7 @@ from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import LLMParams, load_llm_config
 from llm.client import run_agent_sync
-from schemas.case_views import BaseAnchors, RadiologyView, anonymous_case_id
+from schemas.case_views import BaseAnchors, RadiologyView
 from tools.ct_input import DicomSeriesInfo, research_series, research_stack, scan_unique_series, select_visual_series
 from tools.ct_metadata import format_scan_metadata, format_scan_metadata_for_agent
 from tools.ct_quant import (
@@ -488,7 +489,7 @@ def main() -> None:
 
     if contains_identity(f"{anchors.age or ''} {anchors.sex or ''}"):
         raise ValueError("人口学信息中检测到影像登记标识，请核对输入")
-    case_id = anonymous_case_id(study.study_uid)
+    case_id = "ILD-" + sha256(study.study_uid.encode()).hexdigest()[:12]
     view = RadiologyView(base_anchors=anchors, hrct_dicom_path=str(args.images_dir))
 
     llm_cfg = load_llm_config("radiology", config_path=args.config)

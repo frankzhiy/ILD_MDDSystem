@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 from pathlib import Path
 
 from agents.radiology_agent.agent import run_radiology_review
@@ -11,7 +12,7 @@ from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import load_llm_config
 from intake.run import load_case_views
-from schemas.case_views import BaseAnchors, RadiologyView, anonymous_case_id
+from schemas.case_views import BaseAnchors, RadiologyView, normalize_case_id
 from tools.ct_metadata import format_scan_metadata
 from tools.ct_quant import format_quant_for_prompt
 
@@ -26,7 +27,10 @@ def _load_radiology_view(
 ) -> tuple[str, RadiologyView]:
     if input_file is None:
         assert dicom_path is not None
-        case_id = anonymous_case_id(case_id_override or str(dicom_path.resolve()))
+        if case_id_override and case_id_override.strip():
+            case_id = normalize_case_id(case_id_override)
+        else:
+            case_id = "ILD-" + sha256(str(dicom_path.resolve()).encode()).hexdigest()[:12]
         view = RadiologyView(
             base_anchors=BaseAnchors(age=age, sex=sex),
             hrct_dicom_path=str(dicom_path),

@@ -109,3 +109,54 @@ def test_mdd_decision_and_trace_round_trip() -> None:
     restored = MDDTrace.model_validate_json(trace.model_dump_json())
     assert restored.decision.conclusions[0].diagnosis == "抗合成酶综合征相关 ILD"
     assert restored.metrics.false_gaps_resolved == 1
+    assert restored.metrics.falsification_rounds_used == 0
+    assert restored.metrics.boundary_probes_used == 0
+    assert restored.falsification_result is None
+    assert restored.gating_audit is None
+
+
+def test_mdd_decision_requires_medication_chunk_in_cited_guidelines() -> None:
+    import pytest
+    from pydantic import ValidationError
+    from schemas.mdd_state import MedicationPlan, TreatmentGuidance
+
+    tg = TreatmentGuidance(
+        medications=[
+            MedicationPlan(
+                drug="模拟药",
+                scope="reference",
+                dose="5 mg",
+                route="口服",
+                frequency="每日一次",
+                duration="一周复评",
+                adjustment="不耐受时暂停",
+                rationale="参考方案",
+                missing_inputs=["肝功能"],
+                chunk_id="chk-tx-missing",
+            )
+        ],
+        core_strategy="明确诊断后评估治疗方向。",
+        pre_treatment_safety="核查肝肾功能及血常规。",
+        supportive_and_comorbidity_care="对症支持治疗。",
+        monitoring_and_followup="定期复评。",
+        cited_guidelines=[],
+    )
+    with pytest.raises(ValidationError, match="每项药物方案都须绑定已引用的用药指南"):
+        MDDDecision(
+            case_id="03",
+            ablation_mode="A",
+            final_stage=3,
+            stage_rationale="明确诊断。",
+            conclusions=[
+                DiagnosticConclusion(
+                    diagnosis="抗合成酶综合征相关 ILD",
+                    priority="primary",
+                    support_strength="strong",
+                    rationale="抗体阳性。",
+                    supporting_fact_ids=["P1"],
+                    supporting_specialties=["rheumatology"],
+                )
+            ],
+            treatment_guidance=tg,
+            narrative_report_md="# 报告",
+        )

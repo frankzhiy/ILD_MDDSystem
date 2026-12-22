@@ -24,7 +24,3 @@ chair:
   max_tokens: 32768
   timeout: 180.0
   max_steps: 8
-
-reporter:
-  profile: gemini-4-neon
-  max_steps: 3

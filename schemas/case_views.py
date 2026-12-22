@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
-import re
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, field_validator
@@ -11,17 +9,15 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator
 Polarity = Literal["positive", "negative", "pending", "neutral"]
 
 
-def anonymous_case_id(value: str) -> str:
-    """本地编号与导入的文件名均不直接充当研究标识。已生成的编号可重复导入。"""
-    value = value.strip()
-    if not value:
+def normalize_case_id(value: str) -> str:
+    """去除首尾空白并校验非空，全链路原样保留病例编号（不做哈希）。"""
+    cleaned = value.strip()
+    if not cleaned:
         raise ValueError("病例编号不能为空")
-    if re.fullmatch(r"ILD-[a-f0-9]{24}", value):
-        return value
-    return "ILD-" + sha256(value.encode()).hexdigest()[:24]
+    return cleaned
 
 
-CaseId = Annotated[str, AfterValidator(anonymous_case_id)]
+CaseId = Annotated[str, AfterValidator(normalize_case_id)]
 
 
 class Measurement(BaseModel):

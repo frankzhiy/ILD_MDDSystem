@@ -60,6 +60,32 @@ HRCTPattern = Literal[
     "无法归类",
 ]
 
+HRCTSignKey = Literal[
+    "craniocaudal",
+    "symmetry",
+    "axial",
+    "subpleural_sparing",
+    "reticulation",
+    "traction_bronchiectasis",
+    "honeycombing",
+    "architectural_distortion",
+    "lobar_volume_loss",
+    "ggo",
+    "consolidation",
+    "nodules",
+    "mosaic_attenuation",
+    "air_trapping",
+    "three_density_sign",
+    "cysts",
+    "emphysema_bullae",
+    "lymphadenopathy",
+    "pleural_effusion",
+    "pleural_thickening",
+    "pleural_calcification",
+    "pulmonary_artery",
+    "esophagus",
+]
+
 _NON_COMPONENT_PATTERNS = frozenset({"混合型", "无法归类"})
 
 

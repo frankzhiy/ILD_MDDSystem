@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from intake.parse import parse_ild_record
+from intake.run import resolve_case_id
 from schemas.case_views import CaseInput
 from tests.factories import make_ild_record_json
 
@@ -97,3 +98,21 @@ def test_registration_repeated_in_retained_content_stops_intake() -> None:
     payload["data"]["complaint"]["chief_complaint"] = "测试身份近来气促"
     with pytest.raises(ValueError, match="登记身份"):
         parse_ild_record(CaseInput(case_id="demo", record_json=payload))
+
+
+def test_resolve_case_id_priority_and_ignores_patient_name() -> None:
+    payload = make_ild_record_json(
+        record_id="ILD-DB8C04317912",
+        patient_name="张三",
+        registration_number=" 10128866 ",
+    )
+    assert resolve_case_id(payload, case_id="OVERRIDE-01") == "OVERRIDE-01"
+    assert resolve_case_id(payload) == "10128866"
+    payload_no_reg = make_ild_record_json(
+        record_id="ILD-DB8C04317912",
+        patient_name="张三",
+        registration_number="   ",
+    )
+    assert resolve_case_id(payload_no_reg) == "ILD-DB8C04317912"
+    fallback_id = resolve_case_id({"data": {"registration": {"patient_name": "张三"}}})
+    assert fallback_id.startswith("ILD-") and "张三" not in fallback_id

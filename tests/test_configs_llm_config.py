@@ -60,7 +60,6 @@ def test_env_credentials_plus_yaml_params(
         "rheumatology",
         "pathology",
         "chair",
-        "reporter",
     ):
         role_cfg = load_llm_config(role)
         assert role_cfg.model
@@ -75,10 +74,8 @@ def test_env_credentials_plus_yaml_params(
     assert chair_params.max_tokens == 32768
     assert chair_params.max_steps == 8
     assert load_llm_params("radiology").reasoning_effort == "low"
-    reporter_params = load_llm_params("reporter")
-    assert reporter_params.model == "gemini-4-neon"
-    assert reporter_params.temperature == 0.35
-    assert reporter_params.max_steps == 3
+    with pytest.raises(ValueError, match="reporter"):
+        load_llm_params("reporter")
 
 
 def test_custom_yaml_and_explicit_overrides(tmp_path: Path) -> None:
@@ -181,11 +178,11 @@ def test_repo_model_profiles_switch_and_keep_role_overrides() -> None:
     assert gpt_chair.max_steps == 8
     assert load_llm_params("pulmonology", profile="gpt-6.2-sol").reasoning_effort == "medium"
 
-    neon_reporter = load_llm_params("reporter", profile="gemini-4-neon")
-    assert neon_reporter.model == "gemini-4-neon"
-    assert neon_reporter.temperature == 0.35
-    assert neon_reporter.top_p == 1.0
-    assert neon_reporter.max_tokens == 8192
+    neon_chair = load_llm_params("chair", profile="gemini-4-neon")
+    assert neon_chair.model == "gemini-4-neon"
+    assert neon_chair.temperature == 0.35
+    assert neon_chair.top_p == 1.0
+    assert neon_chair.max_tokens == 32768
 
 
 def test_model_profile_merge_precedence_and_validation(tmp_path: Path) -> None:

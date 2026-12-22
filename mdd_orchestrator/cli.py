@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
@@ -19,11 +20,60 @@ from dotenv import load_dotenv
 from intake.run import case_from_payload
 from mdd_orchestrator.treatment import treatment_lines
 from mdd_orchestrator.workflow import run_mdd_workflow
-from schemas.case_views import CaseInput, CaseViews, anonymous_case_id
+from schemas.case_views import CaseInput, CaseViews, normalize_case_id
+from schemas.mdd_decision import MDDTrace
 from schemas.mdd_state import AblationMode
 
 _DEFAULT_CASES_DIR = _REPO_ROOT / "data" / "cases"
 _DEFAULT_IMAGES_DIR = _REPO_ROOT / "data" / "images"
+_CASE_INDEX_FIELDS: tuple[str, ...] = (
+    "timestamp",
+    "ablation_mode",
+    "case_id",
+    "source_file",
+    "source_record_id",
+    "final_stage",
+    "run_id",
+    "output_dir",
+)
+
+
+def _append_local_case_index(
+    *,
+    trace: MDDTrace,
+    input_file: Path,
+    source_record_id: str,
+    saved_dir: Path,
+) -> Path:
+    """将研究编号与原病例文件的对照关系仅追加至 data/case_run_index.csv（不入 outputs/）。"""
+    index_path = _DEFAULT_CASES_DIR.parent / "case_run_index.csv"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_saved = saved_dir.resolve()
+    resolved_root = _REPO_ROOT.resolve()
+    try:
+        output_dir_text = str(resolved_saved.relative_to(resolved_root))
+    except ValueError:
+        output_dir_text = str(resolved_saved)
+
+    write_header = not index_path.exists() or index_path.stat().st_size == 0
+    encoding = "utf-8-sig" if write_header else "utf-8"
+    with index_path.open("a", encoding=encoding, newline="") as fp:
+        writer = csv.DictWriter(fp, fieldnames=_CASE_INDEX_FIELDS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(
+            {
+                "timestamp": trace.timestamp,
+                "ablation_mode": trace.ablation_mode,
+                "case_id": trace.case_id,
+                "source_file": input_file.name,
+                "source_record_id": source_record_id,
+                "final_stage": trace.decision.final_stage,
+                "run_id": trace.run_id,
+                "output_dir": output_dir_text,
+            }
+        )
+    return index_path
 
 
 def _prompt_yes_no(prompt: str, *, default: bool = True) -> bool:
@@ -68,6 +118,26 @@ def _resolve_case_file(raw_target: str) -> Path:
     raise FileNotFoundError(
         f"未找到病例文件 {raw_target!r}（已检查当前路径及 {_DEFAULT_CASES_DIR}）"
     )
+
+
+_ABLATION_MODES: tuple[AblationMode, ...] = ("A", "A+B", "A+C", "A+B+C")
+
+
+def _prompt_ablation_mode() -> AblationMode:
+    print("\n=== 请选择消融实验模式 ===")
+    for idx, mode in enumerate(_ABLATION_MODES, start=1):
+        suffix = "（默认基线）" if mode == "A" else ""
+        print(f"  {idx}. {mode}{suffix}")
+    while True:
+        raw = input("输入编号或模式名 [默认 1: A] > ").strip()
+        if not raw:
+            return "A"
+        if raw.isdecimal() and 1 <= int(raw) <= len(_ABLATION_MODES):
+            return _ABLATION_MODES[int(raw) - 1]
+        normalized = raw.upper().replace(" ", "")
+        if normalized in _ABLATION_MODES:
+            return cast(AblationMode, normalized)
+        print("未匹配到有效模式，请输入 1-4 或 A / A+B / A+C / A+B+C。")
 
 
 def _interactive_select() -> tuple[Path, Path | None]:
@@ -121,7 +191,7 @@ def _load_input(
 
     views = CaseViews.model_validate(payload)
     if case_id_override:
-        views.case_id = anonymous_case_id(case_id_override)
+        views.case_id = normalize_case_id(case_id_override)
     if dicom_path is not None:
         views = views.model_copy(
             update={
@@ -157,9 +227,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--case-id", default=None, help="Optional case ID override.")
     parser.add_argument(
         "--mode",
-        choices=("A",),
-        default="A",
-        help="Ablation mode (currently only 'A' is implemented; B/C pending).",
+        choices=("A", "A+B", "A+C", "A+B+C"),
+        default=None,
+        help="Ablation mode: A, A+B, A+C, or A+B+C (default: A).",
     )
     parser.add_argument("--max-rounds", type=int, default=2, help="Max arbitration rounds (default: 2).")
     parser.add_argument(
@@ -174,7 +244,6 @@ def main(argv: list[str] | None = None) -> None:
 
     load_dotenv(_REPO_ROOT / ".env", override=False)
 
-    mode = cast(AblationMode, args.mode)
     max_rounds = args.max_rounds
     max_ct_probes = args.max_ct_probes
 
@@ -183,8 +252,12 @@ def main(argv: list[str] | None = None) -> None:
         if not sys.stdin.isatty():
             parser.error("非交互式终端下请提供 input_file 路径或病例名称。")
         input_file, auto_dicom = _interactive_select()
+        mode: AblationMode = (
+            cast(AblationMode, args.mode) if args.mode is not None else _prompt_ablation_mode()
+        )
         dicom_path = None if args.no_dicom else (args.dicom if args.dicom is not None else auto_dicom)
     else:
+        mode = cast(AblationMode, args.mode) if args.mode is not None else "A"
         input_file = _resolve_case_file(args.input_file)
         dicom_path = (
             None
@@ -196,6 +269,11 @@ def main(argv: list[str] | None = None) -> None:
         input_file,
         dicom_path=dicom_path,
         case_id_override=args.case_id,
+    )
+    source_record_id = (
+        str(case_input.record_json.get("record_id") or "").strip()
+        if case_input is not None
+        else ""
     )
     if args.no_dicom and case_views is not None:
         case_views.radiology_view.hrct_dicom_path = None
@@ -229,14 +307,24 @@ def main(argv: list[str] | None = None) -> None:
         for line in treatment_lines(decision.treatment_guidance):
             print(f"  - {line}")
     if saved_dir is not None:
-        html_path = saved_dir / "report.html"
+        index_path = _append_local_case_index(
+            trace=trace,
+            input_file=input_file,
+            source_record_id=source_record_id,
+            saved_dir=saved_dir,
+        )
+        stem = saved_dir.name
+        html_path = saved_dir / f"{stem}.html"
+        if not html_path.is_file():
+            html_path = saved_dir / "report.html"
         print("\n生成产物:")
         print(f"  - 离线交互报告 (HTML): {html_path}")
-        print(f"  - 结构化决策 (JSON):  {saved_dir / 'decision.json'}")
-        print(f"  - 临床会诊纪要 (MD):   {saved_dir / 'report.md'}")
-        print(f"  - 全链路留痕 (Trace):  {saved_dir / 'trace.json'}")
+        print(f"  - 结构化决策 (JSON):  {saved_dir / f'{stem}_decision.json'}")
+        print(f"  - 临床会诊纪要 (MD):   {saved_dir / f'{stem}.md'}")
+        print(f"  - 全链路留痕 (Trace):  {saved_dir / f'{stem}_trace.json'}")
+        print(f"  - 本地病例对照表 (仅本地敏感索引): {index_path}")
         if is_interactive and html_path.is_file():
-            if _prompt_yes_no("\n是否在浏览器中打开离线报告 report.html？", default=True):
+            if _prompt_yes_no(f"\n是否在浏览器中打开离线报告 {html_path.name}？", default=True):
                 webbrowser.open(html_path.resolve().as_uri())
 
 

@@ -37,7 +37,7 @@ from configs.ct_quant_config import CTQuantConfig
 from configs.ct_reader_config import CTReaderConfig
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import run_agent_sync
-from schemas.case_views import RadiologyView, anonymous_case_id
+from schemas.case_views import RadiologyView, normalize_case_id
 from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
 from schemas.radiology_reading import HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion
@@ -394,7 +394,7 @@ def run_radiology_review(
     on_progress: Callable[[str], None] | None = None,
 ) -> RadiologyRunResult:
     """执行影像专科独立初评，返回强校验 SpecialistOpinion 及视觉、定量与检索留痕。"""
-    case_id = anonymous_case_id(case_id)
+    case_id = normalize_case_id(case_id)
     with managed_specialist_model("radiology", model, config) as (
         resolved_model,
         params,
@@ -568,7 +568,7 @@ def run_radiology_recheck(
     if ct_session is None and not prior_ct_trace:
         raise ValueError("影像 Pass 2 复核需要有效 CT 会话或本次初评 CT 观察记录")
 
-    case_id = anonymous_case_id(case_id)
+    case_id = normalize_case_id(case_id)
     with managed_specialist_model("radiology", model, config) as (
         resolved_model,
         params,

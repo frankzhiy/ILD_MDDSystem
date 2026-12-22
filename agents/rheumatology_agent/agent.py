@@ -27,7 +27,7 @@ from agents.specialist_runtime import (
 )
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
-from schemas.case_views import RheumatologyView, anonymous_case_id
+from schemas.case_views import RheumatologyView, normalize_case_id
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ragflow.retrieve import (
@@ -147,7 +147,7 @@ def run_rheumatology_review(
     on_progress: ProgressCallback | None = None,
 ) -> RheumatologyRunResult:
     """执行风湿免疫专科独立初评，返回强校验 SpecialistOpinion 与 RAG 检索记录。"""
-    case_id = anonymous_case_id(case_id)
+    case_id = normalize_case_id(case_id)
     with managed_specialist_model("rheumatology", model, config) as (
         resolved_model,
         params,

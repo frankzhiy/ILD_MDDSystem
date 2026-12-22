@@ -33,7 +33,7 @@
 | `docs/SPECIALIST_AGENT_SPEC.md` | 四科通用的专科 Agent 定位、静态团队规约、提示词规范与验收标准 | 新建或重构任何专科 Agent 必读 |
 | `docs/DEV_PLAYBOOK.md` | 逐单开发流程、交付检查表 | 改动任何模块前必读 |
 | `docs/GLOSSARY.md` | 项目术语与禁用别名 | 新增术语必须先登记 |
-| `tools/ct_input.py` | DICOM 目录按序列和 `SOPInstanceUID` 去重，提取序列参数，供视觉与定量工具分别选片 | 同一实例按路径排序保留首份，按实际帧数计数。缺少实例编号时保留文件。 |
+| `tools/ct_input.py` | DICOM 目录按序列和 `SOPInstanceUID` 去重、硬过滤衍生/非胸序列、轻量物理抽样校验（含肺容积/均 HU/FOV）与跨采集物理呼吸相判定，供视觉与定量工具分别选片 | 同一实例按路径排序保留首份；保留 5mm 等厚层不丢弃；多于一次有效胸部检查时报错要求人工确认。 |
 | `tools/ct_metadata.py` | 记录视觉预处理几何参数，统一生成影像科与报告的技术说明 | 与原始序列、定量测量分开呈现 |
 | `tools/ct_reader/` | 现有 HRCT 纯英文 3D 视觉感知工具（封装 `MLX-Reason-CT`，含 DICOM 选片、缓存与追问会话） | 外部只读工具，仅在外部通过接口与 `configs/` 参数调用，不改动底层模型与推理 |
 | `tools/ct_quant/` | 常驻 3D CT 全分辨率定量分割与几何测量工具（跨独立 `totalseg` 环境调用 `TotalSegmentator`，产出 `Q1` 与质控图） | 通过 `configs/ct_quant.yaml` 隔离调度，先于 `ct_reader` 执行并释放显存 |
@@ -56,11 +56,11 @@ ILD_MDDSystem/
 ├── agents/                      # 各专科 Agent、共用运行时与唯一静态规约
 │   ├── shared_mental_model.md   #   全队唯一静态团队规约
 │   ├── specialist_runtime.py    #   专科共用运行时原语
-│   ├── radiology_agent/         #   agent.py + reading_sheet.py + cli.py + demo.py + prompts/
+│   ├── radiology_agent/         #   agent.py + reading_sheet.py + cli.py + demo.py + audit_images.py + prompts/
 │   ├── pulmonology_agent/       #   agent.py + cli.py + prompts/
 │   ├── rheumatology_agent/      #   agent.py + cli.py + prompts/
 │   └── pathology_agent/         #   仅在病例含已回报肺/纵隔组织病理时条件激活
-├── mdd_orchestrator/            # 团队级 LangGraph StateGraph、主持人、双层输出、离线 HTML 与 Trace（强基线 A 已落地；B/C 待接入）
+├── mdd_orchestrator/            # 团队级 LangGraph StateGraph、主持人、边界探针、机制 B/C、双层输出、离线 HTML 与 Trace
 ├── tools/                       # 外部非 Agent 可调用工具（ct_reader/、ct_quant/、ragflow/）
 ├── data/                        # 输入病例数据（cases/、images/）
 ├── models/                      # 本地大模型权重（只读）
@@ -104,7 +104,7 @@ ILD_MDDSystem/
 各专科 Agent 的通用定位、提示词标准、RAG 挂载护栏与工程验收要求见 [SPECIALIST_AGENT_SPEC.md](./SPECIALIST_AGENT_SPEC.md)。总体遵循**「硬边界 + 原则驱动」**：视角隔离、专科知识库可见池与诊断阶段边界由代码与工具护栏物理锁定；红线之内不写死线性推理脚本或候选数量配额，由专科医生围绕当前病例实际线索与矛盾自适应推理和查证，并通过**强 Schema 与事实/指南溯源校验**约束输出，禁止跳过证据链直接猜测诊断名称：
 
 1. **影像 Agent（Radiology）**
-   * **选片**：同次检查中优先原生轴位，避免优先使用明确标注的呼气、俯卧或有对比剂记录的序列。优先间距规则的序列，再取层厚与层间距两者较大值更小的序列。层间距取切片位置在法向上的相邻距离中位数，缺乏足够位置时保留标签来源。采样相当时，视觉优先肺核或锐利核，定量优先常规核，再按层厚、层间距、帧数及默认显示窗排序。常见核名按厂商及通用名称识别，未知核保持未分类。选择依据记录与次优序列的首个差异。
+   * **选片**：同次检查先硬过滤衍生投影/非诊断序列（`LOCALIZER`/`SCOUT`/`MIP`/`MINIP`/`VR`/`VNC`/`IODINE`/剂量与协议截图等）及非胸部序列（结合序列描述、部位标签与轻量像素抽样粗估体内肺含气容积 `< 0.25 L` 双校验；标签误标为非胸但物理含肺的序列仍保留）。过滤后若存在多次胸部检查（多 `StudyInstanceUID`）则明确报错要求人工确认 T0。有效序列中结合中英文标签（含 `IN`/`EX`）与跨采集时间物理呼吸相判定识别吸/呼气相，并识别俯卧与对比剂线索。优选顺序：原生轴位 > 完整胸腔视野（局部小视野软降级）> 非呼气/非俯卧 > 平扫 > 间距均匀 > 临床层厚分档（黄金薄层 `0.5–1.5 mm` > 超薄 `< 0.5 mm` > 亚薄层 `1.5–3.0 mm` > 厚层 `3.0–5.5 mm` > 极厚 `> 5.5 mm`，绝不丢弃仅有厚层的病例）> 重建核（视觉优先肺核/锐利核，定量优先常规核）> 层厚与层间距细分 > 默认显示窗 > 帧数。重建核支持 GE、Siemens、Philips（含 `L`）、Canon/Toshiba、联影、东软常见核名，未知核保持未分类。选择依据记录与次优序列的首个差异。
    * **参数留痕与推理脱敏**：DICOM 选片的 `parameters` 记录设备、重建核、层厚、实际层间距及标签、像素间距和默认显示窗。视觉序列的 `alternatives` 为同次检查的其他可用序列，其中可能含定量所用序列。视觉处理参数记录在 `CT1.ct_geometry` 并通过 `format_scan_metadata` 展示于演示、Markdown 与 HTML 审计视图；而通过 `format_scan_metadata_for_agent` 喂给影像 Agent 大脑的参数仅保留临床扫描参数（排除重采样 `2×2×2 mm`、`192×192×192` 裁剪及主动告警式缺失呼气/俯卧提示）。未标注时相不能判定未采集。
    * **工具挂载**：`tools/ct_quant/`（常驻全分辨率 3D 分割与几何测量清单 `Q1`）+ `tools/ct_reader/`（纯英文基线观察 `CT1`、固定 4 项 Pass 1 多维度预读 `CT2`–`CT5` 与 Pass 2 聚焦追问）+ 影像学指南 RAG（开放全部 11 个诊断域）。
    * **独立初评（Pass 1）与后置回填**：有影像时先运行 `ct_quant`，待子进程退出释放显存后，使用 [英文盲读提示词](../agents/radiology_agent/prompts/ct_overview.md) 调用 `ct_reader` 一次（`CT1`），再顺序执行 [Pass 1 固定预读短问](../agents/radiology_agent/prompts/ct_pass1_probes.md)（`CT2`–`CT5`），仅提供图像。影像 Agent 主推理产出纯净 `SpecialistOpinion`（专注标准化 HRCT 影像模式识别与胸内伴随线索，不越界下临床终诊）；主推理完成后由独立的无工具后置步骤 `backfill_hrct_reading` 将 `CT1`–`CT5`、`Q1`、Pass 2 定向核查问答及结论中实际观察到的征象客观回填至 `HRCTReadingRecord`（团队编排中仅在初评结束产出 `radiology_reading_initial`，若发生 Pass 2 复核则在仲裁全部结束后与 `evidence_merge` 并行更新 `radiology_reading_latest`，跳过中间轮次重复回填；扫描参数与 `Q1` 肺动脉 2D/3D 实测备注及差异提醒由代码直填，肺动脉四态判定交由影像科综合评估，不以固定阈值覆写；Pass 2 遇 `limited_by_exam` 受限征象严禁回填为 `absent`；四态征象 `明确无`/`未见报告`/`有`/`受限无法评估`，选受限无法评估时必填 `unassessable_reason`；分布项与吸气质量区分 `未明确`/`受限无法评估`，细分属性未描述标 `未细化`）供医生审阅与 Pass 2 记忆，且不写入共享板。初评不注册 `inspect_ct`。
@@ -164,7 +164,7 @@ CaseInput（ild-record/3.1 JSON + HRCT）
    ▼  node: emit_decision       双层输出：MDDDecision(JSON) + 叙述性 MDD 报告 + Trace
 ```
 
-以上节点名为状态机图节点 ID（定义见 §2.1）；`mdd_orchestrator/` 按职责拆分为 `workflow.py`、`chair.py`、`reporter.py`、`treatment.py`、`html_renderer.py`、`cli.py`、`clear_cache.py`（独立清理 `ct_reader` / `ct_quant` 磁盘缓存），后续机制 B 与机制 C 分别独立落位 `mechanism_b.py` 与 `mechanism_c.py`。
+以上节点名为状态机图节点 ID（定义见 §2.1）；`mdd_orchestrator/` 按职责拆分为 `workflow.py`、`chair.py`、`boundary_probe.py`、`mechanism_b.py`、`mechanism_c.py`、`reporter.py`、`treatment.py`、`html_renderer.py`、`cli.py`、`clear_cache.py`（独立清理 `ct_reader` / `ct_quant` 磁盘缓存）。
 
 ### 4.2 核心数据契约（Contract-First，按消费方收敛）
 
@@ -189,31 +189,26 @@ CaseInput（ild-record/3.1 JSON + HRCT）
 
 ---
 
-## 6. 核心待研究机制（B & C）的接口定义与占位说明
+## 6. 核心科研机制（B & C）的解耦实现
 
-> **重要开发约束与乐高式插拔原则**：机制 B 与机制 C 是本课题的核心科研创新点。两者必须在代码层面与强基线 `A` 保持**低耦合、可插拔（Lego-style）**：
-> * 强基线 `A` 统一沉淀团队共享板（`SharedMDDState`）、受控解封复核派发与影像 `Pass 2` 复用通道、全局证据合并以及统一的 `GatingDecision` / `MDDDecision` / `MDDRunMetrics` 评测契约；
-> * **机制 B 叠加式插拔**：开启 `A+B` / `A+B+C` 时，`mechanism_b.py` 仅在 `chair_arbitration` 节点内**叠加**于常规仲裁之上，复用同一套 `TargetedQuery` / `QueryResponse` 与专科复核通道，不入侵任何专科初评提示词或内部实现；
-> * **机制 C 替换式插拔**：开启 `A+C` / `A+B+C` 时，`mechanism_c.py` 仅在 `evidence_gating` 节点内替换基线主持人裁决实现，消费相同的 `SharedMDDState` 并输出相同的 `GatingDecision` 契约，保证双层报告与评测维度在四组消融模式间完全同构。
+> **乐高式插拔原则**：机制 B 与机制 C 共用隔离边界探针 `mdd_orchestrator/boundary_probe.py`（复用 `chair` 模型并压低推理强度），与强基线 `A` 完全解耦且互不导入，支持 CLI 一键切换 `A` / `A+B` / `A+C` / `A+B+C`：
+> * **机制 B 叠加式插拔**（`mdd_orchestrator/mechanism_b.py`）：仅在 `A+B` / `A+B+C` 的 `chair_arbitration` 节点内于基线常规仲裁收敛后运行，最多追加 1 次主动证伪复核（单独记入 `falsification_rounds_used` 与 `round_source="mechanism_b"`），复用现有 `TargetedQuery` / `QueryResponse` 与影像 `Pass 2` 通道，零修改专科初评代码；
+> * **机制 C 替换式插拔**（`mdd_orchestrator/mechanism_c.py`）：仅在 `A+C` / `A+B+C` 的 `evidence_gating` 节点内替换基线门控判定，输出硬约束给 `chair.py` 共享的 `synthesize_gating_decision`，保证 `GatingDecision`、Stage 3 治疗方案校验与下游报告在四组消融模式间完全同构。
 
-### 6.1 机制 B（团队级 — 跨学科证伪机制，压制幻觉与过度自信）
-* **职责定位**：主动暴露多专科间的隐性矛盾与集体幻觉，防止“互相附和”。
+### 6.1 机制 B（团队级 — 可靠性感知对比证伪与可靠度折扣融合）
+* **职责定位**：以对比解释（$\text{CXp}$）向内探测已观测证据集，主动识别脆弱承重前提并抑制盲目共识；以 Shafer 可靠度折扣与 Dempster 正交融合在团队层补偿弱感知短板，严守角色边界且不内置病种或单征象特判。
 * **输入 / 输出契约**：
-  * 输入：`SharedMDDState`（当前各专科 `SpecialistOpinion`）。
-  * 输出：`FalsificationResult`（是否触发质询、定位到的冲突/脆弱节点或承重证据、派发给指定专科的定向质询问题或影像 Pass 2 复核指令）。
-* **待研究占位说明（Placeholder）**：
-  * **触发策略**：倾向于由客观结构信号（跨专科诊断冲突、推理链断裂、排他风险，或竞争假设下的承重证据脆弱性）驱动；模型自报置信度校准较差，是否及如何使用待后续实验论证，默认不作为唯一触发器。
-  * **备选路线 · 层级推理图比对**：将特定问题下各专科的推理思路转化为**受限层级图结构**，由主持人比对不同专科的推理图节点与支持边，精准定位冲突或无证据跳跃节点后再发起质询。
-  * **备选路线 · 已观测证据最小证伪支点（反事实删改探针）**：不依赖专科间的表面分歧，强制拉出当前主诊断 `H1` 与最强竞争诊断 `H2`；先粗筛少量候选承重证据（上限 `K_B`），再由代码在隔离沙盒中程序化删改或取反单条已观测证据，并发实测 `H1` / `H2` 是否翻转，定位“一推翻即令主诊断坍塌”的最小证伪支点。若该支点源自低可靠或受视角隔离影响的证据（如 `ct_reader` Pass 1 不确定征象），则派发定向核查或影像 Pass 2 复核。调用开销为线性 `O(K_B)`。
+  * 输入：`SharedMDDState`、团队层只读 `HRCTReadingRecord`（不透传给其他专科，守住 C1 隔离）、`raw_ct_observations` 与 `ct_quant`。
+  * 契约复用：`DiagnosticAxisState.imaging_pattern` 直接复用权威 14 项 `HRCTPattern` 闭集；`ObservedEvidenceItem.sign_key` 直接复用权威 23 项 `HRCTSignKey` 闭集；`boundary_probe.py` 对 `primary_etiology` 采用通用字符清洗 + 仅字面不同且均非空时的无状态轻量语义等价判定，不维护手工病种别名表。
+  * 输出：`FalsificationResult`（含基线轴状态、对比支点集、确定性可靠度 $\alpha$、定向复核请求与答复、折扣融合记录、降权支点与改判指令）。
+* **核心算法**：候选承重证据抽取（上限 5 条；`disputed_axes` 强制使用简短规范标签，禁止长括号解释子句）→ 并发留一删改边界探针定位实证对比支点 → 对全部 23 项 `HRCTSignKey` 统一按 `unassessable` / `not_reported` / 明确阴性 / 阳性细分字段完整度占比（覆盖单值与列表字段）、全部 20 项极性征象的跨观察中英文矛盾检测与 `limited_by_exam` 封顶计算客观可靠度 $\alpha \in [0.25, 1.0]$ → 对低可靠或跨模态张力支点拦截派发最多 2 条去偏置 `verify_conflict` 复核（影像复核完成后即时刷新 `radiology_reading_latest` 并跳过 `evidence_merge` 重复回填）→ 复核后重算各参会专科 $\alpha'$ 并在 `imaging_pattern` 与 `primary_etiology` 双轴对称执行 Shafer 折扣融合（默认开启轻量语义匹配并在 CLI 路径复用 `chair` 客户端：`primary_etiology` 判定同一疾病细分修饰等价而不产生假翻转，`imaging_pattern` 仅匹配显式陈述的模式或回退核对影像阅片主模式，绝不把纯临床病名硬编码翻译为影像模式；多源同轴直接正交融合；单源独占轴低可靠且 $\Omega > m(\text{orig})$ 时依据反事实退化候选解除强支持锁死；高可靠坐实证据维持原判）。
 
-### 6.2 机制 C（团队级 — 最小充分证据门控，压制过度小心与盲目拒答）
-* **职责定位**：在全局证据层面区分“缺了就不能断的决定性缺口”与“虽不完美但已足够决策的非决定性缺失”，精准判定系统应停在 Stage 1、Stage 2 还是 Stage 3。
+### 6.2 机制 C（团队级 — 诊断与安全解耦分桶 + 最坏情况决策不变性门控）
+* **职责定位**：依据 Pauker–Kassirer 双阈值与 Minimax-VoI / 溯因充分性（$\text{AXp}$）向外探测未观测缺口集，抑制防御性保守与检查单膨胀。
 * **输入 / 输出契约**：
-  * 输入：`SharedMDDState`（含经过机制 B 质询/复核后的最新证据与 RAG 指南约束）。
-  * 输出：`GatingDecision`（`stage: Literal[1, 2, 3]`、决定性证据缺口清单、是否允许收敛诊断的依据）。
-* **待研究占位说明（Placeholder）**：
-  * **备选路线 · 指南证据树下钻**：针对当前候选诊断，将临床指南诊断门槛按预设 Schema 拆解为带 `AND` / `OR` 逻辑的**证据树/图结构**，把病例已有证据与各科上报的缺失项映射到不可再分的**最小原子叶子节点（已证实 / 已排除 / 缺失）**，核销已被 `OR` 替代或仅用于严重度评估的辅助项后，基于叶子节点满足度给出客观门控结论。
-  * **备选路线 · 缺失证据最坏情况决策不变性检验（反事实代入探针）**：与机制 B 的已观测证据删改构成严格对偶，无需预建静态图或树。在核销跨科假缺失后，由代码对剩余原子缺失项（共 `|M|` 项）并发执行隔离沙盒检验——逐项代入针对 `(H1, H2)` 最不利的临床合理结果，结合指南片段评判主诊断是否翻转，收敛出**最小翻转集**（若单项均未翻转，放行 Stage 3 前追加一次同向联合最坏情况检验以防多域联合漏判，仍保持线性开销 `O(|M|)`）。翻转集为空则输出 Stage 3；存在极小翻转集（兼顾无创优先）则输出 Stage 2 并仅建议该集合；基线严重残缺导致无法锚定稳定候选方向则输出 Stage 1 拒诊。
+  * 输入：`SharedMDDState`（含 `merged_evidence` 与最新分歧状态）。
+  * 输出：`GatingAuditResult`（分桶清单、单向与联合最坏探测记录、最小翻转集、安全移交项、锁定阶段与依据）以及同构 `GatingDecision`。
+* **核心算法**：将 `true_gaps` 与 `pending_gaps` 解耦分桶为 `diagnostic`（上限 6 项且必填临床最不利假设；仅限真正未查/待回报且由既有客观异常线索直接驱动的单一结果，**严禁否定病历已客观回报的阳性化验/体征，严禁对无对应线索空白项脑补复合剧情**）、`treatment_safety`（不翻转慢性主诊断的急症/肿瘤/安全基线，移交 Stage 3 治疗方案）、`auxiliary`、`infeasible` → 并发执行一阶最坏情况注入边界探针收敛最小翻转集（单项均不翻转时追加一次联合最坏情况兜底检验）→ 确定性锁死 `Stage 1 / 2 / 3`（无稳定锚定或无至少中等支持候选锁 Stage 1；存在未解核心分歧或最小翻转集非空锁 Stage 2 并仅限缩 `category="diagnostic"` 的核心检查规模，`safety_baseline` 独立分组不占诊断名额且校验禁止单条标题打包堆砌；其余锁 Stage 3），经 `output_validator` 硬校验后成文。
 
 ---
 
@@ -227,9 +222,9 @@ CaseInput（ild-record/3.1 JSON + HRCT）
 * `A + B + C`：完整双向校准系统（叠加 B + 切入 C）。
 
 ### 7.2 双层输出（Dual-Layer Output）与离线交互报告
-* **结构化层（`decision.json`）**：用于自动化客观指标与消融评测，包含 `ablation_mode`、`final_stage (1-3)`、`stage_rationale`、`conclusions`（区分 `primary` 主结论与 `secondary` 次要观点，每条均附**跨专科事实/CT 观察编号 `supporting_fact_ids`**、参会白名单内支持专科、限制点与真实一致的指南引用）、`recommended_workups`（含优先级与指南依据）、`resolved_conflicts`、`unresolved_conflicts`、`resolved_false_gaps`、`pending_gaps`、`true_gaps`、`cited_guideline_ids` 、`treatment_guidance` 与 `metrics`。
-* **叙述层（`report.md`）**：采用**「骨架代码锁定 + 逐段临床润色」**，由 `reporter` 模型逐段产出流畅临床叙述后，由代码确定性锁定 `Stage`、主次结论名称与定位、参会专科列表、检查项目与优先级及全量去重采信指南书名拼装成文，治疗部分由代码直接从终判生成，报告模型不得另写给药安排。
-* **离线交互产物报告（`report.html`）**：单文件零外部依赖 HTML，支持**「临床盲评视图」**（隐藏消融模式与审计元数据）与**「科研审计视图」**一键切换，在影像科评估附近独立展示**「三维定量影像分析」**（核心 KPI、五肺叶容积与三档 HU 衰减区间分布、SVG 密度分布直方图、大血管 2D/3D 差异提醒及 base64 内嵌的大血管/食管/五肺叶多平面质控图，盲评视图默认可见），并可展开查看主次结论逐点事实/CT 观察原文溯源与指南原文片段、各专科初评与复核前后对比、每轮仲裁质询记录（含 `consult` / `verify_conflict` 意图标识）、假缺失核销、影像科后置回填完整结构化阅片记录以及 `raw_ct_observation`。
+* **结构化层（`<stem>_decision.json`）**：用于自动化客观指标与消融评测，包含 `ablation_mode`、`final_stage (1-3)`、`stage_rationale`、`conclusions`（区分 `primary` 主结论与 `secondary` 次要观点，每条均附**跨专科事实/CT 观察编号 `supporting_fact_ids`**、参会白名单内支持专科、限制点与真实一致的指南引用）、`recommended_workups`（含优先级与指南依据）、`resolved_conflicts`、`unresolved_conflicts`、`resolved_false_gaps`、`pending_gaps`、`true_gaps`、`cited_guideline_ids` 、`treatment_guidance` 与 `metrics`。
+* **叙述层（`<stem>.md`）**：不设 `reporter` LLM 角色，由 `mdd_orchestrator/reporter.py` **纯代码确定性渲染**（一份真相、零二次扩写、零延迟与 Token 成本），按临床阅读习惯依次输出「抬头（`case_id`、`Stage`、参会专科，不含消融模式）→ 一、会诊结论（结论置顶 + 决策深度依据）→ 二、下一步检查安排（按 `diagnostic` / `safety_baseline` / `auxiliary_followup` 分栏，可行性说明仅出现一次）→ 三、治疗方案与用药指导（Stage 3 原值直出）→ 四、各专科会诊意见（各科最终摘要）→ 五、参考指南（按文献去重汇总要点）」。
+* **离线交互产物报告（`<stem>.html`）**：单文件零外部依赖 HTML（与运行目录同名，便于脱离目录分发审计），抬头与 `<title>` 直接显示 `case_id`（优先登记号 `registration_number`，回退 `record_id`），支持**「临床盲评视图」**（隐藏消融模式与审计元数据）与**「科研审计视图」**一键切换，在科研审计视图下按需展开机制 B 证伪与折扣融合表、机制 C 缺口分桶与翻转审计表；在影像科评估附近独立展示**「三维定量影像分析」**（核心 KPI、五肺叶容积与三档 HU 衰减区间分布、SVG 密度分布直方图、大血管 2D/3D 差异提醒及 base64 内嵌的大血管/食管/五肺叶多平面质控图，盲评视图默认可见），并可展开查看主次结论逐点事实/CT 观察原文溯源与指南原文片段、各专科初评与复核前后对比、每轮仲裁质询记录（含 `consult` / `verify_conflict` 意图标识与 `round_source`）、假缺失核销、影像科后置回填完整结构化阅片记录以及 `raw_ct_observation`。
 
 ### 7.3 可复现与 Trace 日志
-每次病例运行在 `outputs/mdd/<case_id>_<ablation_mode>_<timestamp>_<run_id>/` 下完整落盘 `decision.json`、`report.md`、`report.html` 与 `trace.json`（含 `run_id`、时间戳、消融模式、各角色模型非敏感参数 `llm_metadata`、外部工具非敏感运行配置 `tool_metadata`（`ragflow` / `ct_reader` / `ct_quant`）、各专科初评与复核前后 `SpecialistOpinion`、影像科初评与复核后 `HRCTReadingRecord`、仲裁轮次记录、RAGFlow 召回片段原文（同会话向模型返回时对重复片段去重提示，Trace 保留完整召回）、`tools/ct_reader` 原始返回 `raw_ct_observation`、`MDDRunMetrics`（含各节点耗时与逐次 LLM 步数/重试/Token/思考用量 `llm_calls`）与最终 `MDDDecision`）。
+每次病例运行在 `outputs/mdd/<ablation_mode>/<stem>/`（`<ablation_mode>` ∈ `A` / `A+B` / `A+C` / `A+B+C`，`<stem>` 为 `<case_id>_<timestamp>_<safe_mode>_<run_id>`，其中 `<case_id>` 优先取登记号 `registration_number`，回退 `record_id`）下完整落盘 `<stem>_decision.json`、`<stem>.md`、`<stem>.html` 与 `<stem>_trace.json`（全链路使用同一 `case_id`，含 `run_id`、时间戳、消融模式、各角色模型非敏感参数 `llm_metadata`、外部工具非敏感运行配置 `tool_metadata`（`ragflow` / `ct_reader` / `ct_quant`）、各专科初评与复核前后 `SpecialistOpinion`、影像科初评与复核后 `HRCTReadingRecord`、仲裁轮次记录、可选 `falsification_result` 与 `gating_audit`、RAGFlow 召回片段原文（同会话向模型返回时对重复片段去重提示，Trace 保留完整召回）、`tools/ct_reader` 原始返回 `raw_ct_observation`、`MDDRunMetrics`（含 `falsification_rounds_used`、`boundary_probes_used`、各节点耗时与逐次 LLM 步数/重试/Token/思考用量 `llm_calls`）与最终 `MDDDecision`）。CLI 落盘同时将仅本地可见的 `病例编号 ↔ 原病例文件 / record_id ↔ 输出目录` 对照关系追加至 `data/case_run_index.csv`（位于 `outputs/` 之外且不入 Git）。

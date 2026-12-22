@@ -25,7 +25,7 @@ from agents.pulmonology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, PulmonologyView, anonymous_case_id
+from schemas.case_views import BaseAnchors, CaseInput, PulmonologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tests.factories import make_case_input
@@ -267,7 +267,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     )
 
     # 强制对齐 case_id 与 specialty
-    assert run_result.opinion.case_id == anonymous_case_id("case_16")
+    assert run_result.opinion.case_id == "case_16"
     assert run_result.opinion.specialty == "pulmonology"
     assert len(run_result.retrieval_trace) == 1
     assert run_result.retrieval_trace[0].chunks[0].chunk_id == "chk-hp-01"
@@ -286,8 +286,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
 
     # 验证非对称临床隔离：共享完整脱敏临床与化验记录，不含身份隐私与病理/CT
     prompt_text = captured_user_prompts[0]
-    assert "case_16" not in prompt_text
-    assert anonymous_case_id("case_16") in prompt_text
+    assert "case_16" in prompt_text
     assert "无吸烟史" in prompt_text
     assert "MPO阳性" in prompt_text
     assert "白元占" not in prompt_text
@@ -564,12 +563,12 @@ def test_pulmonology_recheck_isolation_prior_citations_and_retry() -> None:
     assert attempts == 2
     assert "抗EJ阳性" not in captured_prompts[0]
     assert recheck_res.result.responses[0].status == "not_recorded"
-    assert recheck_res.result.updated_opinion.case_id == anonymous_case_id("case_16")
+    assert recheck_res.result.updated_opinion.case_id == "case_16"
     assert recheck_res.result.updated_opinion.specialty == "pulmonology"
 
 
 def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
-    # 1) 真实 chunk_id 但 document_name 张冠李戴触发 ModelRetry
+    # 1) 真实 chunk_id 但 document_name 不一致时自动对齐权威文件名，不触发重试
     doc_attempts = 0
 
     def respond_bad_doc(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -589,19 +588,10 @@ def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> Non
                     )
                 ]
             )
-        if doc_attempts == 2:
-            bad_doc = _opinion_payload(chunk_id="chk-hp-01")
-            bad_doc["cited_guidelines"][0]["document_name"] = "wrong_guideline.pdf"
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
-            )
+        bad_doc = _opinion_payload(chunk_id="chk-hp-01")
+        bad_doc["cited_guidelines"][0]["document_name"] = "wrong_guideline.pdf"
         return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_opinion_payload(chunk_id="chk-hp-01"),
-                )
-            ]
+            parts=[ToolCallPart(tool_name="final_result", args=bad_doc)]
         )
 
     res_doc = run_pulmonology_review(
@@ -611,7 +601,7 @@ def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> Non
         config=LLMParams(max_steps=6),
         retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
     )
-    assert doc_attempts == 3
+    assert doc_attempts == 2
     assert res_doc.opinion.cited_guidelines[0].document_name == "056_1-s2.0-S0012369221006863-main.pdf"
 
     # 2) 编造不存在的 fact_id 触发 ModelRetry

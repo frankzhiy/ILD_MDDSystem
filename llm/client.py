@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+import copy
 from threading import Lock
 import time
 from typing import Any, TypeVar
@@ -14,10 +15,22 @@ import warnings
 from openai import AsyncOpenAI
 from pydantic_ai import Agent, ModelSettings, RunContext, UsageLimits
 from pydantic_ai.agent import AgentRunResult
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelOverloadedError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
     OutputToolResultEvent,
     PartStartEvent,
 )
@@ -25,12 +38,46 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.usage import RunUsage
 
 from configs.llm_config import LLMConfig, load_llm_config
 from schemas.mdd_decision import LLMCallMetrics
 
 OutputT = TypeVar("OutputT")
 ProgressCallback = Callable[[str], None]
+
+_MAX_TRANSPORT_RETRIES = 2
+_TRANSPORT_RETRY_BASE_DELAY = 1.5
+_MAX_TRANSPORT_RETRY_AFTER = 15.0
+
+
+def _is_retryable_transport_error(exc: BaseException) -> bool:
+    """判定是否为可重试的瞬时连接/服务异常（显式排除超时，避免静默白等）。"""
+    if isinstance(exc, ModelTimeoutError):
+        return False
+    if isinstance(exc, ModelHTTPError) and exc.provider_retry_hint is False:
+        return False
+    return isinstance(
+        exc,
+        (
+            ModelConnectionError,
+            ModelRateLimitError,
+            ModelUnavailableError,
+            ModelServerError,
+            ModelOverloadedError,
+        ),
+    )
+
+
+def _transport_retry_delay(exc: BaseException, attempt: int) -> float:
+    """计算传输层重试退避秒数，优先遵守合理范围内的 provider retry_after。"""
+    if (
+        isinstance(exc, ModelAPIError)
+        and exc.retry_after is not None
+        and 0.0 <= exc.retry_after <= _MAX_TRANSPORT_RETRY_AFTER
+    ):
+        return float(exc.retry_after)
+    return _TRANSPORT_RETRY_BASE_DELAY * (2**attempt)
 
 
 class _LLMUsageRecorder:
@@ -68,18 +115,20 @@ def _record_run_metrics(
     on_progress: ProgressCallback | None,
 ) -> None:
     usage = run_result.usage
-    retries = sum(
-        1
+    retry_reasons = [
+        _format_retry_summary(getattr(part, "content", ""))
         for msg in run_result.all_messages()
         for part in getattr(msg, "parts", ())
         if getattr(part, "outcome", None) == "retried"
-    )
+    ]
+    retries = len(retry_reasons)
     metrics = LLMCallMetrics(
         label=label or "agent",
         elapsed_seconds=round(elapsed_seconds, 3),
         requests=int(usage.requests or 0),
         tool_calls=int(usage.tool_calls or 0),
         retries=retries,
+        retry_reasons=retry_reasons,
         input_tokens=int(usage.input_tokens or 0),
         output_tokens=int(usage.output_tokens or 0),
         reasoning_tokens=int(usage.output_reasoning_tokens or 0),
@@ -153,15 +202,35 @@ def run_agent_sync(
     on_progress: ProgressCallback | None = None,
     label: str | None = None,
 ) -> AgentRunResult[OutputT]:
-    """统一同步执行 Agent：支持流式的模型自动启用 SSE 流式接收与轻度进度回调。"""
+    """统一同步执行 Agent：支持流式的模型自动启用 SSE 流式接收、轻度进度回调与单步断流续跑。"""
     run_t0 = time.perf_counter()
+    tag = f"[{label}] " if label else ""
+
     if not _supports_streaming(agent.model):
-        run_result = agent.run_sync(
-            user_prompt,
-            deps=deps,
-            model_settings=model_settings,
-            usage_limits=usage_limits,
-        )
+        run_result: AgentRunResult[OutputT] | None = None
+        for transport_attempt in range(_MAX_TRANSPORT_RETRIES + 1):
+            try:
+                run_result = agent.run_sync(
+                    user_prompt,
+                    deps=deps,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                )
+                break
+            except Exception as exc:
+                if (
+                    not _is_retryable_transport_error(exc)
+                    or transport_attempt >= _MAX_TRANSPORT_RETRIES
+                ):
+                    raise
+                delay = _transport_retry_delay(exc, transport_attempt)
+                if on_progress is not None:
+                    on_progress(
+                        f"{tag}模型连接中断（{type(exc).__name__}），{delay:.1f}s 后重试"
+                        f"（第 {transport_attempt + 1}/{_MAX_TRANSPORT_RETRIES} 次）……"
+                    )
+                time.sleep(delay)
+        assert run_result is not None
         _record_run_metrics(
             run_result,
             label=label,
@@ -170,48 +239,89 @@ def run_agent_sync(
         )
         return run_result
 
-    tag = f"[{label}] " if label else ""
     step = 0
     step_t0 = time.perf_counter()
+    resume_messages: list[ModelMessage] | None = None
+    resume_usage: RunUsage | None = None
 
     async def _handle_stream_events(
         ctx: RunContext[Any],
         events: AsyncIterable[AgentStreamEvent],
     ) -> None:
-        nonlocal step, step_t0
-        del ctx
+        nonlocal step, step_t0, resume_messages, resume_usage
+        if ctx.messages and isinstance(ctx.messages[-1], ModelRequest):
+            resume_messages = list(ctx.messages)
+            resume_usage = copy.deepcopy(ctx.usage)
         got_first_part = False
-        async for ev in events:
-            if isinstance(ev, PartStartEvent) and not got_first_part:
-                got_first_part = True
-                step += 1
-                if on_progress is not None:
-                    elapsed = time.perf_counter() - step_t0
-                    on_progress(f"{tag}第 {step} 步开始流式接收模型输出（{elapsed:.1f}s）")
-            elif isinstance(ev, FunctionToolCallEvent):
-                if on_progress is not None:
-                    on_progress(f"{tag}调用工具：{ev.part.tool_name}")
-            elif isinstance(ev, (OutputToolResultEvent, FunctionToolResultEvent)):
-                if getattr(ev.part, "outcome", None) == "retried":
+        step_incremented_this_call = False
+        try:
+            async for ev in events:
+                if isinstance(ev, PartStartEvent) and not got_first_part:
+                    got_first_part = True
+                    step += 1
+                    step_incremented_this_call = True
                     if on_progress is not None:
-                        retry = getattr(ev.part, "retry", None)
-                        attempt = getattr(retry, "attempt", "?")
-                        max_retries = getattr(retry, "max_retries", "?")
-                        summary = _format_retry_summary(getattr(ev.part, "content", ""))
-                        on_progress(
-                            f"{tag}校验重试（第 {attempt}/{max_retries} 次）：{summary}"
-                        )
-                    step_t0 = time.perf_counter()
+                        elapsed = time.perf_counter() - step_t0
+                        on_progress(f"{tag}第 {step} 步开始流式接收模型输出（{elapsed:.1f}s）")
+                elif isinstance(ev, FunctionToolCallEvent):
+                    if on_progress is not None:
+                        on_progress(f"{tag}调用工具：{ev.part.tool_name}")
+                elif isinstance(ev, (OutputToolResultEvent, FunctionToolResultEvent)):
+                    if getattr(ev.part, "outcome", None) == "retried":
+                        if on_progress is not None:
+                            retry = getattr(ev.part, "retry", None)
+                            attempt = getattr(retry, "attempt", "?")
+                            max_retries = getattr(retry, "max_retries", "?")
+                            summary = _format_retry_summary(getattr(ev.part, "content", ""))
+                            on_progress(
+                                f"{tag}校验重试（第 {attempt}/{max_retries} 次）：{summary}"
+                            )
+                        step_t0 = time.perf_counter()
+        except Exception:
+            if step_incremented_this_call:
+                step -= 1
+            raise
         if got_first_part:
             step_t0 = time.perf_counter()
 
-    run_result = agent.run_sync(
-        user_prompt,
-        deps=deps,
-        model_settings=model_settings,
-        usage_limits=usage_limits,
-        event_stream_handler=_handle_stream_events,
-    )
+    run_result = None
+    for transport_attempt in range(_MAX_TRANSPORT_RETRIES + 1):
+        try:
+            if transport_attempt == 0:
+                run_result = agent.run_sync(
+                    user_prompt,
+                    deps=deps,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                    event_stream_handler=_handle_stream_events,
+                )
+            else:
+                run_result = agent.run_sync(
+                    None if resume_messages else user_prompt,
+                    message_history=resume_messages or None,
+                    usage=resume_usage,
+                    deps=deps,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                    event_stream_handler=_handle_stream_events,
+                )
+            break
+        except Exception as exc:
+            if (
+                not _is_retryable_transport_error(exc)
+                or transport_attempt >= _MAX_TRANSPORT_RETRIES
+            ):
+                raise
+            delay = _transport_retry_delay(exc, transport_attempt)
+            if on_progress is not None:
+                on_progress(
+                    f"{tag}模型连接中断（{type(exc).__name__}），{delay:.1f}s 后重试当前步骤"
+                    f"（第 {transport_attempt + 1}/{_MAX_TRANSPORT_RETRIES} 次）……"
+                )
+            time.sleep(delay)
+            step_t0 = time.perf_counter()
+
+    assert run_result is not None
     _record_run_metrics(
         run_result,
         label=label,

@@ -11,6 +11,8 @@ from schemas.mdd_state import (
     AblationMode,
     ArbitrationRoundRecord,
     ConflictRecord,
+    FalsificationResult,
+    GatingAuditResult,
     GatingDecision,
     GlobalEvidenceGap,
     MergedEvidenceSummary,
@@ -33,6 +35,7 @@ class LLMCallMetrics(BaseModel):
     requests: int = 0
     tool_calls: int = 0
     retries: int = 0
+    retry_reasons: list[str] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
@@ -46,6 +49,8 @@ class MDDRunMetrics(BaseModel):
     active_specialties: list[Specialty]
     has_hrct: bool
     arbitration_rounds_used: int
+    falsification_rounds_used: int = 0
+    boundary_probes_used: int = 0
     recheck_calls_by_specialty: dict[Specialty, int] = Field(default_factory=dict)
     ct_probes_pass1: int = 0
     ct_probes_pass2: int = 0
@@ -85,6 +90,10 @@ class MDDDecision(GatingDecision):
     def _check_conflicts(self) -> MDDDecision:
         if self.final_stage == 3 and any(c.is_core for c in self.unresolved_conflicts):
             raise ValueError("未解核心分歧不能进入 Stage 3")
+        if self.treatment_guidance is not None:
+            ids = {c.chunk_id for c in self.treatment_guidance.cited_guidelines}
+            if any(m.chunk_id not in ids for m in self.treatment_guidance.medications):
+                raise ValueError("每项药物方案都须绑定已引用的用药指南")
         return self
 
 
@@ -107,6 +116,8 @@ class MDDTrace(BaseModel):
     arbitration_rounds: list[ArbitrationRoundRecord] = Field(default_factory=list)
     conflicts: list[ConflictRecord] = Field(default_factory=list)
     merged_evidence: MergedEvidenceSummary
+    falsification_result: FalsificationResult | None = None
+    gating_audit: GatingAuditResult | None = None
     raw_ct_observations: list[CTObservationRecord] = Field(default_factory=list)
     retrieval_traces_by_role: dict[str, list[RetrievalResult]] = Field(default_factory=dict)
     decision: MDDDecision

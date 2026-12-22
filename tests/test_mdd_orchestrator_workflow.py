@@ -18,10 +18,11 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
+from intake.run import case_from_payload
 from mdd_orchestrator.workflow import run_mdd_workflow
 from schemas.case_views import CaseInput, CaseViews
 from schemas.mdd_state import AblationMode
-from tests.factories import make_case_input
+from tests.factories import make_case_input, make_ild_record_json
 from tools.ct_quant import (
     CTQuantRecord,
     EsophagusMetrics,
@@ -325,7 +326,6 @@ def _role_configs() -> dict[str, LLMParams]:
         "rheumatology": LLMParams(max_steps=6),
         "pathology": LLMParams(max_steps=6),
         "chair": LLMParams(max_steps=6),
-        "reporter": LLMParams(max_steps=5, temperature=0.2),
     }
 
 
@@ -585,32 +585,6 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
     return FunctionModel(respond)
 
 
-def _reporter_model() -> FunctionModel:
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args={
-                        "opening_overview": "本次多学科会诊结合临床与影像资料完成系统评估。",
-                        "synthesis_lead": "会诊综合意见明确初步方向并制定针对性检查建议。",
-                        "conclusion_narratives": ["抗 EJ 阳性与雷诺现象支持抗合成酶综合征相关 ILD。"],
-                        "specialty_narratives": {
-                            "radiology": "影像科结合肺实质分布给出评估。",
-                            "pulmonology": "呼吸科结合肺功能弥散受限给出评估。",
-                            "rheumatology": "风湿免疫科结合自身抗体结果给出评估。",
-                        },
-                        "workup_narratives": ["完善肌酶谱检查以评估肌炎活动度并辅助分类。"],
-                        "guideline_summaries": [],
-                    },
-                )
-            ]
-        )
-
-    return FunctionModel(respond)
-
-
 def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> None:
     ct_session = _StubCTSession()
     views = _make_views(has_hrct=True)
@@ -640,13 +614,14 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
                     }
                 ]
             ),
-            "reporter": _reporter_model(),
         },
     )
 
     assert out_dir is not None
+    assert "reporter" not in trace.llm_metadata
+    assert all(c.label != "reporter" for c in trace.metrics.llm_calls)
     assert out_dir.name.endswith(trace.run_id)
-    assert json.loads((out_dir / "decision.json").read_text())["metrics"] == trace.metrics.model_dump()
+    assert json.loads((out_dir / f"{out_dir.name}_decision.json").read_text())["metrics"] == trace.metrics.model_dump()
     assert trace.case_views.radiology_view.hrct_dicom_path is None
     for path in out_dir.iterdir():
         raw = path.read_text()
@@ -662,11 +637,11 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     assert [rnd.conflicts[0].conflict_id for rnd in trace.arbitration_rounds] == ["D1", "D1"]
     assert not trace.arbitration_rounds[0].conflicts[0].resolved
     assert trace.metrics.conflicts_identified == trace.metrics.conflicts_resolved == 1
-    assert (out_dir / "decision.json").is_file()
-    assert (out_dir / "report.md").is_file()
-    assert (out_dir / "trace.json").is_file()
-    assert (out_dir / "report.html").is_file()
-    for filename in ("report.md", "report.html"):
+    assert (out_dir / f"{out_dir.name}_decision.json").is_file()
+    assert (out_dir / f"{out_dir.name}.md").is_file()
+    assert (out_dir / f"{out_dir.name}_trace.json").is_file()
+    assert (out_dir / f"{out_dir.name}.html").is_file()
+    for filename in (f"{out_dir.name}.md", f"{out_dir.name}.html"):
         assert "视觉原始输入" in (out_dir / filename).read_text(encoding="utf-8")
 
     assert trace.metrics.active_specialties == ["radiology", "pulmonology", "rheumatology"]
@@ -729,7 +704,6 @@ def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
                 ],
                 unresolved_on_stop=True,
             ),
-            "reporter": _reporter_model(),
         },
     )
 
@@ -768,7 +742,6 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
                 unresolved_on_stop=False,
                 conclusion_fact_ids=["R2", "CT6"],
             ),
-            "reporter": _reporter_model(),
         },
     )
 
@@ -798,7 +771,6 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
-            "reporter": _reporter_model(),
         },
     )
     assert trace.metrics.arbitration_rounds_used == min(rounds, 1)
@@ -811,15 +783,190 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
     assert trace.decision.final_stage == 2
 
 
-@pytest.mark.parametrize("mode", ["A+B", "A+C", "A+B+C"])
-def test_unimplemented_ablation_modes_raise_not_implemented(mode: AblationMode) -> None:
-    with pytest.raises(NotImplementedError, match="尚未实现"):
-        run_mdd_workflow(
-            case_views=_make_views(has_hrct=False),
-            ablation_mode=mode,
-            save_outputs=False,
-            retriever=_StubRetriever(),
-        )
+@pytest.mark.parametrize("mode", ["A", "A+B", "A+C", "A+B+C"])
+def test_workflow_supports_all_four_ablation_modes_decoupled(mode: AblationMode) -> None:
+    def _ablation_chair_model() -> FunctionModel:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages
+            final_tool = next(t for t in info.output_tools if t.name == "final_result")
+            schema_props = final_tool.parameters_json_schema.get("properties", {})
+            # Mechanism B plan draft
+            if "disputed_axes" in schema_props:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "candidates": [
+                                    {
+                                        "evidence": {
+                                            "evidence_id": "E1",
+                                            "source_specialty": "pulmonology",
+                                            "modality": "clinical_history",
+                                            "statement": "核心呼吸临床线索",
+                                            "supporting_fact_ids": ["S1"],
+                                        },
+                                        "cross_modal_tension": False,
+                                        "tension_summary": "",
+                                        "candidate_query": None,
+                                    }
+                                ],
+                                "disputed_axes": [],
+                            },
+                        )
+                    ]
+                )
+            # Mechanism C partition draft
+            if "items" in schema_props and "resolved_false_gaps" not in schema_props:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "items": [
+                                    {
+                                        "gap_id": "G1",
+                                        "item": "抗Scl-70抗体",
+                                        "bucket": "diagnostic",
+                                        "source_items": ["抗Scl-70抗体"],
+                                        "rationale": "核心鉴别",
+                                        "worst_case_hypothesis": "强阳性",
+                                    }
+                                ]
+                            },
+                        )
+                    ]
+                )
+            # Shared boundary probe
+            if "imaging_pattern" in schema_props and "primary_etiology" in schema_props:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "imaging_pattern": None,
+                                "primary_etiology": "抗合成酶综合征相关ILD",
+                                "anchor_stable": True,
+                                "rationale": "方向稳定",
+                            },
+                        )
+                    ]
+                )
+            # Chair arbitration plan
+            if "dispatched_queries" in schema_props:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "consensus_points": ["同意初评"],
+                                "identified_conflicts": [],
+                                "auto_resolved_queries": [],
+                                "dispatched_queries": [],
+                                "conflicts": [],
+                                "chair_notes": "常规仲裁完成。",
+                            },
+                        )
+                    ]
+                )
+            # Evidence merge
+            if "resolved_false_gaps" in schema_props:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "resolved_false_gaps": [],
+                                "pending_gaps": [],
+                                "true_gaps": [],
+                                "confirmed_key_findings": ["临床线索完整"],
+                                "updated_conflicts": [],
+                            },
+                        )
+                    ]
+                )
+            # Gating decision
+            if "final_stage" in schema_props:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="final_result",
+                            args={
+                                "final_stage": 3,
+                                "stage_rationale": "主诊断稳固且无核心分歧。",
+                                "stage_cited_guidelines": [],
+                                "conclusions": [
+                                    {
+                                        "diagnosis": "抗合成酶综合征相关ILD",
+                                        "priority": "primary",
+                                        "support_strength": "moderate",
+                                        "rationale": "依据临床事实",
+                                        "supporting_fact_ids": ["S1", "R2"],
+                                        "supporting_specialties": ["pulmonology", "rheumatology"],
+                                        "limiting_points": [],
+                                        "cited_guidelines": [],
+                                    }
+                                ],
+                                "recommended_workups": [],
+                                "treatment_guidance": {
+                                    "withholding_reason": "待补齐用药前安全基线后启动个体化方案。",
+                                    "core_strategy": "控制炎症与监测呼吸状态。",
+                                    "pre_treatment_safety": "完善肝肾功与感染排查。",
+                                    "supportive_and_comorbidity_care": "监测氧合。",
+                                    "monitoring_and_followup": "安全条件齐备后复评。",
+                                    "cited_guidelines": [],
+                                },
+                            },
+                        )
+                    ]
+                )
+            raise AssertionError(f"Unexpected output schema keys: {sorted(schema_props)}")
+
+        return FunctionModel(respond)
+
+    def _pulm_with_candidate() -> FunctionModel:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages, info
+            args = _opinion_args("pulmonology", "pulmonology 初评结论", fact_ids=["S1"])
+            args["differential_diagnoses"] = [
+                {
+                    "diagnosis": "抗合成酶综合征相关ILD",
+                    "support_strength": "moderate",
+                    "supporting_fact_ids": ["S1"],
+                    "against_or_limiting_points": [],
+                    "cross_specialty_dependencies": [],
+                    "rationale": "核心呼吸临床线索支持",
+                }
+            ]
+            return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
+
+        return FunctionModel(respond)
+
+    trace, _ = run_mdd_workflow(
+        case_views=_make_views(has_hrct=False),
+        ablation_mode=mode,
+        max_rounds=1,
+        save_outputs=False,
+        retriever=_StubRetriever(),
+        role_configs=_role_configs(),
+        role_models={
+            "radiology": _specialist_model("radiology", has_hrct=False),
+            "pulmonology": _pulm_with_candidate(),
+            "rheumatology": _specialist_model("rheumatology", has_hrct=False),
+            "chair": _ablation_chair_model(),
+        },
+    )
+    assert trace.ablation_mode == mode
+    assert trace.metrics.ablation_mode == mode
+    expect_b = mode in ("A+B", "A+B+C")
+    expect_c = mode in ("A+C", "A+B+C")
+    assert (trace.falsification_result is not None) is expect_b
+    assert (trace.gating_audit is not None) is expect_c
+    if not expect_b and not expect_c:
+        assert trace.metrics.boundary_probes_used == 0
+    else:
+        assert trace.metrics.boundary_probes_used >= 1
+    assert trace.decision.final_stage == 3
 
 
 def test_workflow_propagates_tool_errors_without_swallowing() -> None:
@@ -844,7 +991,6 @@ def test_workflow_propagates_tool_errors_without_swallowing() -> None:
                 "pulmonology": _specialist_model("pulmonology"),
                 "rheumatology": _specialist_model("rheumatology"),
                 "chair": _chair_model_for_workflow(dispatch_round1=[]),
-                "reporter": _reporter_model(),
             },
         )
 
@@ -916,7 +1062,6 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
-            "reporter": _reporter_model(),
         },
     )
     assert trace.ct_quant is quant
@@ -1054,7 +1199,6 @@ def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_ll
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
             "chair": _two_round_chair(),
-            "reporter": _reporter_model(),
         },
     )
     assert trace.metrics.recheck_calls_by_specialty == {"radiology": 2}
@@ -1066,3 +1210,48 @@ def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_ll
     assert trace.radiology_reading_latest.pattern_synthesis.primary_pattern == "NSIP型"
     assert len(trace.metrics.llm_calls) >= 7
     assert trace.metrics.total_llm_requests >= len(trace.metrics.llm_calls)
+
+
+def test_workflow_case_input_preserves_registration_number_end_to_end(tmp_path: Path) -> None:
+    case_input = case_from_payload(
+        make_ild_record_json(
+            record_id="03",
+            patient_name="测试隐私姓名",
+            registration_number="10128866",
+        ),
+        hrct_dicom_path="/fake/03",
+    )
+    trace, out_dir = run_mdd_workflow(
+        case_input=case_input,
+        ablation_mode="A",
+        max_rounds=0,
+        output_dir=tmp_path,
+        save_outputs=True,
+        retriever=_StubRetriever(),
+        ct_session=_StubCTSession(),
+        role_configs=_role_configs(),
+        role_models={
+            "radiology": _specialist_model("radiology"),
+            "pulmonology": _specialist_model("pulmonology"),
+            "rheumatology": _specialist_model("rheumatology"),
+            "chair": _chair_model_for_workflow(dispatch_round1=[]),
+        },
+    )
+    assert trace.case_id == "10128866"
+    assert out_dir is not None
+    assert out_dir.name == f"10128866_{trace.timestamp}_A_{trace.run_id}"
+    html_file = out_dir / f"{out_dir.name}.html"
+    assert html_file.is_file()
+    html_text = html_file.read_text(encoding="utf-8")
+    md_text = (out_dir / f"{out_dir.name}.md").read_text(encoding="utf-8")
+    dec_text = (out_dir / f"{out_dir.name}_decision.json").read_text(encoding="utf-8")
+    trace_text = (out_dir / f"{out_dir.name}_trace.json").read_text(encoding="utf-8")
+
+    assert "<title>ILD-MDD 会诊产物报告 · 10128866</title>" in html_text
+    assert "<strong>病例编号：</strong>10128866" in html_text
+    assert "研究标识：" not in html_text
+    assert "**病例编号**：10128866" in md_text
+    assert '"case_id": "10128866"' in dec_text
+    assert '"case_id": "10128866"' in trace_text
+    for text in (html_text, md_text, dec_text, trace_text):
+        assert "测试隐私姓名" not in text
