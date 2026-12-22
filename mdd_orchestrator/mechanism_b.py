@@ -18,6 +18,7 @@ from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
 from mdd_orchestrator.boundary_probe import (
     are_etiologies_equivalent,
+    are_etiologies_equivalent_batch,
     build_anchor_free_evidence_snapshot,
     does_diagnosis_match_imaging_pattern,
     normalize_etiology_label,
@@ -194,6 +195,17 @@ _SIGN_POLARITY_PATTERNS = _compile_polarity_patterns()
 
 _CONFLICT_POLARITY_PENALTY = 0.70
 _LIMITED_BY_EXAM_CAP = 0.35
+_NOT_RECORDED_CAP = 0.50
+
+_TERSE_NEG_RE = re.compile(
+    r"^\s*(?:no|none|absent|negative)\b|\b(?:not\s+(?:seen|present|identified|evident|observed)|absent|negative)\b|未见|无明确|明确无|不存在|阴性",
+    re.I,
+)
+_TERSE_POS_RE = re.compile(
+    r"\b(?:yes|present|mild|moderate|severe|bilateral|unilateral|diffuse|subpleural|basal|lower|upper|focal|multifocal|extensive)\b|存在|可见|阳性|轻度|中度|重度",
+    re.I,
+)
+_COMPARE_PROMPT_RE = re.compile(r"^\s*compare\s+.+\s+versus\s+", re.I)
 
 
 class CandidatePivotDraft(BaseModel):
@@ -267,16 +279,28 @@ def _has_cross_observation_conflict(
     saw_pos = False
     saw_neg = False
     for rec in raw_ct_observations:
-        text = rec.text or ""
+        text = (rec.text or "").strip()
         if not text:
             continue
         has_neg = bool(neg_re.search(text))
         stripped = neg_re.sub(" ", text) if has_neg else text
         has_pos = bool(pos_re.search(stripped))
-        if has_neg:
-            saw_neg = True
-        if has_pos:
-            saw_pos = True
+        if has_neg or has_pos:
+            if has_neg:
+                saw_neg = True
+            if has_pos:
+                saw_pos = True
+        elif (
+            rec.kind == "probe"
+            and rec.prompt
+            and not _COMPARE_PROMPT_RE.search(rec.prompt)
+            and pos_re.search(rec.prompt)
+        ):
+            # 视觉追问返回简短答复（如 "Bilateral; moderate." / "No; diffuse."）未重复征象名时，结合单征象 prompt 判极性
+            if _TERSE_NEG_RE.search(text):
+                saw_neg = True
+            elif _TERSE_POS_RE.search(text):
+                saw_pos = True
         if saw_pos and saw_neg:
             return True
     return False
@@ -382,13 +406,20 @@ def compute_evidence_reliability(
         for resp in recheck_responses:
             if resp.target_specialty != item.source_specialty:
                 continue
-            if resp.status == "limited_by_exam" and (
+            fids_overlap = (
                 not item_fids
                 or not resp.supporting_fact_ids
                 or bool(item_fids & set(resp.supporting_fact_ids))
-            ):
+            )
+            if not fids_overlap:
+                continue
+            if resp.status == "limited_by_exam":
                 score = min(score, _LIMITED_BY_EXAM_CAP)
                 reasons.append("定向复核明确报告检查条件受限（limited_by_exam）")
+                break
+            if resp.status == "not_recorded":
+                score = min(score, _NOT_RECORDED_CAP)
+                reasons.append("定向复核回报关键佐证或方法学复核未记录（not_recorded）")
                 break
 
     bounded = round(max(0.25, min(1.0, score)), 4)
@@ -565,25 +596,34 @@ def evaluate_discounted_fusion(
         len(discounted_sources) == 1
         and orig_min_alpha < confirm_threshold
         and fused_uncertainty > orig_belief
-        and cf_key
-        and cf_key != orig_key
     ):
-        return DiscountedFusionRecord(
-            axis=axis,
-            candidates=candidates,
-            original_top=original_top,
-            fused_top=cf_clean,
-            revised=True,
-            fused_beliefs=fused_beliefs,
-            fused_uncertainty=fused_uncertainty,
-            discounted_sources=discounted_sources,
-            outcome="revised_by_discounting",
-            audit_note=(
-                f"该轴为单源独占评估且关键支点复核后可靠度偏低（α={orig_min_alpha:.2f}），"
-                f"Shafer 折扣后不确定度 Ω={fused_uncertainty:.2f} 高于原结论信念（{orig_belief:.2f}），"
-                f"解除对 {original_top} 的强支持锁死并将反事实退化候选 {cf_clean} 纳入并列/倾向考量。"
-            ),
-        )
+        fallback_alt = ""
+        if cf_key and cf_key != orig_key:
+            fallback_alt = cf_clean
+        elif axis == "imaging_pattern":
+            for cand in alternative_candidates:
+                if norm_fn(cand) and norm_fn(cand) != orig_key:
+                    fallback_alt = cand
+                    break
+            if not fallback_alt:
+                fallback_alt = "模式待定（需薄层原图复核）"
+        if fallback_alt:
+            return DiscountedFusionRecord(
+                axis=axis,
+                candidates=candidates,
+                original_top=original_top,
+                fused_top=fallback_alt,
+                revised=True,
+                fused_beliefs=fused_beliefs,
+                fused_uncertainty=fused_uncertainty,
+                discounted_sources=discounted_sources,
+                outcome="revised_by_discounting",
+                audit_note=(
+                    f"该轴为单源独占评估且关键支点复核后可靠度偏低（α={orig_min_alpha:.2f}），"
+                    f"Shafer 折扣后不确定度 Ω={fused_uncertainty:.2f} 高于原结论信念（{orig_belief:.2f}），"
+                    f"解除对 {original_top} 的锁死并将竞争/待定候选 {fallback_alt} 纳入并列考量。"
+                ),
+            )
 
     if orig_min_alpha >= confirm_threshold:
         outcome: Literal[
@@ -874,14 +914,30 @@ def _collect_direct_axis_supports(
     semantic_check: bool = False,
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
+    batch_model: Model | None = None,
+    batch_config: LLMConfig | LLMParams | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, dict[str, SupportStrength]]:
-    """仅采集各专科在 differential_diagnoses 中直接、显式陈述该轴候选的支持强度（不做跨病种硬编码翻译）。"""
+    """采集各专科直接投票：imaging_pattern 轴仅采信拥有 CT 一手观测权的影像科（防回音室投票）。"""
     norm_fn = normalize_pattern_label if axis == "imaging_pattern" else normalize_etiology_label
     target_labels = [original_top, *alternatives]
     supports: dict[str, dict[str, SupportStrength]] = {}
 
-    for spec, opinion in state.latest_opinions.items():
+    if axis == "imaging_pattern":
+        eligible_items = (
+            [("radiology", state.latest_opinions["radiology"])]
+            if "radiology" in state.latest_opinions
+            else []
+        )
+    else:
+        eligible_items = list(state.latest_opinions.items())
+
+    # 先完成零 LLM 的字面匹配，收集需语义判定的唯一 (diagnosis, target_label) 对
+    pending_etiology_pairs: list[tuple[str, str]] = []
+    literal_hits: dict[str, dict[str, SupportStrength]] = {}
+    deferred_matches: list[tuple[str, str, str, SupportStrength]] = []
+
+    for spec, opinion in eligible_items:
         spec_map: dict[str, SupportStrength] = {}
         for diff in opinion.differential_diagnoses:
             diag = diff.diagnosis
@@ -892,30 +948,41 @@ def _collect_direct_axis_supports(
                 norm_label = norm_fn(label)
                 if not norm_label:
                     continue
-                matched = norm_diag == norm_label
-                if not matched and semantic_check:
-                    if axis == "primary_etiology":
-                        matched = are_etiologies_equivalent(
-                            diag,
-                            label,
-                            model=model,
-                            config=config,
-                            on_progress=on_progress,
-                        )
-                    else:
-                        matched = does_diagnosis_match_imaging_pattern(
-                            diag,
-                            label,
-                            model=model,
-                            config=config,
-                            on_progress=on_progress,
-                        )
-                if matched:
+                if norm_diag == norm_label:
                     prev = spec_map.get(label)
                     if prev is None or _SUPPORT_MASS[diff.support_strength] > _SUPPORT_MASS[prev]:
                         spec_map[label] = diff.support_strength
+                elif semantic_check:
+                    if axis == "primary_etiology":
+                        pending_etiology_pairs.append((diag, label))
+                        deferred_matches.append((spec, diag, label, diff.support_strength))
+                    elif does_diagnosis_match_imaging_pattern(
+                        diag,
+                        label,
+                        model=model,
+                        config=config,
+                        on_progress=on_progress,
+                    ):
+                        prev = spec_map.get(label)
+                        if prev is None or _SUPPORT_MASS[diff.support_strength] > _SUPPORT_MASS[prev]:
+                            spec_map[label] = diff.support_strength
         if spec_map:
-            supports[spec] = spec_map
+            literal_hits[spec] = spec_map
+
+    supports.update(literal_hits)
+    if axis == "primary_etiology" and deferred_matches:
+        verdicts = are_etiologies_equivalent_batch(
+            pending_etiology_pairs,
+            model=batch_model,
+            config=batch_config,
+            on_progress=on_progress,
+        )
+        for spec, diag, label, strength in deferred_matches:
+            if verdicts.get((diag, label), False):
+                spec_map = supports.setdefault(spec, {})
+                prev = spec_map.get(label)
+                if prev is None or _SUPPORT_MASS[strength] > _SUPPORT_MASS[prev]:
+                    spec_map[label] = strength
 
     if (
         axis == "imaging_pattern"
@@ -1070,6 +1137,8 @@ def finalize_mechanism_b_falsification(
                 semantic_check=semantic_check,
                 model=active_model,
                 config=active_config,
+                batch_model=model,
+                batch_config=config,
                 on_progress=on_progress,
             )
             counterfactual_alt = _find_counterfactual_alternative(
@@ -1114,6 +1183,25 @@ def finalize_mechanism_b_falsification(
                         ):
                             recheck_overturned = True
                             break
+
+            rad_conflict_and_limited = any(
+                p.evidence.source_specialty == "radiology"
+                and p.recheck_dispatched
+                and _has_cross_observation_conflict(p.evidence.sign_key, raw_ct_observations)
+                and any(
+                    r.status == "limited_by_exam"
+                    for r in eid_to_responses.get(p.evidence.evidence_id, ())
+                )
+                for p in updated_pivots
+            )
+            if axis == "imaging_pattern" and rad_conflict_and_limited and not recheck_overturned:
+                # 影像前后观测矛盾且复核受检查条件限制时，强制解除单一模式锁死
+                recheck_overturned = True
+                if not counterfactual_alt:
+                    counterfactual_alt = next(
+                        (c for c in axis_draft.alternative_candidates if norm_fn(c) and norm_fn(c) != norm_orig),
+                        "模式待定（需薄层原图复核）",
+                    )
 
             record = evaluate_discounted_fusion(
                 axis,

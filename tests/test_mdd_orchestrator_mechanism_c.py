@@ -575,3 +575,48 @@ def test_mechanism_c_rejects_negating_existing_positives_and_separates_safety_wo
     assert res.audit.locked_stage == 2
     assert res.audit.minimal_flipping_set == ["抗Scl-70抗体"]
     assert sum(1 for w in res.decision.recommended_workups if w.category == "safety_baseline") == 3
+
+
+def test_mechanism_c_locks_stage2_on_mechanism_b_revision() -> None:
+    stage, rationale = determine_locked_stage(
+        anchor_stable=True,
+        has_moderate_or_strong_candidate=True,
+        has_unresolved_core_conflict=True,
+        minimal_flipping_set=[],
+        has_mechanism_b_revision=True,
+    )
+    assert stage == 2
+    assert "机制 B" in rationale
+
+
+def test_mechanism_c_allows_uncorroborated_single_method_positive_verification() -> None:
+    from mdd_orchestrator.mechanism_c import _allows_uncorroborated_positive_verification
+    from schemas.mdd_state import PartitionedGapItem
+
+    item = PartitionedGapItem(
+        gap_id="G1",
+        item="抗PL-12抗体第二方法复核",
+        bucket="diagnostic",
+        source_items=["抗PL-12抗体第二方法复核"],
+        rationale="单一方法学阳性且无肺外佐证",
+        worst_case_hypothesis="第二方法复核转阴/假阳性",
+    )
+    assert _allows_uncorroborated_positive_verification(
+        item,
+        {"抗PL-12抗体第二方法复核": {"item": "抗PL-12抗体第二方法复核", "reason_needed": "单一方法学阳性缺乏肺外佐证"}},
+        has_downgraded_clinical=False,
+    ) is True
+
+    corroborated_item = PartitionedGapItem(
+        gap_id="G2",
+        item="抗PL-7抗体复核",
+        bucket="diagnostic",
+        source_items=["抗PL-7抗体复核"],
+        rationale="常规质控",
+        worst_case_hypothesis="复核转阴",
+    )
+    assert _allows_uncorroborated_positive_verification(
+        corroborated_item,
+        {"抗PL-7抗体复核": {"item": "抗PL-7抗体复核", "reason_needed": "补录检测批号"}},
+        has_downgraded_clinical=False,
+    ) is False

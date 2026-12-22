@@ -227,20 +227,100 @@ def states_differ(
     return flipped
 
 
+_CONCLUSION_DIMENSION_RE = re.compile(
+    r"模式识别|综合模式|影像模式判定|鉴别诊断|鉴别结论|诊断归类|结论|收口|主次排序|病因归属|最终归类"
+)
+
+
+def _is_conclusion_dimension(dimension: str) -> bool:
+    return bool(_CONCLUSION_DIMENSION_RE.search(dimension or ""))
+
+
+def are_etiologies_equivalent_batch(
+    pairs: Sequence[tuple[str, str]],
+    *,
+    model: Model | None = None,
+    config: LLMConfig | LLMParams | None = None,
+    on_progress: ProgressCallback | None = None,
+    max_workers: int = 4,
+) -> dict[tuple[str, str], bool]:
+    """去重并并发判定多组慢性/主要 ILD 诊断名称是否等价。"""
+    results: dict[tuple[str, str], bool] = {}
+    unique_to_call: dict[tuple[str, str], tuple[str, str]] = {}
+    norm_to_originals: dict[tuple[str, str], list[tuple[str, str]]] = {}
+
+    for raw_a, raw_b in pairs:
+        pair = (raw_a, raw_b)
+        if pair in results:
+            continue
+        norm_a = normalize_etiology_label(raw_a)
+        norm_b = normalize_etiology_label(raw_b)
+        if norm_a == norm_b:
+            results[pair] = True
+            continue
+        if not norm_a or not norm_b:
+            results[pair] = False
+            continue
+        canon_key = (norm_a, norm_b) if norm_a <= norm_b else (norm_b, norm_a)
+        norm_to_originals.setdefault(canon_key, []).append(pair)
+        unique_to_call.setdefault(canon_key, pair)
+
+    if not unique_to_call:
+        return results
+
+    keys = list(unique_to_call.keys())
+    workers = max(1, min(max_workers, len(keys)))
+
+    def _eval_one(canon_key: tuple[str, str]) -> tuple[tuple[str, str], bool]:
+        a_text, b_text = unique_to_call[canon_key]
+        verdict = are_etiologies_equivalent(
+            a_text,
+            b_text,
+            model=model,
+            config=config,
+            on_progress=on_progress,
+        )
+        return canon_key, verdict
+
+    # 外部传入已绑定单一事件循环的异步客户端时退回串行，避免跨线程共享 event loop
+    if workers == 1 or model is not None:
+        evaluated = [_eval_one(k) for k in keys]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(copy_context().run, _eval_one, k) for k in keys]
+            evaluated = [fut.result() for fut in futures]
+
+    for canon_key, verdict in evaluated:
+        for orig_pair in norm_to_originals[canon_key]:
+            results[orig_pair] = verdict
+    return results
+
+
 def build_anchor_free_evidence_snapshot(state: SharedMDDState) -> dict[str, Any]:
-    """构建去锚定的客观证据摘要快照（剥离各科主候选结论名称，减少自我锚定）。"""
+    """构建去锚定的客观证据摘要快照（剥离各科主候选结论名称与纯总结维度，减少自我锚定）。"""
     observations_by_specialty: dict[str, Any] = {}
     for spec, opinion in state.latest_opinions.items():
-        findings = [
+        objective_findings = [
             {
                 "dimension": item.dimension,
                 "finding": item.finding,
                 "fact_ids": list(item.supporting_fact_ids),
             }
             for item in opinion.reasoning_chain
+            if not _is_conclusion_dimension(item.dimension)
         ]
+        # 若过滤后为空，保留原始维度以防极端测试或精简意见丢失全部证据
+        if not objective_findings and opinion.reasoning_chain:
+            objective_findings = [
+                {
+                    "dimension": item.dimension,
+                    "finding": item.finding,
+                    "fact_ids": list(item.supporting_fact_ids),
+                }
+                for item in opinion.reasoning_chain
+            ]
         observations_by_specialty[spec] = {
-            "reasoning_findings": findings,
+            "reasoning_findings": objective_findings,
         }
 
     snapshot: dict[str, Any] = {
@@ -253,21 +333,19 @@ def build_anchor_free_evidence_snapshot(state: SharedMDDState) -> dict[str, Any]
         snapshot["pending_fact_ids"] = list(state.pending_fact_ids)
     if state.ct_quant is not None:
         snapshot["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
-    if state.merged_evidence is not None and state.merged_evidence.confirmed_key_findings:
-        snapshot["confirmed_key_findings"] = list(state.merged_evidence.confirmed_key_findings)
     if state.arbitration_rounds:
         recheck_answers = [
             {
                 "target_specialty": resp.target_specialty,
                 "status": resp.status,
-                "answer": resp.answer,
                 "supporting_fact_ids": list(resp.supporting_fact_ids),
+                "answer": resp.answer,
             }
             for rnd in state.arbitration_rounds
             for resp in rnd.responses
         ]
         if recheck_answers:
-            snapshot["recheck_answers"] = recheck_answers
+            snapshot["recheck_verification_replies"] = recheck_answers
     return snapshot
 
 

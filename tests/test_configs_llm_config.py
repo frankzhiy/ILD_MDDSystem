@@ -65,6 +65,7 @@ def test_env_credentials_plus_yaml_params(
         "rheumatology",
         "pathology",
         "chair",
+        "reporter",
     ):
         role_cfg = load_llm_config(role)
         assert role_cfg.model
@@ -72,22 +73,26 @@ def test_env_credentials_plus_yaml_params(
         assert "api_key" not in role_cfg.safe_metadata()
 
     chair_params = load_llm_params("chair")
-    assert chair_params.provider == "ollama"
-    assert chair_params.model == "qwen4:35b-a3b-nvfp4"
-    assert chair_params.reasoning_effort == "high"
-    assert chair_params.temperature == 0.6
-    assert chair_params.top_p == 0.95
+    assert chair_params.provider == "apiyi"
+    assert chair_params.model == "gpt-6.1-sol"
+    assert chair_params.reasoning_effort == "medium"
+    assert chair_params.temperature is None
+    assert chair_params.top_p is None
     assert chair_params.max_tokens == 32768
-    assert chair_params.timeout == 300.0
+    assert chair_params.timeout == 180.0
     assert chair_params.max_steps == 12
     for specialist_role in ("radiology", "pulmonology", "rheumatology", "pathology"):
         sp_params = load_llm_params(specialist_role)
-        assert sp_params.provider == "ollama"
-        assert sp_params.model == "qwen4:35b-a3b-nvfp4"
+        assert sp_params.provider == "apiyi"
+        assert sp_params.model == "gpt-6.1-sol"
         assert sp_params.reasoning_effort == "low"
+        assert sp_params.temperature is None
         assert sp_params.max_steps == (14 if specialist_role == "radiology" else 10)
-    with pytest.raises(ValueError, match="reporter"):
-        load_llm_params("reporter")
+    reporter_params = load_llm_params("reporter")
+    assert reporter_params.provider == "apiyi"
+    assert reporter_params.model == "gemini-4-neon"
+    assert reporter_params.timeout == 240.0
+    assert reporter_params.max_steps == 4
 
 
 def test_custom_yaml_and_explicit_overrides(tmp_path: Path) -> None:
@@ -177,9 +182,9 @@ def test_repo_model_profiles_switch_and_keep_role_overrides() -> None:
     assert local_chair.model == "qwen4:35b-a3b-nvfp4"
     assert local_chair.temperature == 0.6
     assert local_chair.top_p == 0.95
-    assert local_chair.reasoning_effort == "high"
+    assert local_chair.reasoning_effort == "medium"
     assert local_chair.max_tokens == 32768
-    assert local_chair.timeout == 300.0
+    assert local_chair.timeout == 180.0
     assert local_chair.max_steps == 12
 
     qwen_chair = load_llm_params("chair", profile="qwen4-max")
@@ -187,18 +192,28 @@ def test_repo_model_profiles_switch_and_keep_role_overrides() -> None:
     assert qwen_chair.model == "qwen4-max"
     assert qwen_chair.temperature == 0.6
     assert qwen_chair.top_p == 0.95
-    assert qwen_chair.reasoning_effort == "high"
+    assert qwen_chair.reasoning_effort == "medium"
     assert qwen_chair.max_tokens == 32768
-    assert qwen_chair.timeout == 300.0
+    assert qwen_chair.timeout == 180.0
     assert qwen_chair.max_steps == 12
+
+    gpt61_chair = load_llm_params("chair", profile="gpt-6.1-sol")
+    assert gpt61_chair.provider == "apiyi"
+    assert gpt61_chair.model == "gpt-6.1-sol"
+    assert gpt61_chair.reasoning_effort == "medium"
+    assert gpt61_chair.temperature is None
+    assert gpt61_chair.max_tokens == 32768
+    assert gpt61_chair.timeout == 180.0
+    assert gpt61_chair.max_steps == 12
+    assert load_llm_params("pulmonology", profile="gpt-6.1-sol").reasoning_effort == "low"
 
     gpt_chair = load_llm_params("chair", profile="gpt-6.2-sol")
     assert gpt_chair.provider == "apiyi"
     assert gpt_chair.model == "gpt-6.2-sol"
-    assert gpt_chair.reasoning_effort == "high"
+    assert gpt_chair.reasoning_effort == "medium"
     assert gpt_chair.temperature is None
     assert gpt_chair.max_tokens == 32768
-    assert gpt_chair.timeout == 300.0
+    assert gpt_chair.timeout == 180.0
     assert gpt_chair.max_steps == 12
     assert load_llm_params("pulmonology", profile="gpt-6.2-sol").reasoning_effort == "medium"
 
@@ -218,7 +233,7 @@ def test_ollama_provider_skips_apiyi_key_and_supports_base_url_override(
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
 
     for role in ("pulmonology", "chair"):
-        cfg = load_llm_config(role)
+        cfg = load_llm_config(role, profile="qwen4-35b-a3b-nvfp4")
         assert cfg.provider == "ollama"
         assert cfg.base_url == DEFAULT_OLLAMA_BASE_URL
         meta = cfg.safe_metadata()
@@ -226,7 +241,7 @@ def test_ollama_provider_skips_apiyi_key_and_supports_base_url_override(
         assert "api_key" not in meta
 
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/v1")
-    custom_cfg = load_llm_config("chair")
+    custom_cfg = load_llm_config("chair", profile="qwen4-35b-a3b-nvfp4")
     assert custom_cfg.base_url == "http://127.0.0.1:11435/v1"
 
     with pytest.raises(ValidationError):

@@ -260,6 +260,9 @@ class GapFlipProbeRecord(BaseModel):
     flipped: bool
     baseline_etiology: str
     perturbed_etiology: str
+    baseline_pattern: str = ""
+    perturbed_pattern: str = ""
+    flipped_axes: list[str] = Field(default_factory=list)
     rationale: str = ""
 
 

@@ -695,18 +695,43 @@ def synthesize_gating_decision(
                         "请按单项目拆条并合理标注 category（diagnostic / safety_baseline / auxiliary_followup）。"
                     )
             if state.falsification_result is not None:
+                _uncertainty_markers = ("待定", "重叠", "混合", "不除外", "待排", "与", "竞争", "之间", "不确定")
                 for fusion in state.falsification_result.fusion_records:
                     if not fusion.revised:
                         continue
                     for item in decision.conclusions:
-                        if (
-                            item.priority == "primary"
-                            and item.support_strength == "strong"
-                            and _contains_unrevised_strong_pattern(item.diagnosis, fusion.original_top)
-                        ):
+                        if item.priority != "primary":
+                            continue
+                        locks_orig = _contains_unrevised_strong_pattern(item.diagnosis, fusion.original_top)
+                        if not locks_orig:
+                            continue
+                        if fusion.axis == "imaging_pattern":
+                            acknowledges_revision = (
+                                _contains_unrevised_strong_pattern(item.diagnosis, fusion.fused_top)
+                                or any(mark in item.diagnosis for mark in _uncertainty_markers)
+                            )
+                            if not acknowledges_revision:
+                                errors.append(
+                                    f"机制 B 可靠度折扣融合已将影像模式 {fusion.original_top} 修正或解除锁死为 {fusion.fused_top}，"
+                                    f"主要结论不得继续单独锁死原模式 {fusion.original_top}（无论 strong 或 moderate，均须并列体现竞争/待定状态）。"
+                                )
+                        elif item.support_strength == "strong":
                             errors.append(
                                 f"机制 B 可靠度折扣融合已将 {fusion.original_top} 修正为 {fusion.fused_top}，"
                                 f"主要结论不得继续以 strong 锁死原结论 {fusion.original_top}。"
+                            )
+                    if fusion.axis == "primary_etiology":
+                        all_concl_text = " ".join(c.diagnosis for c in decision.conclusions)
+                        has_fused_alt = _contains_unrevised_strong_pattern(all_concl_text, fusion.fused_top)
+                        has_other_alt = any(
+                            _contains_unrevised_strong_pattern(all_concl_text, c)
+                            for c in fusion.candidates
+                            if c != fusion.original_top
+                        )
+                        if not has_fused_alt and not has_other_alt:
+                            errors.append(
+                                f"机制 B 可靠度折扣融合已将主病因 {fusion.original_top} 修正为 {fusion.fused_top}，"
+                                f"结论列表中须纳入 {fusion.fused_top} 或相关对立竞争候选并权衡陈述。"
                             )
 
             def _align_citations(citations: Sequence[GuidelineCitation]) -> list[GuidelineCitation]:

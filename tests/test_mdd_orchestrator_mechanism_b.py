@@ -665,17 +665,33 @@ def test_finalize_mechanism_b_enables_semantic_check_by_default_on_cli_path(
             )
         raise AssertionError(f"unexpected schema: {sorted(schema_props)}")
 
+    outer_models_seen: list[bool] = []
+
     @contextmanager
-    def fake_managed_model(
+    def fake_outer_managed_model(
         role: str,
         model: Any,
         config: Any,
     ) -> Iterator[tuple[FunctionModel, LLMParams]]:
         assert role == "chair"
         assert model is None and config is None
+        outer_models_seen.append(True)
         yield FunctionModel(respond), LLMParams(model="test-model", max_steps=2)
 
-    monkeypatch.setattr(mechanism_b, "managed_specialist_model", fake_managed_model)
+    @contextmanager
+    def fake_inner_managed_model(
+        role: str,
+        model: Any,
+        config: Any,
+    ) -> Iterator[tuple[FunctionModel, LLMParams]]:
+        assert role == "chair"
+        del model, config
+        yield FunctionModel(respond), LLMParams(model="test-model", max_steps=2)
+
+    from mdd_orchestrator import boundary_probe
+
+    monkeypatch.setattr(mechanism_b, "managed_specialist_model", fake_outer_managed_model)
+    monkeypatch.setattr(boundary_probe, "managed_specialist_model", fake_inner_managed_model)
 
     state = SharedMDDState(
         case_id="03",
@@ -743,3 +759,132 @@ def test_finalize_mechanism_b_enables_semantic_check_by_default_on_cli_path(
     assert by_axis["imaging_pattern"].fused_beliefs
     assert by_axis["primary_etiology"].fused_beliefs
     assert set(by_axis["primary_etiology"].discounted_sources.keys()) == {"radiology", "pulmonology", "rheumatology"}
+
+
+def test_mechanism_b_prompt_aware_conflict_and_not_recorded_cap() -> None:
+    from mdd_orchestrator.mechanism_b import _has_cross_observation_conflict
+
+    obs = [
+        CTObservationRecord(
+            obs_id="CT1",
+            kind="overview",
+            prompt="overview",
+            text="Extensive reticular densities. No honeycombing seen.",
+        ),
+        CTObservationRecord(
+            obs_id="CT6",
+            kind="probe",
+            prompt="Evaluate whether honeycombing is clearly present in the lower lobes.",
+            text="Bilateral; moderate.",
+        ),
+    ]
+    assert _has_cross_observation_conflict("honeycombing", obs) is True
+
+    # Compare prompt must not be treated as a single-sign terse positive
+    compare_obs = [
+        CTObservationRecord(
+            obs_id="CT1",
+            kind="overview",
+            prompt="overview",
+            text="No honeycombing seen.",
+        ),
+        CTObservationRecord(
+            obs_id="CT7",
+            kind="probe",
+            prompt="Compare honeycombing versus traction bronchiectasis in the lower lobes.",
+            text="Bilateral; mild.",
+        ),
+    ]
+    assert _has_cross_observation_conflict("honeycombing", compare_obs) is False
+
+    lab_item = ObservedEvidenceItem(
+        evidence_id="EV1",
+        source_specialty="rheumatology",
+        modality="clinical_lab",
+        statement="单项抗PL-12阳性",
+        supporting_fact_ids=["R4"],
+    )
+    score, reasons = compute_evidence_reliability(
+        lab_item,
+        reading=None,
+        raw_ct_observations=[],
+        pending_fact_ids=[],
+        recheck_responses=[
+            QueryResponse(
+                query_id="Q1",
+                target_specialty="rheumatology",
+                status="not_recorded",
+                answer="无复核记录",
+                supporting_fact_ids=["R4"],
+            )
+        ],
+    )
+    assert score == 0.50
+    assert any("not_recorded" in r for r in reasons)
+
+
+def test_mechanism_b_imaging_pattern_blocks_echo_chamber_and_unlocks_low_reliability() -> None:
+    state = SharedMDDState(
+        case_id="03",
+        active_specialties=["radiology", "pulmonology"],
+        has_hrct=True,
+        latest_opinions={
+            "radiology": SpecialistOpinion(
+                case_id="03",
+                specialty="radiology",
+                clinical_summary="影像模式 NSIP型",
+                differential_diagnoses=[
+                    DifferentialCandidate(
+                        diagnosis="NSIP型",
+                        support_strength="moderate",
+                        supporting_fact_ids=["CT1"],
+                        rationale="初评",
+                    )
+                ],
+            ),
+            "pulmonology": SpecialistOpinion(
+                case_id="03",
+                specialty="pulmonology",
+                clinical_summary="转述 NSIP型",
+                differential_diagnoses=[
+                    DifferentialCandidate(
+                        diagnosis="NSIP型",
+                        support_strength="strong",
+                        supporting_fact_ids=["P1"],
+                        rationale="照抄影像初评",
+                    )
+                ],
+            ),
+        },
+    )
+    plan = MechanismBPlan(
+        baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="抗合成酶综合征"),
+        pivots=[],
+        disputed_axes=[
+            DisputedAxisDraft(axis="imaging_pattern", original_top="NSIP型", alternative_candidates=["UIP型"]),
+        ],
+    )
+    # 即使呼吸科写 strong，imaging_pattern 融合不得采信呼吸科回音票
+    from mdd_orchestrator.mechanism_b import _collect_direct_axis_supports
+
+    supports = _collect_direct_axis_supports(
+        state,
+        axis="imaging_pattern",
+        original_top="NSIP型",
+        alternatives=["UIP型"],
+        semantic_check=False,
+    )
+    assert set(supports.keys()) == {"radiology"}
+
+    # 单源低可靠且不确定度大于原信念时，即使无 counterfactual_alternative 也须回退解除锁死
+    rec = evaluate_discounted_fusion(
+        "imaging_pattern",
+        original_top="NSIP型",
+        alternative_candidates=["UIP型"],
+        specialty_supports={"radiology": {"NSIP型": "moderate"}},
+        specialty_alphas={"radiology": 0.35},
+        counterfactual_alternative=None,
+    )
+    assert rec.revised is True
+    assert rec.fused_top == "UIP型"
+    assert rec.outcome == "revised_by_discounting"

@@ -127,8 +127,15 @@ def _render_gating_audit(trace: MDDTrace) -> str:
         for g in ga.partitioned_gaps
     )
     probe_rows = "".join(
-        f"<tr><td>{_esc(p.gap_id)}</td><td>{_esc(p.item)}</td><td>{'翻转' if p.flipped else '不变'}</td>"
-        f"<td>{_esc(p.baseline_etiology)} → {_esc(p.perturbed_etiology)}</td></tr>"
+        f"<tr><td>{_esc(p.gap_id)}</td><td>{_esc(p.item)}</td>"
+        f"<td>{'翻转' + (' (' + ', '.join(p.flipped_axes) + ')' if p.flipped_axes else '') if p.flipped else '不变'}</td>"
+        f"<td>{_esc(p.baseline_etiology)} → {_esc(p.perturbed_etiology)}"
+        + (
+            f"<br><span class=\"muted\">模式：{_esc(p.baseline_pattern or '-')} → {_esc(p.perturbed_pattern or '-')}</span>"
+            if p.baseline_pattern or p.perturbed_pattern
+            else ""
+        )
+        + "</td></tr>"
         for p in ga.diagnostic_probes
     )
     mfs = "、".join(ga.minimal_flipping_set) if ga.minimal_flipping_set else "空"
@@ -158,8 +165,22 @@ def _format_inline_md(text: str) -> str:
     return escaped
 
 
+def _parse_details_summary(raw_summary_inner: str) -> str:
+    """安全解析受控 <summary> 内联内容，仅允许 <strong>...</strong> 标签，其余全部 HTML 转义。"""
+    parts: list[str] = []
+    pos = 0
+    for match in re.finditer(r"<strong>(.*?)</strong>", raw_summary_inner, flags=re.IGNORECASE | re.DOTALL):
+        if match.start() > pos:
+            parts.append(_esc(raw_summary_inner[pos:match.start()]))
+        parts.append(f"<strong>{_esc(match.group(1))}</strong>")
+        pos = match.end()
+    if pos < len(raw_summary_inner):
+        parts.append(_esc(raw_summary_inner[pos:]))
+    return "".join(parts)
+
+
 def _markdown_to_html(md_text: str) -> str:
-    """将受控 Markdown 文本确定性转换为安全 HTML（零外部依赖）。"""
+    """将受控 Markdown 文本确定性转换为安全 HTML（支持多行/嵌套列表与受控折叠 <details> 块，零外部依赖）。"""
     lines = md_text.splitlines()
     blocks: list[str] = []
     idx = 0
@@ -170,6 +191,30 @@ def _markdown_to_html(md_text: str) -> str:
         stripped = line.strip()
         if not stripped:
             idx += 1
+            continue
+
+        # Controlled collapsible <details> block (e.g., reference guidelines)
+        if re.match(r"^<details(?:\s+[^>]*)?>$", stripped, flags=re.IGNORECASE):
+            idx += 1
+            summary_html = ""
+            inner_lines: list[str] = []
+            while idx < n:
+                cur_strip = lines[idx].strip()
+                if re.match(r"^</details>$", cur_strip, flags=re.IGNORECASE):
+                    idx += 1
+                    break
+                summary_match = re.match(
+                    r"^<summary>(.*?)</summary>$", cur_strip, flags=re.IGNORECASE
+                )
+                if summary_match and not summary_html:
+                    summary_html = _parse_details_summary(summary_match.group(1))
+                else:
+                    inner_lines.append(lines[idx])
+                idx += 1
+            inner_html = _markdown_to_html("\n".join(inner_lines))
+            blocks.append(
+                f'<details class="cite-item"><summary>{summary_html or "详情"}</summary>{inner_html}</details>'
+            )
             continue
 
         # Horizontal rule
@@ -215,24 +260,48 @@ def _markdown_to_html(md_text: str) -> str:
             blocks.append(f"<table><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>")
             continue
 
-        # Unordered list
-        if re.match(r"^[-*]\s+", stripped):
-            items: list[str] = []
-            while idx < n and re.match(r"^[-*]\s+", lines[idx].strip()):
-                items.append(re.sub(r"^[-*]\s+", "", lines[idx].strip()))
+        # Unordered or ordered list (supports multi-line indented continuation & nested sub-lists)
+        is_ul = bool(re.match(r"^[-*]\s+", stripped))
+        is_ol = bool(re.match(r"^\d+\.\s+", stripped))
+        if is_ul or is_ol:
+            item_pat = r"^[-*]\s+" if is_ul else r"^\d+\.\s+"
+            tag = "ul" if is_ul else "ol"
+            lis: list[str] = []
+            while idx < n:
+                cur_line = lines[idx]
+                cur_stripped = cur_line.strip()
+                if not cur_stripped:
+                    break
+                cur_indent = len(cur_line) - len(cur_line.lstrip(" "))
+                if cur_indent > 0 or not re.match(item_pat, cur_stripped):
+                    break
+                head = re.sub(item_pat, "", cur_stripped)
                 idx += 1
-            lis = "".join(f"<li>{_format_inline_md(it)}</li>" for it in items)
-            blocks.append(f"<ul>{lis}</ul>")
-            continue
-
-        # Ordered list
-        if re.match(r"^\d+\.\s+", stripped):
-            items = []
-            while idx < n and re.match(r"^\d+\.\s+", lines[idx].strip()):
-                items.append(re.sub(r"^\d+\.\s+", "", lines[idx].strip()))
-                idx += 1
-            lis = "".join(f"<li>{_format_inline_md(it)}</li>" for it in items)
-            blocks.append(f"<ol>{lis}</ol>")
+                sub_paras: list[str] = []
+                sub_bullets: list[str] = []
+                while idx < n:
+                    nxt = lines[idx]
+                    nxt_stripped = nxt.strip()
+                    if not nxt_stripped:
+                        break
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                    if nxt_indent >= 2:
+                        if re.match(r"^[-*]\s+", nxt_stripped):
+                            sub_bullets.append(
+                                f"<li>{_format_inline_md(re.sub(r'^[-*]\s+', '', nxt_stripped))}</li>"
+                            )
+                        else:
+                            sub_paras.append(_format_inline_md(nxt_stripped))
+                        idx += 1
+                    else:
+                        break
+                li_inner = _format_inline_md(head)
+                if sub_paras:
+                    li_inner += "".join(f"<p>{p}</p>" for p in sub_paras)
+                if sub_bullets:
+                    li_inner += f"<ul>{''.join(sub_bullets)}</ul>"
+                lis.append(f"<li>{li_inner}</li>")
+            blocks.append(f"<{tag}>{''.join(lis)}</{tag}>")
             continue
 
         # Paragraph (guaranteed to consume at least one line)
@@ -244,6 +313,7 @@ def _markdown_to_html(md_text: str) -> str:
                 not cur
                 or re.match(r"^(?:-{3,}|\*{3,}|_{3,})$", cur)
                 or re.match(r"^#{1,6}(?:\s|$)", cur)
+                or re.match(r"^<details(?:\s+[^>]*)?>$", cur, flags=re.IGNORECASE)
                 or cur.startswith(">")
                 or re.match(r"^[-*]\s+", cur)
                 or re.match(r"^\d+\.\s+", cur)

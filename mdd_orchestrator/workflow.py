@@ -68,6 +68,7 @@ _ALL_ROLES = (
     "rheumatology",
     "pathology",
     "chair",
+    "reporter",
 )
 
 
@@ -719,6 +720,18 @@ def run_mdd_workflow(
                 or current_round >= shared.max_rounds
             )
             if use_b and baseline_finished and not mechanism_b_done:
+                if radiology_reading_dirty and raw_ct_obs and "radiology" in latest_opinions:
+                    radiology_reading_latest = _backfill_reading(
+                        views=views,
+                        ct_series=ct_series,
+                        raw_ct_obs=raw_ct_obs,
+                        ct_quant=ct_quant,
+                        opinion=latest_opinions["radiology"],
+                        prior_reading=state.get("radiology_reading_initial"),
+                        recheck_queries=radiology_recheck_queries,
+                        recheck_responses=radiology_recheck_responses,
+                    )
+                    radiology_reading_dirty = False
                 _notify(
                     on_progress,
                     "[mechanism_b] 正在执行对比边界证伪与客观可靠度审计……",
@@ -982,9 +995,22 @@ def run_mdd_workflow(
             )
 
             retrieval_traces = state.get("retrieval_traces_by_role", {})
+            valid_chunk_ids = {
+                chunk.chunk_id
+                for traces in retrieval_traces.values()
+                for res in traces
+                for chunk in res.chunks
+            }
             narrative_md = generate_narrative_report(
                 decision_core,
+                initial_opinions=shared.initial_opinions,
                 latest_opinions=shared.latest_opinions,
+                arbitration_rounds=shared.arbitration_rounds,
+                merged_evidence=shared.merged_evidence,
+                valid_chunk_ids=valid_chunk_ids,
+                model=models_map.get("reporter"),
+                config=configs_map.get("reporter"),
+                on_progress=on_progress,
             )
             decision = decision_core.model_copy(
                 update={"narrative_report_md": narrative_md}

@@ -13,12 +13,12 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 | 状态 | 模块 / 能力 | 说明 |
 | :--- | :--- | :--- |
 | ✅ 已完成 | 契约基线（`schemas/`） | `CaseInput`、`StructuredCaseRecord`、`CaseViews`、`ClinicalSharedView`、`SpecialistOpinion`、`HRCTReadingRecord`、`SharedMDDState`（含 `RecommendedWorkup.feasibility_note`、`TreatmentGuidance`）、`MDDDecision`、`MDDTrace` |
-| ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`（按角色引用 `configs/models/<profile>.yaml` 预设，无 `intake` LLM 角色）、`ragflow.yaml`、`ct_reader.yaml`、`ct_quant.yaml` 校验与 `llm/client.py` 唯一构建入口（含步数/重试/Token 留痕） |
+| ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`（按角色引用 `configs/models/<profile>.yaml` 预设，无 `intake` LLM 角色，`reporter` 独立指向 `gemini-4-neon`）、`ragflow.yaml`、`ct_reader.yaml`、`ct_quant.yaml` 校验与 `llm/client.py` 唯一构建入口（含步数/重试/Token 留痕） |
 | ✅ 已完成 | Intake（`intake/`） | `ild-record/3.1` JSON 确定性解析（`parse.py`，自动脱敏与三态缺失）、非对称临床隔离投影（`project.py`）、`run.py` 与 CLI |
 | ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）、`ct_quant/`（TotalSegmentator 原图定量测量 `Q1`：三档 HU 衰减区间、密度分布直方图及大血管/食管/五肺叶质控图）与 `ragflow/`（分级阶段门控：专科/仲裁锁诊断阶段，主持人终判与 Stage 3 开放全阶段含治疗与监护指南） |
 | ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 简洁盲读 `CT1` + `CT2`–`CT5` 结合 `Q1`，后置回填 `HRCTReadingRecord` 并校验 Pass 2 `limited_by_exam` 一致性）、呼吸与风湿（共享脱敏临床+化验，各自守住专科主轴并前置可行性评估）、病理（条件激活，按标本类型给足判断）、全科 `fact_id` 与指南引用强校验及静态团队规约 |
 | ✅ 已完成 | 影像交互演示与预检（`agents/radiology_agent/`） | 面向医生现场核对的交互式影像评估（`demo.py`，主展示模式结论、定量清单、质控图与单轮上限 5 次有界追问）及只读批量 DICOM 预检脚本（`audit_images.py`） |
-| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、按原值呈现循证参考方案或个体化建议、按「病例编号_时间_模式_run_id」统一命名目录与全部四份产物（`.html` / `.md` / `_decision.json` / `_trace.json`）及实验 CLI |
+| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、`reporter` 按经典锁定骨架撰写三甲会诊纪要与折叠参考指南列表、按「病例编号_时间_模式_run_id」统一命名目录与全部四份产物（`.html` / `.md` / `_decision.json` / `_trace.json`）及实验 CLI |
 | ✅ 已完成 | 科研机制 B / C（`mdd_orchestrator/`） | 共用隔离边界探针（`boundary_probe.py`）、机制 B 可靠性感知对比证伪与 Shafer 折扣融合（`mechanism_b.py`）、机制 C 诊断与安全解耦分桶及最坏情况门控（`mechanism_c.py`），CLI 支持一键切换 `A` / `A+B` / `A+C` / `A+B+C` |
 
 ---
@@ -32,8 +32,8 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 set -a; source .env; set +a
 ```
 
-3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重、过滤衍生与非胸部序列、做轻量物理抽样与跨采集呼吸相校验，并按临床层厚分档与重建核分别选片（保留仅有 5mm 等厚层的病例，多于一次胸部检查时报错要求人工确认）。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。批跑前可用 `agents/radiology_agent/audit_images.py` 执行只读批量预检。初评使用 [全胸盲读提示词](agents/radiology_agent/prompts/ct_overview.md)与四项固定预读，保留指南检索。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
-4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，支持云端 `apiyi` 与本地 `ollama` 两类 provider；当前默认全部角色指向本地 Ollama `qwen4:35b-a3b-nvfp4`，主持人 `reasoning_effort: high`、其余专科 `low`；报告由代码确定性渲染，不调用 LLM），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
+3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重、过滤衍生与非胸部序列、做轻量物理抽样与跨采集呼吸相校验，并按临床层厚分档与重建核分别选片（保留仅有 5mm 等厚层的病例，多于一次胸部检查时报错要求人工确认）。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。批跑前可用 `agents/radiology_agent/audit_images.py` 执行只读批量预检。初评使用 [全胸盲读提示词](agents/radiology_agent/prompts/ct_overview.md)与五项固定预读，保留指南检索；Pass 2 支持可选 `contrast_finding` 互斥对比式视觉追问。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
+4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，支持云端 `apiyi` 与本地 `ollama` 两类 provider；当前默认专科与主持人角色指向云端 `gpt-6.1-sol`（主持人 `reasoning_effort: medium`、专科 `low`），独立 `reporter` 角色指向 `gemini-4-neon`（`timeout: 240.0`）负责按经典锁定骨架撰写中文会诊纪要，参考指南列表由代码确定性折叠渲染），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
 
 ---
 
@@ -100,7 +100,7 @@ ILD_MDDSystem/
 │   ├── mechanism_c.py           # 机制 C：诊断与安全解耦分桶与最坏情况决策不变性门控
 │   ├── workflow.py              # 6 节点 LangGraph StateGraph 与四组消融模式路由
 │   ├── treatment.py             # 终判治疗段落的统一呈现
-│   ├── reporter.py              # 纯代码确定性会诊纪要渲染（结论置顶 → 分栏检查 → 治疗方案 → 各专科意见 → 去重指南）与 outputs/mdd/<ablation_mode>/ 落盘
+│   ├── reporter.py              # gemini-4-neon 会诊纪要撰写（锁定经典骨架、无重复可行性、折叠指南列表）与 outputs/mdd/<ablation_mode>/ 落盘
 │   ├── html_renderer.py         # 离线交互产物报告渲染（支持盲评视图 / 科研审计视图）
 │   ├── cli.py                   # 实验运行与四组消融参数 CLI（支持交互选择 A / A+B / A+C / A+B+C，本地对照写入 data/case_run_index.csv）
 │   ├── clear_cache.py           # CT 视觉与定量磁盘缓存独立清理脚本（支持 VS Code 直接点击运行）

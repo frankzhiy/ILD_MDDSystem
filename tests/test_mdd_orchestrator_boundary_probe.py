@@ -289,3 +289,56 @@ def test_equivalence_prompt_and_imaging_pattern_match() -> None:
         model=_match_model(False),
         config=LLMParams(model="test-model", max_steps=2),
     ) is False
+
+
+def test_anchor_free_snapshot_filters_conclusion_dimensions_and_batch_dedups() -> None:
+    from mdd_orchestrator.boundary_probe import (
+        are_etiologies_equivalent_batch,
+        build_anchor_free_evidence_snapshot,
+    )
+    from schemas.mdd_state import SharedMDDState
+    from schemas.specialist_opinion import ReasoningItem, SpecialistOpinion
+
+    state = SharedMDDState(
+        case_id="03",
+        active_specialties=["radiology"],
+        has_hrct=True,
+        latest_opinions={
+            "radiology": SpecialistOpinion(
+                case_id="03",
+                specialty="radiology",
+                clinical_summary="主诊断纤维化性NSIP",
+                reasoning_chain=[
+                    ReasoningItem(dimension="空间分布", finding="双下叶胸膜下受累", supporting_fact_ids=["CT1"]),
+                    ReasoningItem(dimension="模式识别与鉴别结论", finding="纤维化性NSIP", supporting_fact_ids=["CT1"]),
+                ],
+            )
+        },
+    )
+    snap = build_anchor_free_evidence_snapshot(state)
+    dims = [r["dimension"] for r in snap["observations_by_specialty"]["radiology"]["reasoning_findings"]]
+    assert dims == ["空间分布"]
+    assert "confirmed_key_findings" not in snap
+
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        del messages, info
+        calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name="final_result", args={"equivalent": True, "reason": "同病"})]
+        )
+
+    pairs = [
+        ("特发性肺纤维化", "IPF"),
+        ("IPF", "特发性肺纤维化"),
+        ("特发性肺纤维化", "特发性肺纤维化"),
+    ]
+    verdicts = are_etiologies_equivalent_batch(
+        pairs,
+        model=FunctionModel(respond),
+        config=LLMParams(model="test-model", max_steps=2),
+    )
+    assert calls == 1
+    assert all(verdicts.values())

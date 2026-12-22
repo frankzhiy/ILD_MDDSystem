@@ -62,7 +62,7 @@ def test_create_model_uses_ollama_provider_for_local_roles(
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
 
     for role in ("chair", "pulmonology"):
-        model, cfg = create_model(role=role)
+        model, cfg = create_model(role=role, config=load_llm_config(role, profile="qwen4-35b-a3b-nvfp4"))
         assert isinstance(model, OpenAIChatModel)
         assert isinstance(model.provider, OllamaProvider)
         assert cfg.provider == "ollama"
@@ -84,14 +84,17 @@ def test_create_model_uses_responses_model_for_reasoning_tool_models(
     monkeypatch.setenv("APIYI_API_KEY", "sk-apiyi-test")
     monkeypatch.delenv("APIYI_BASE_URL", raising=False)
 
+    gpt61_cfg = load_llm_config("pulmonology", profile="gpt-6.1-sol")
     gpt_cfg = load_llm_config("pulmonology", profile="gpt-6.2-sol")
     qwen_cfg = load_llm_config("pulmonology", profile="qwen4-max")
     neon_cfg = load_llm_config("chair", profile="gemini-4-neon")
 
+    gpt61_model, _ = create_model(gpt61_cfg)
     gpt_model, _ = create_model(gpt_cfg)
     qwen_model, _ = create_model(qwen_cfg)
     neon_model, _ = create_model(neon_cfg)
 
+    assert isinstance(gpt61_model, OpenAIResponsesModel)
     assert isinstance(gpt_model, OpenAIResponsesModel)
     assert isinstance(qwen_model, OpenAIChatModel)
     assert isinstance(neon_model, OpenAIChatModel)

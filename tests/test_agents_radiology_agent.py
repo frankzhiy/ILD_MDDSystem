@@ -512,9 +512,9 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
 
     assert run_result.opinion.case_id == "case_03"
     assert run_result.opinion.specialty == "radiology"
-    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2", "CT3", "CT4", "CT5"]
-    assert len(ct_session.asked_questions) == 4
-    assert len(ct_session.observations) == 5
+    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2", "CT3", "CT4", "CT5", "CT6"]
+    assert len(ct_session.asked_questions) == 5
+    assert len(ct_session.observations) == 6
     assert len(run_result.retrieval_trace) == 1
     assert retriever.calls[0][1] is not None
     assert retriever.calls[0][1].population_group == "pediatric"
@@ -526,11 +526,34 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
     assert "/secret/path/patient_dir" not in prompt_text
     assert "重采样" not in prompt_text
     assert "192×192×192" not in prompt_text
-    for obs_id in ("[CT1]", "[CT2]", "[CT3]", "[CT4]", "[CT5]"):
+    for obs_id in ("[CT1]", "[CT2]", "[CT3]", "[CT4]", "[CT5]", "[CT6]"):
         assert obs_id in prompt_text
 
 
+def test_probe_question_supports_single_and_contrastive_neutral_wording() -> None:
+    from agents.radiology_agent.agent import probe_question
+
+    single = probe_question("lower lobes", "honeycombing")
+    assert "honeycombing" in single and "lower lobes" in single
+    assert "clearly present" in single and "clearly absent" in single and "uncertain" in single
+
+    contrast = probe_question("lower lobes", "honeycombing", contrast_finding="traction bronchiectasis")
+    assert "Compare honeycombing versus traction bronchiectasis" in contrast
+    assert "either, both, or neither" in contrast
+
+
+def test_pass1_probes_split_fibrosis_triad_into_five_questions() -> None:
+    from agents.radiology_agent.agent import _load_pass1_probe_prompts
+
+    prompts = _load_pass1_probe_prompts()
+    assert len(prompts) == 5
+    assert "honeycombing" in prompts[2].lower()
+    assert "traction bronchiectasis" in prompts[2].lower()
+    assert "subpleural sparing" in prompts[1].lower()
+
+
 def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
+
     attempts = 0
     backfill_attempts = 0
 

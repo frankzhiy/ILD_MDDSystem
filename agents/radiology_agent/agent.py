@@ -82,9 +82,22 @@ CTFinding = Literal[
 ]
 
 
-def probe_question(region: CTRegion, finding: CTFinding) -> str:
-    """视觉工具只接收由解剖位置与观察目标组成的英文问题。"""
-    return f"Assess {finding} in the {region}. Describe presence, absence, location and any limitations."
+def probe_question(
+    region: CTRegion,
+    finding: CTFinding,
+    contrast_finding: CTFinding | None = None,
+) -> str:
+    """视觉工具只接收由解剖位置与客观观察目标组成的英文中立问题（支持互斥对比式核查）。"""
+    if contrast_finding is not None and contrast_finding != finding:
+        return (
+            f"Compare {finding} versus {contrast_finding} in the {region}. "
+            "State in complete sentences whether either, both, or neither is clearly present "
+            "or uncertain due to scan limitations, citing location and distinguishing morphological features."
+        )
+    return (
+        f"Evaluate whether {finding} is clearly present, clearly absent, or uncertain due to scan limitations "
+        f"in the {region}. Answer in complete sentences naming the finding, its location, morphological features, and any limitations."
+    )
 
 
 class CTReaderSession(Protocol):
@@ -204,9 +217,14 @@ def _register_radiology_tools(
     if allow_ct_probe:
 
         @agent.tool
-        def inspect_ct(ctx: RunContext[RadiologyDeps], region: CTRegion, finding: CTFinding) -> str:
-            """针对 Pass 1 未充分明确的关键疑点，选择解剖区域和一个客观征象进行聚焦影像复核（避免一次性撒网或重复追问已明确征象）。"""
-            clean_question = probe_question(region, finding)
+        def inspect_ct(
+            ctx: RunContext[RadiologyDeps],
+            region: CTRegion,
+            finding: CTFinding,
+            contrast_finding: CTFinding | None = None,
+        ) -> str:
+            """针对 Pass 1 未充分明确或存在前后矛盾的关键疑点，选择解剖区域和客观征象进行聚焦复核；易混淆或冲突征象可传入 contrast_finding 做互斥对比观察。"""
+            clean_question = probe_question(region, finding, contrast_finding=contrast_finding)
             assert ctx.deps.ct_session is not None
             with ctx.deps._ct_lock:
                 if (

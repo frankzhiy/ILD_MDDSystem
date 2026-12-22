@@ -710,3 +710,28 @@ def test_render_mdd_html_groups_workups_by_category() -> None:
     assert idx_diag < idx_safe < idx_aux
     assert "pill-indigo" in shown_html
     assert "pill-amber" in shown_html
+
+
+def test_markdown_to_html_handles_multiline_ol_and_safe_details_guidelines() -> None:
+    from mdd_orchestrator.html_renderer import _markdown_to_html
+
+    md = (
+        "1. **结论一**\n"
+        "   说明文字一\n"
+        "   - 子项 A\n"
+        "2. **结论二**\n"
+        "   说明文字二\n\n"
+        "<details>\n"
+        "<summary><strong>《测试指南》</strong>（引用 2 条要点）</summary>\n\n"
+        "- 要点一 <script>alert(1)</script>\n"
+        "- 要点二\n\n"
+        "</details>"
+    )
+    out = _markdown_to_html(md)
+    # 单个 <ol> 包裹两条 <li>，不重置为多个 <ol>
+    assert out.count("<ol>") == 1
+    assert out.count("</ol>") == 1
+    assert "说明文字一" in out and "<ul><li>子项 A</li></ul>" in out
+    assert '<details class="cite-item"><summary><strong>《测试指南》</strong>（引用 2 条要点）</summary>' in out
+    assert "<script>" not in out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out

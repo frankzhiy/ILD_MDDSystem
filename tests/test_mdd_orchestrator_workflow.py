@@ -326,7 +326,45 @@ def _role_configs() -> dict[str, LLMParams]:
         "rheumatology": LLMParams(max_steps=6),
         "pathology": LLMParams(max_steps=6),
         "chair": LLMParams(max_steps=6),
+        "reporter": LLMParams(max_steps=4),
     }
+
+
+def _reporter_model_for_workflow() -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        raw_text = ""
+        for msg in messages:
+            for part in getattr(msg, "parts", []):
+                content = getattr(part, "content", None)
+                if isinstance(content, str) and "final_decision" in content:
+                    raw_text = content
+                    break
+            if raw_text:
+                break
+        payload: dict[str, Any] = {}
+        j_idx = raw_text.find("{")
+        if j_idx >= 0:
+            payload = json.loads(raw_text[j_idx:])
+        conclusions = payload.get("final_decision", {}).get("conclusions", [])
+        workups = payload.get("final_decision", {}).get("recommended_workups", [])
+        specs = payload.get("expected_specialties", ["radiology", "pulmonology", "rheumatology"])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "opening_overview": "患者完成多学科讨论并形成会诊意见。",
+                        "synthesis_lead": "综合各科证据确立当前主次结论与后续安排。",
+                        "conclusion_narratives": [f"结论说明 {i + 1}。" for i in range(len(conclusions))],
+                        "specialty_narratives": {s: f"{s} 专科意见。" for s in specs},
+                        "workup_narratives": [f"检查说明 {i + 1}。" for i in range(len(workups))],
+                    },
+                )
+            ]
+        )
+
+    return FunctionModel(respond)
 
 
 def _chair_model_for_workflow(
@@ -520,7 +558,7 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
                     ToolCallPart(
                         tool_name="final_result",
                         args=_reading_args(
-                            fact_ids=["CT1", "CT6"] if is_after_recheck else ["CT1"],
+                            fact_ids=["CT1", "CT7"] if is_after_recheck else ["CT1"],
                             primary_pattern="NSIP型" if is_after_recheck else "可能UIP型",
                         ),
                     )
@@ -544,7 +582,7 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
                             )
                         ]
                     )
-            recheck_facts = ["CT6"] if specialty == "radiology" else default_facts
+            recheck_facts = ["CT7"] if specialty == "radiology" else default_facts
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -601,6 +639,7 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(
                 dispatch_round1=[
                     {
@@ -618,8 +657,8 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     )
 
     assert out_dir is not None
-    assert "reporter" not in trace.llm_metadata
-    assert all(c.label != "reporter" for c in trace.metrics.llm_calls)
+    assert "reporter" in trace.llm_metadata
+    assert any(c.label == "reporter" for c in trace.metrics.llm_calls)
     assert out_dir.name.endswith(trace.run_id)
     assert json.loads((out_dir / f"{out_dir.name}_decision.json").read_text())["metrics"] == trace.metrics.model_dump()
     assert trace.case_views.radiology_view.hrct_dicom_path is None
@@ -648,7 +687,7 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     assert "pathology" not in trace.initial_opinions
     assert trace.metrics.arbitration_rounds_used == 2
     assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1}
-    assert trace.metrics.ct_probes_pass1 == 4
+    assert trace.metrics.ct_probes_pass1 == 5
     assert trace.metrics.ct_probes_pass2 == 1
     assert [r.obs_id for r in trace.raw_ct_observations] == [
         "CT1",
@@ -657,6 +696,7 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
         "CT4",
         "CT5",
         "CT6",
+        "CT7",
     ]
     assert trace.decision.final_stage == 2
     assert len(trace.decision.resolved_false_gaps) == 1
@@ -691,6 +731,7 @@ def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(
                 dispatch_round1=[
                     {
@@ -728,6 +769,7 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(
                 dispatch_round1=[
                     {
@@ -740,7 +782,7 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
                     }
                 ],
                 unresolved_on_stop=False,
-                conclusion_fact_ids=["R2", "CT6"],
+                conclusion_fact_ids=["R2", "CT7"],
             ),
         },
     )
@@ -753,7 +795,7 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
     assert trace.metrics.conflicts_identified == 1
     assert trace.metrics.conflicts_resolved == 1
     assert trace.metrics.conflicts_unresolved == 0
-    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT6"]
+    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT7"]
 
 
 @pytest.mark.parametrize("rounds", [0, 2])
@@ -770,6 +812,7 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
             "radiology": _specialist_model("radiology", has_hrct=False),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
         },
     )
@@ -953,6 +996,7 @@ def test_workflow_supports_all_four_ablation_modes_decoupled(mode: AblationMode)
             "radiology": _specialist_model("radiology", has_hrct=False),
             "pulmonology": _pulm_with_candidate(),
             "rheumatology": _specialist_model("rheumatology", has_hrct=False),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _ablation_chair_model(),
         },
     )
@@ -1061,6 +1105,7 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
             "radiology": _specialist_model("radiology", has_hrct=True),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
         },
     )
@@ -1198,6 +1243,7 @@ def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_ll
             "radiology": _multi_q_rad_model(),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _two_round_chair(),
         },
     )
@@ -1234,6 +1280,7 @@ def test_workflow_case_input_preserves_registration_number_end_to_end(tmp_path: 
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
+            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
         },
     )
