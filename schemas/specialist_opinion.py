@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PositiveInt, model_validator
 
 from schemas.case_views import CaseId
 
@@ -12,18 +12,20 @@ Specialty = Literal["radiology", "pulmonology", "rheumatology", "pathology"]
 SupportStrength = Literal["strong", "moderate", "weak"]
 
 
-class ReasoningItem(BaseModel):
-    """临床推理过程中的单条有序分析。"""
+class ObjectiveFinding(BaseModel):
+    """可独立复核的单项客观发现。"""
 
-    dimension: str = Field(description="本次分析围绕的临床线索或评估角度。")
-    finding: str = Field(description="该维度下的临床分析与推论。")
+    dimension: str = Field(description="单一观察对象及其部位或检验项目。")
+    finding: str = Field(
+        description="一项客观所见或检查局限，不含诊断、解释及他科转述。"
+    )
     supporting_fact_ids: list[str] = Field(
-        default_factory=list,
-        description="支撑本条推论的事实编号列表。",
+        min_length=1,
+        description="支撑本条发现的事实编号列表。",
     )
     cited_chunk_ids: list[str] = Field(
         default_factory=list,
-        description="支撑本条推论的指南片段编号（仅限本轮工具实际返回的片段）。",
+        description="支撑本条发现的指南片段编号（仅限本轮工具实际返回的片段）。",
     )
 
 
@@ -31,10 +33,15 @@ class DifferentialCandidate(BaseModel):
     """按支持度排序的候选鉴别诊断条目。"""
 
     diagnosis: str = Field(description="候选诊断或表型名称，使用标准化临床术语。")
-    support_strength: SupportStrength = Field(description="支持强度：strong / moderate / weak。")
+    support_strength: SupportStrength = Field(
+        description="支持强度：strong / moderate / weak。"
+    )
     supporting_fact_ids: list[str] = Field(
         default_factory=list,
         description="支持该候选诊断的事实编号列表。",
+    )
+    opposing_fact_ids: list[str] = Field(
+        default_factory=list, description="削弱本候选的已知事实编号。"
     )
     against_or_limiting_points: list[str] = Field(
         default_factory=list,
@@ -44,7 +51,7 @@ class DifferentialCandidate(BaseModel):
         default_factory=list,
         description="该候选诊断最终成立或被推翻所依赖的他科验证条件。",
     )
-    rationale: str = Field(description="综合支持理由与鉴别要点说明。")
+    rationale: str = Field(description="用一句话概括决定该判断的依据。")
 
 
 class EvidenceGap(BaseModel):
@@ -61,7 +68,9 @@ class EvidenceGap(BaseModel):
 class CrossSpecialtyQuery(BaseModel):
     """向其他专科发起的客观核查问题。"""
 
-    target_specialty: Specialty = Field(description="目标专科：radiology / pulmonology / rheumatology / pathology。")
+    target_specialty: Specialty = Field(
+        description="目标专科：radiology / pulmonology / rheumatology / pathology。"
+    )
     question: str = Field(description="客观核查问题，不预设或诱导目标专科结论。")
     clinical_context: str = Field(description="发起该核查所依据的客观临床线索。")
 
@@ -79,10 +88,13 @@ class SpecialistOpinion(BaseModel):
 
     case_id: CaseId = Field(description="病例编号。")
     specialty: Specialty = Field(description="产出本评估意见的专科。")
-    clinical_summary: str = Field(description="基于给定资料的本专科核心评估摘要。")
-    reasoning_chain: list[ReasoningItem] = Field(
+    clinical_summary: str = Field(
+        min_length=1,
+        description="只写本专科可以署名的判断及直接依据，通常一至两句。涉及其他专科尚待核对的问题单列，检查清单另交主持人。",
+    )
+    objective_findings: list[ObjectiveFinding] = Field(
         default_factory=list,
-        description="围绕当前病例实际线索与矛盾展开的结构化临床推理过程。",
+        description="逐项记录确认的关键发现、反证、重要阴性及检查局限。没有来源的缺项另列，无所见时留空。",
     )
     differential_diagnoses: list[DifferentialCandidate] = Field(
         default_factory=list,
@@ -109,3 +121,56 @@ class SpecialistOpinion(BaseModel):
                     f"cross_specialty_queries 不能指向本专科自身 ({self.specialty!r})"
                 )
         return self
+
+
+class OpinionUpdate(BaseModel):
+    """复核只传变化。诊断按当前优先级提交变更后的候选，保留未受影响的候选。"""
+
+    clinical_summary: str | None = Field(
+        default=None, min_length=1, description="仅在意见改变时给出新的简短专科意见。"
+    )
+    objective_findings: list[ObjectiveFinding] = Field(
+        default_factory=list,
+        description="仅新增和更正的客观发现。更正须同步撤回原条目。",
+    )
+    withdrawn_findings: list[PositiveInt] = Field(
+        default_factory=list, description="本轮撤回的旧发现序号，沿用输入中的序号。"
+    )
+    differential_diagnoses: list[DifferentialCandidate] | None = Field(
+        default=None, description="仅鉴别改变时提供新的有序候选列表，包括仍保留的候选。"
+    )
+    evidence_gaps: list[EvidenceGap] | None = Field(
+        default=None, description="仅缺口改变时提供更新后的本专科缺口列表。"
+    )
+    cross_specialty_queries: list[CrossSpecialtyQuery] | None = Field(
+        default=None, description="仅问题改变时提供现存问题列表。"
+    )
+    cited_guidelines: list[GuidelineCitation] = Field(
+        default_factory=list, description="新采信的指南引用。"
+    )
+
+    def apply(self, prior: SpecialistOpinion) -> SpecialistOpinion:
+        fields = self.model_dump(
+            exclude_none=True,
+            exclude={"withdrawn_findings", "objective_findings", "cited_guidelines"},
+        )
+        kept = [
+            f
+            for i, f in enumerate(prior.objective_findings, 1)
+            if i not in self.withdrawn_findings
+        ]
+        findings = {
+            (f.dimension, f.finding, tuple(f.supporting_fact_ids)): f
+            for f in [*kept, *self.objective_findings]
+        }
+        citations = {
+            c.chunk_id: c for c in [*prior.cited_guidelines, *self.cited_guidelines]
+        }
+        return SpecialistOpinion.model_validate(
+            {
+                **prior.model_dump(),
+                **fields,
+                "objective_findings": list(findings.values()),
+                "cited_guidelines": list(citations.values()),
+            }
+        )

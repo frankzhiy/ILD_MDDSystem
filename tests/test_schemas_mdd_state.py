@@ -231,26 +231,11 @@ def test_ablation_audit_contracts_default_none_on_shared_state() -> None:
     with pytest.raises(ValidationError):
         DiagnosticAxisState(imaging_pattern="典型UIP模式", primary_etiology="未知")  # type: ignore[arg-type]
 
-    # 权威 HRCTSignKey 闭集校验
-    for valid_key in ("cysts", "mosaic_attenuation", "pulmonary_artery"):
-        item = ObservedEvidenceItem(
-            evidence_id="E1",
-            source_specialty="radiology",
-            modality="radiology_sign",
-            sign_key=valid_key,  # type: ignore[arg-type]
-            statement="客观影像发现",
-        )
-        assert item.sign_key == valid_key
     with pytest.raises(ValidationError):
-        ObservedEvidenceItem(
-            evidence_id="E1",
-            source_specialty="radiology",
-            modality="radiology_sign",
-            sign_key="invalid_sign",  # type: ignore[arg-type]
-            statement="非法键名",
-        )
+        ObservedEvidenceItem(evidence_id="E1", statement="无来源", sources=["radiology"], supporting_fact_ids=[])
 
     fr = FalsificationResult(
+        pivots=[], dispatched_queries=[], responses=[], probes_used=0,
         triggered=False,
         baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="结节病"),
     )

@@ -113,7 +113,7 @@ def _opinion_payload(
         "case_id": case_id,
         "specialty": specialty,
         "clinical_summary": "肺功能示弥散重度减退，需排查继发暴露、隐匿 CTD 与纤维化性 ILD。",
-        "reasoning_chain": [
+        "objective_findings": [
             {
                 "dimension": "呼吸生理、BALF 与既往治疗反应硬约束",
                 "finding": "DLCO 占预计值 33.8%，显著低于 FVC 94.8%。",
@@ -612,7 +612,7 @@ def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> Non
         fact_attempts += 1
         if fact_attempts == 1:
             bad_fact = _opinion_payload(include_citation=False)
-            bad_fact["reasoning_chain"][0]["supporting_fact_ids"] = ["P99"]
+            bad_fact["objective_findings"][0]["supporting_fact_ids"] = ["P99"]
             return ModelResponse(
                 parts=[ToolCallPart(tool_name="final_result", args=bad_fact)]
             )
@@ -633,7 +633,7 @@ def test_pulmonology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> Non
         retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
     )
     assert fact_attempts == 2
-    assert res_fact.opinion.reasoning_chain[0].supporting_fact_ids == ["S1"]
+    assert res_fact.opinion.objective_findings[0].supporting_fact_ids == ["S1"]
 
 
 def test_specialist_agent_respects_configured_max_retries() -> None:
@@ -644,7 +644,7 @@ def test_specialist_agent_respects_configured_max_retries() -> None:
         attempts += 1
         bad_fact = _opinion_payload(include_citation=False)
         if attempts <= 2:
-            bad_fact["reasoning_chain"][0]["supporting_fact_ids"] = ["P99"]
+            bad_fact["objective_findings"][0]["supporting_fact_ids"] = ["P99"]
         return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=bad_fact)])
 
     res = run_pulmonology_review(
@@ -655,4 +655,4 @@ def test_specialist_agent_respects_configured_max_retries() -> None:
         retriever=_StubRetriever(_make_retrieval_result("chk-hp-01")),
     )
     assert attempts == 3
-    assert res.opinion.reasoning_chain[0].supporting_fact_ids == ["S1"]
+    assert res.opinion.objective_findings[0].supporting_fact_ids == ["S1"]

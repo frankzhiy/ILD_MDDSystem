@@ -1,0 +1,8 @@
+provider: ollama
+model: qwen4:35b-a3b-nvfp4
+reasoning_effort: low
+temperature: 0.6
+top_p: 0.95
+max_tokens: 16384
+timeout: 240.0
+max_retries: 2

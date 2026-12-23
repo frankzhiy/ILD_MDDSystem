@@ -10,7 +10,8 @@ from schemas.specialist_opinion import (
     DifferentialCandidate,
     EvidenceGap,
     GuidelineCitation,
-    ReasoningItem,
+    ObjectiveFinding,
+    OpinionUpdate,
     SpecialistOpinion,
 )
 
@@ -20,8 +21,8 @@ def _make_valid_opinion() -> SpecialistOpinion:
         case_id="03",
         specialty="pulmonology",
         clinical_summary="慢性纤维化性 ILD 基底上突发高热、休克与血小板减少，高度警惕感染驱动急性恶化。",
-        reasoning_chain=[
-            ReasoningItem(
+        objective_findings=[
+            ObjectiveFinding(
                 dimension="定临床时空轨道",
                 finding="属于慢性纤维化性 ILD 基底上的急性恶化，需鉴别急性呼吸恶化与急性加重。",
                 supporting_fact_ids=["P1", "P4", "S2"],
@@ -107,3 +108,22 @@ def test_sparse_case_allows_empty_differential_diagnoses() -> None:
     )
     assert opinion.differential_diagnoses == []
     assert not hasattr(opinion, "confirmed_evidences")
+
+
+def test_recheck_replaces_only_retracted_observations_and_preserves_evidence():
+    prior = _make_valid_opinion()
+    assert OpinionUpdate().apply(prior) == prior
+    retained = ObjectiveFinding(dimension="体温", finding="体温升高", supporting_fact_ids=["S2"])
+    prior.objective_findings.append(retained)
+    prior.differential_diagnoses[0].opposing_fact_ids=["P7"]
+    replacement = ObjectiveFinding(dimension="化验", finding="复核为阴性", supporting_fact_ids=["P1"])
+    revised = OpinionUpdate(
+        clinical_summary="需复评感染可能。",
+        withdrawn_findings=[1],
+        objective_findings=[replacement], evidence_gaps=[],
+    ).apply(prior)
+    assert revised.objective_findings == [retained, replacement]
+    assert not revised.evidence_gaps and prior.evidence_gaps
+    assert revised.cited_guidelines == prior.cited_guidelines
+    assert revised.differential_diagnoses[0].opposing_fact_ids == ["P7"]
+    assert prior.clinical_summary != revised.clinical_summary

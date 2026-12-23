@@ -310,3 +310,181 @@ def test_cli_appends_local_case_run_index_without_leaking_to_outputs(
             text = artifact.read_text(encoding="utf-8")
             assert "测试患者" not in text
             assert "ILD-SRC-01" not in text
+
+
+def test_click_run_resume_or_start_fresh_and_isolate_modes(tmp_path, monkeypatch):
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+    from llm.client import run_agent_sync
+    from schemas.specialist_opinion import SpecialistOpinion
+
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    case = cases / "测试 07454446.json"
+    case.write_text(json.dumps(make_ild_record_json(record_id="03")))
+    monkeypatch.setattr(cli, "_DEFAULT_CASES_DIR", cases)
+    monkeypatch.setattr(cli, "_DEFAULT_IMAGES_DIR", tmp_path / "images")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: True)
+    count = 0
+
+    def respond(messages, info):
+        nonlocal count
+        count += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "case_id": "03",
+                        "specialty": "pulmonology",
+                        "clinical_summary": "测试意见",
+                    },
+                )
+            ]
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=SpecialistOpinion)
+    interrupted = True
+
+    def run(**kwargs):
+        result = run_agent_sync(agent, "test", label="pulmonology")
+        assert result.output.clinical_summary == "测试意见"
+        if interrupted:
+            raise RuntimeError("中断")
+        return _fake_trace("03"), tmp_path
+
+    monkeypatch.setattr(cli, "run_mdd_workflow", run)
+    out = ["--output-dir", str(tmp_path)]
+    with pytest.raises(RuntimeError, match="中断"):
+        cli.main(["07454446", "--mode", "A+B+C", *out])
+    assert count == 1
+    with pytest.raises(SystemExit):
+        cli.main(["07454446", "--mode", "A+C", "--resume", *out])
+    original = case.read_bytes()
+    case.write_bytes(original + b"\n")
+    with pytest.raises(SystemExit):
+        cli.main(["07454446", "--mode", "A+B+C", "--resume", *out])
+    case.write_bytes(original)
+    with pytest.raises(RuntimeError, match="中断"):
+        cli.main(["07454446", "--mode", "A+B+C", "--fresh", *out])
+    assert count == 2
+    assert len(list((tmp_path / ".pending").rglob("*.json"))) == 2
+    interrupted = False
+    inputs = iter(["07454446", "4", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+    cli.main(out)
+    assert count == 2
+    assert len(list((tmp_path / ".pending").rglob("*.json"))) == 1
+    cli.main(["07454446", "--mode", "A+B+C", "--resume", *out])
+    assert count == 2
+    assert not list((tmp_path / ".pending").rglob("*.json"))
+
+
+@pytest.mark.parametrize("failed_arm", ["A", "A+B", "A+C", "A+B+C"])
+def test_paired_resume_preserves_branches_and_reports(
+    tmp_path, monkeypatch, failed_arm
+):
+    from mdd_orchestrator import workflow
+    from tests.test_mdd_orchestrator_workflow import (
+        _ablation_models,
+        _make_views,
+        _role_configs,
+        _StubRetriever,
+    )
+
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    (cases / "03.json").write_text(_make_views(has_hrct=False).model_dump_json())
+    monkeypatch.setattr(cli, "_DEFAULT_CASES_DIR", cases)
+    monkeypatch.setattr(cli, "_DEFAULT_IMAGES_DIR", tmp_path / "images")
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: True)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    called = []
+
+    def offline(**kwargs):
+        called.append(kwargs["ablation_mode"])
+        return workflow.run_mdd_workflow(
+            **kwargs,
+            retriever=_StubRetriever(),
+            role_configs=_role_configs(),
+            role_models=_ablation_models(),
+        )
+
+    original = workflow.generate_narrative_report
+
+    def interrupt(decision, **kwargs):
+        if decision.ablation_mode == failed_arm:
+            raise RuntimeError("模拟中断")
+        return original(decision, **kwargs)
+
+    monkeypatch.setattr(cli, "run_mdd_workflow", offline)
+    monkeypatch.setattr(workflow, "generate_narrative_report", interrupt)
+    root = tmp_path / "out"
+    output = ["--output-dir", str(root)]
+    with pytest.raises(RuntimeError, match="模拟中断"):
+        cli.main(["03", "--paired", *output])
+    with pytest.raises(SystemExit):
+        cli.main(["03", "--mode", failed_arm, "--resume", *output])
+    with pytest.raises(SystemExit):
+        cli.main(["03", "--paired", "--mode", "A", *output])
+    completed = {f: f.stat().st_mtime_ns for f in root.glob("*/*/*_trace.json")}
+    assert len(completed) == cli._ABLATION_MODES.index(failed_arm)
+
+    monkeypatch.setattr(workflow, "generate_narrative_report", original)
+    if failed_arm == "A+B":
+        answers = iter(["03", "5", ""])
+        monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+        cli.main(output)
+    else:
+        cli.main(["03", "--paired", "--resume", *output])
+    assert all(f.stat().st_mtime_ns == t for f, t in completed.items())
+    assert not list((root / ".pending").rglob("*.json"))
+    assert called.count(failed_arm) == 2 and len(called) == 5
+    traces = [
+        MDDTrace.model_validate_json(f.read_bytes())
+        for f in root.glob("*/*/*_trace.json")
+    ]
+    assert len(traces) == len({t.run_id for t in traces}) == 4
+    assert len({t.pair_id for t in traces}) == 1 and traces[0].pair_id
+    by_arm = {t.ablation_mode: t for t in traces}
+    assert by_arm[failed_arm].metrics.new_llm_requests == 1
+    assert any(
+        c.restored or c.shared_from for c in by_arm[failed_arm].metrics.llm_calls
+    )
+    assert by_arm["A"].merged_evidence == by_arm["A+C"].merged_evidence
+    assert by_arm["A+B"].falsification_result == by_arm["A+B+C"].falsification_result
+    assert all(t.initial_opinions == by_arm["A"].initial_opinions for t in traces)
+    for arm, trace in by_arm.items():
+        assert trace.decision.pair_id == trace.pair_id
+        assert (trace.falsification_result is not None) == ("B" in arm)
+        assert (trace.gating_audit is not None) == ("C" in arm)
+        assert ("病程已经核实。" in trace.decision.narrative_report_md) == ("B" in arm)
+        assert trace.metrics.llm_calls[-1].label == "reporter"
+        assert not trace.metrics.llm_calls[-1].shared_from
+        assert all(
+            not c.shared_from
+            for c in trace.metrics.llm_calls
+            if c.label == "chair:evidence_gating"
+        )
+    owners = [c.label for t in traces for c in t.metrics.llm_calls if not c.shared_from]
+    assert (
+        owners.count("chair:arbitration:R1")
+        == owners.count("chair:mechanism_b:plan")
+        == 1
+    )
+    assert owners.count("independent:full_evidence") == 1
+    assert owners.count("chair:evidence_merge") == 2
+    assert owners.count("reporter") == owners.count("chair:evidence_gating") == 4
+    with (tmp_path / "case_run_index.csv").open(encoding="utf-8-sig") as fp:
+        assert [r["ablation_mode"] for r in csv.DictReader(fp)] == list(
+            cli._ABLATION_MODES
+        )
+
+    if failed_arm == "A+B+C":
+        cli.main(["03", "--paired", "--fresh", *output])
+        ids = [
+            json.loads(f.read_text())["pair_id"] for f in root.glob("*/*/*_trace.json")
+        ]
+        assert len(ids) == 8 and len(set(ids)) == 2

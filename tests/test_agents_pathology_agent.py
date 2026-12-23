@@ -136,7 +136,7 @@ def _opinion_payload(
         "case_id": case_id,
         "specialty": specialty,
         "clinical_summary": "TBLB 标本见肺泡间隔轻度炎症伴局灶机化，未见肿瘤或肉芽肿，受小标本代表性限制不直接定级终诊。",
-        "reasoning_chain": [
+        "objective_findings": [
             {
                 "dimension": "标本代表性与形态学评估",
                 "finding": "TBLB 标本量有限，提示非特异性间质炎症伴局灶机化，未见肉芽肿及恶性证据。",
@@ -706,7 +706,7 @@ def test_pathology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
         fact_attempts += 1
         if fact_attempts == 1:
             bad_fact = _opinion_payload(include_citation=False)
-            bad_fact["reasoning_chain"][0]["supporting_fact_ids"] = ["H99"]
+            bad_fact["objective_findings"][0]["supporting_fact_ids"] = ["H99"]
             return ModelResponse(
                 parts=[ToolCallPart(tool_name="final_result", args=bad_fact)]
             )
@@ -728,4 +728,4 @@ def test_pathology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
     )
     assert fact_attempts == 2
     assert res_doc.opinion.cited_guidelines[0].chunk_id == "chk-path-01"
-    assert res_fact.opinion.reasoning_chain[0].supporting_fact_ids == ["H1"]
+    assert res_fact.opinion.objective_findings[0].supporting_fact_ids == ["H1"]

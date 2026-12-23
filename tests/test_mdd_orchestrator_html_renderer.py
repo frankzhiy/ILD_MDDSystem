@@ -365,7 +365,7 @@ def test_render_mdd_html_contains_required_sections_and_escapes_html() -> None:
     assert "冲突复核" in html_out
     assert "影像科完整 HRCT 结构化阅片记录（医生审阅回填表单）" in html_out
     assert "初评完整阅片记录（Pass 1）" in html_out
-    assert html_out.index("一、临床会诊纪要") < html_out.index("二、结构化主次结论、检查建议与指南原文溯源")
+    assert html_out.index("间质性肺疾病多学科会诊纪要") < html_out.index("二、结构化主次结论、检查建议与指南原文溯源")
 
 
 def test_render_mdd_html_embeds_qc_images_base64_without_path_leak(tmp_path: Path) -> None:
@@ -495,7 +495,8 @@ def test_render_mdd_html_embeds_qc_images_base64_without_path_leak(tmp_path: Pat
 def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
     from schemas.mdd_state import (
         DiagnosticAxisState,
-        DiscountedFusionRecord,
+        ContrastivePivotRecord,
+        ObservedEvidenceItem,
         FalsificationResult,
         GatingAuditResult,
         PartitionedGapItem,
@@ -530,7 +531,7 @@ def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
         narrative_report_md="# Stage 2",
     )
     trace = MDDTrace(
-        run_id="abc01",
+        run_id="abc01", pair_id="paired-audit",
         timestamp="20261222_110000",
         case_id="03",
         ablation_mode="A+B+C",
@@ -541,20 +542,13 @@ def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
         falsification_result=FalsificationResult(
             triggered=True,
             baseline_state=DiagnosticAxisState(imaging_pattern="UIP型", primary_etiology="ASS"),
-            fusion_records=[
-                DiscountedFusionRecord(
-                    axis="imaging_pattern",
-                    candidates=["UIP型", "NSIP型"],
-                    original_top="UIP型",
-                    fused_top="NSIP型",
-                    revised=True,
-                    fused_beliefs={"nsip": 0.65, "uip": 0.15},
-                    fused_uncertainty=0.20,
-                    discounted_sources={"radiology": 0.30},
-                    outcome="revised_by_discounting",
-                    audit_note="剥夺低可靠粗标签否决权",
-                )
-            ],
+            pivots=[ContrastivePivotRecord(
+                evidence=ObservedEvidenceItem(evidence_id="P1", statement="关键依据",
+                    supporting_fact_ids=["P1"], sources=["pulmonology"]),
+                removed_ids=["P1"], flipped_axes=["primary_etiology"], perturbed_state=DiagnosticAxisState(),
+                concerns=["依据尚待核实"],
+            )],
+            dispatched_queries=[], responses=[],
             probes_used=2,
         ),
         gating_audit=GatingAuditResult(
@@ -566,12 +560,12 @@ def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
                     bucket="diagnostic",
                     source_items=["抗Scl-70抗体"],
                     rationale="鉴别主病因",
-                    worst_case_hypothesis="强阳性",
+                    finding="抗Scl-70抗体", result="阳性", feasibility="可行",
                 )
             ],
             minimal_flipping_set=["抗Scl-70抗体"],
             locked_stage=2,
-            locking_rationale="最小翻转集非空锁定 Stage 2",
+            locking_rationale="决定性缺口尚待核实",
             probes_used=2,
         ),
         decision=decision,
@@ -585,14 +579,16 @@ def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
         ),
     )
     html_out = render_mdd_html(trace)
-    assert "机制 B 对比证伪与可靠度折扣融合审计" in html_out
+    assert "机制 B 证据移除与复核" in html_out
     assert "机制 C 诊断与安全解耦门控审计" in html_out
-    assert "剥夺低可靠粗标签否决权" in html_out
-    assert "最小翻转集非空锁定 Stage 2" in html_out
+    assert "依据尚待核实" in html_out
+    assert "决定性缺口尚待核实" in html_out
     # 确认均位于 audit-only 区块内，盲评模式隐藏
     audit_idx = html_out.index("六、科研评测指标与全链路审计留痕")
-    assert html_out.index("机制 B 对比证伪与可靠度折扣融合审计") > audit_idx
+    assert html_out.index("机制 B 证据移除与复核") > audit_idx
     assert html_out.index("机制 C 诊断与安全解耦门控审计") > audit_idx
+    assert html_out.index("配对编号 paired-audit") > audit_idx
+    assert html_out.index("独立评估　ASS") > audit_idx
 
 
 def test_render_mdd_html_renders_real_case_id() -> None:

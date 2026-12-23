@@ -1,12 +1,16 @@
 # ILD-MDD 科研原型（ILD_MDDSystem）
 
-面向间质性肺疾病多学科讨论（ILD-MDD）的辅助决策科研原型。输入结构化 `ild-record/3.1` 病例 JSON（零 LLM 确定性解析、自动脱敏剥离 `registration`）与胸部 3D HRCT DICOM，经**非对称临床隔离（C1）**路由后由专科 Agent 独立初评，在团队级编排层通过主持人仲裁（后续插拔机制 B/C）收敛至临床三档决策深度（`Stage 1–3`：材料不足补查 → 初步判断与带可行性评估的下一步检查 → 明确多学科诊断与完整治疗方案）。
+面向间质性肺疾病多学科讨论（ILD-MDD）的辅助决策科研原型。输入结构化 `ild-record/3.1` 病例 JSON（零 LLM 确定性解析、自动脱敏剥离 `registration`）与胸部 3D HRCT DICOM，经**非对称临床隔离（C1）**路由后由专科 Agent 独立初评，在团队级编排层通过主持人仲裁（可独立启用机制 B 和 C）收敛至临床三档决策深度（`Stage 1–3`：材料不足补查 → 初步判断与带可行性评估的下一步检查 → 明确多学科诊断与完整治疗方案）。
 
 ---
 
 输入前按[数据规范](docs/DATA_AND_VIEW_ISOLATION.md)完成 T0 截断和人工清洗。程序替换登记标识和影像 UID，导出的视图不保存本地路径，重新使用时可通过 `--dicom` 指定影像。影像初评独立盲读，复核可结合定向临床事实与待验证假设。缺图不固定 Stage。
 
+专科按各自的临床框架完整评估，影像科初评和复核共用[八步阅片框架](agents/radiology_agent/prompts/clinical_reasoning.md)。团队交流结论和直接依据，纪要分别呈现综合判断及各参会专科的署名意见。四组消融均独立保留已确认的肺部病变、影像模式和病因判断。分析新版决策 JSON 时，`conclusions` 中的 `phenotype` 表示已确认的肺部病变，`primary` 和 `secondary` 表示主次诊断观点，`working_pattern` 保存影像模式。
+
 Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核对的指南原文，个体化建议还须满足患者安全条件。条件未齐时列参考方案与缺项，无可靠剂量依据时说明暂缓原因。科研输出需临床复核。
+
+临床阅读使用 Markdown 或 HTML 默认视图。结构化决策、阶段、机制审计和原始证据保留在 JSON 与 HTML 科研视图。HTML 文件仍包含全部审计信息。新版专科意见、复核和 B/C 审计契约有变化，旧结果请按生成时的版本读取。[机制与消融说明](docs/SYSTEM_DESIGN.md)
 
 ## 当前进展
 
@@ -18,8 +22,9 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 | ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）、`ct_quant/`（TotalSegmentator 原图定量测量 `Q1`：三档 HU 衰减区间、密度分布直方图及大血管/食管/五肺叶质控图）与 `ragflow/`（分级阶段门控：专科/仲裁锁诊断阶段，主持人终判与 Stage 3 开放全阶段含治疗与监护指南） |
 | ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 简洁盲读 `CT1` + `CT2`–`CT5` 结合 `Q1`，后置回填 `HRCTReadingRecord` 并校验 Pass 2 `limited_by_exam` 一致性）、呼吸与风湿（共享脱敏临床+化验，各自守住专科主轴并前置可行性评估）、病理（条件激活，按标本类型给足判断）、全科 `fact_id` 与指南引用强校验及静态团队规约 |
 | ✅ 已完成 | 影像交互演示与预检（`agents/radiology_agent/`） | 面向医生现场核对的交互式影像评估（`demo.py`，主展示模式结论、定量清单、质控图与单轮上限 5 次有界追问）及只读批量 DICOM 预检脚本（`audit_images.py`） |
-| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | 6 节点 `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、`reporter` 按经典锁定骨架撰写三甲会诊纪要与折叠参考指南列表、按「病例编号_时间_模式_run_id」统一命名目录与全部四份产物（`.html` / `.md` / `_decision.json` / `_trace.json`）及实验 CLI |
-| ✅ 已完成 | 科研机制 B / C（`mdd_orchestrator/`） | 共用隔离边界探针（`boundary_probe.py`）、机制 B 可靠性感知对比证伪与 Shafer 折扣融合（`mechanism_b.py`）、机制 C 诊断与安全解耦分桶及最坏情况门控（`mechanism_c.py`），CLI 支持一键切换 `A` / `A+B` / `A+C` / `A+B+C` |
+| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、`reporter` 撰写简短综合判断，直接保留各参会专科最终意见与主持人定稿安排、按「病例编号_时间_模式_run_id」统一命名目录与全部四份产物（`.html` / `.md` / `_decision.json` / `_trace.json`）及实验 CLI |
+| 已实现，待临床验证 | 科研机制与配对消融 | [机制 B](mdd_orchestrator/mechanism_b.py)追踪关键依据，集中核实证据质量和解释范围。[机制 C](mdd_orchestrator/mechanism_c.py)独立探索病因，审查正向依据、反证和必要补查。四组均可单独运行，也可共享同一次常规讨论。 |
+
 
 ---
 
@@ -33,7 +38,7 @@ set -a; source .env; set +a
 ```
 
 3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重、过滤衍生与非胸部序列、做轻量物理抽样与跨采集呼吸相校验，并按临床层厚分档与重建核分别选片（保留仅有 5mm 等厚层的病例，多于一次胸部检查时报错要求人工确认）。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。批跑前可用 `agents/radiology_agent/audit_images.py` 执行只读批量预检。初评使用 [全胸盲读提示词](agents/radiology_agent/prompts/ct_overview.md)与五项固定预读，保留指南检索；Pass 2 支持可选 `contrast_finding` 互斥对比式视觉追问。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
-4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，支持云端 `apiyi` 与本地 `ollama` 两类 provider；当前默认专科与主持人角色指向云端 `gpt-6.1-sol`（主持人 `reasoning_effort: medium`、专科 `low`），独立 `reporter` 角色指向 `gemini-4-neon`（`timeout: 240.0`）负责按经典锁定骨架撰写中文会诊纪要，参考指南列表由代码确定性折叠渲染），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
+4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，支持云端 `apiyi` 与本地 `ollama` 两类 provider；当前默认专科与主持人角色指向云端 `gpt-6.1-sol`（主持人 `reasoning_effort: medium`、专科 `low`），启用 B 或 C 时由 `independent` 角色使用 `qwen4-max` 独立评估，`reporter` 角色指向 `gemini-4-neon`（`timeout: 240.0`）负责撰写会诊综合判断，指南溯源保留在科研审计中），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
 
 ---
 
@@ -58,11 +63,17 @@ python agents/radiology_agent/audit_images.py
 # 影像医生现场交互演示（默认复用视觉与定量缓存；需重跑时先运行 mdd_orchestrator/clear_cache.py）
 python agents/radiology_agent/demo.py
 
-# 团队编排实验运行（推荐：在 VS Code 中直接打开 mdd_orchestrator/cli.py 点击右上角 ▶ 运行，自动读取 .env，一步选择病例名称即可自动匹配 data/images/ 同名影像运行，命令行也支持直接传病例名）
+# 团队会诊。无参数启动交互菜单，传病例名时默认全新运行 A 组。
 python mdd_orchestrator/cli.py
 python mdd_orchestrator/cli.py "case_01"
 python mdd_orchestrator/cli.py "case_01" --mode A+B+C
+python mdd_orchestrator/cli.py "case_01" --mode A+B+C --resume
+python mdd_orchestrator/cli.py "case_01" --mode A+B+C --fresh
 python mdd_orchestrator/cli.py "case_01" --no-dicom
+
+# 同一次会诊的四组配对消融。若中断，使用相同参数加 --resume
+python mdd_orchestrator/cli.py "case_01" --paired
+python mdd_orchestrator/cli.py "case_01" --paired --resume
 
 # 清理 CT 视觉与定量磁盘缓存（可在 VS Code 中直接打开点击 ▶ 运行，不影响 outputs/mdd/ 与 outputs/radiology_demo/）
 python mdd_orchestrator/clear_cache.py
@@ -72,6 +83,16 @@ python mdd_orchestrator/clear_cache.py --target all --yes
 python -m tools.ragflow.cli "CTD-ILD UIP pattern" --disease-domain "风湿免疫相关ILD"
 python -m tools.ragflow.cli "nintedanib dose" --disease-domain "纤维化性ILD与IPF/PPF" --clinical-stage "治疗与干预" --allow-treatment
 ```
+
+### 在 VS Code 中运行和续跑
+
+选择已安装项目依赖的 Python 环境，打开 [cli.py](mdd_orchestrator/cli.py)，点击右上角的“在终端中运行 Python 文件”。输入列表序号、病例名或文件名末尾以空格分隔的登记号，再选择消融组。第 4 项是单独运行 A+B+C，第 5 项是四组配对消融。程序会读取项目根目录的 `.env` 并匹配同名影像。新增 CT 观察需要在能访问 Metal GPU 的 Mac 环境运行。
+
+配对时，四组共用常规讨论，A 与 A+C 共用一次证据合并，A+B 与 A+B+C 共用一次 B 审查和对应的合并结果。各组单独终判并生成报告。决策 JSON 与 Trace 用 `pair_id` 关联。中断后重新选择第 5 项，按回车续跑。程序跳过已落盘的组，恢复未完成组中已成功的调用。新一组独立采样用 `--paired --fresh`。
+
+遇到已识别的网关断流，程序会自动重试，最多两次。中断后修复问题，再次选择相同病例和消融组，看到续跑提示时按回车。已完成的模型调用会从本地恢复，未完成的调用会重新执行。续跑前请保留影像缓存。
+
+命令行指定病例时，`--resume` 只接受匹配的未完成任务，找不到就退出。`--fresh` 忽略会诊断点，沿用原有影像缓存策略。正式独立重复实验请全新运行。详见[断点与实验统计](docs/SYSTEM_DESIGN.md#75-中断恢复与实验统计)。
 
 ---
 
@@ -84,7 +105,7 @@ ILD_MDDSystem/
 ├── docs/                        # 系统设计基准（Source of Truth）
 ├── configs/                     # LLM、RAGFlow、ct_reader 与 ct_quant 参数配置与加载校验
 ├── schemas/                     # 全局共享 Pydantic 契约（case_views、specialist_opinion、radiology_reading、mdd_state、mdd_decision）
-├── llm/                         # pydantic-ai 模型客户端唯一构建入口（client.py）
+├── llm/                         # 模型客户端（client.py）与未完成会诊的本地断点（checkpoint.py）
 ├── intake/                      # ild-record/3.1 确定性脱敏解析（parse）、非对称投影（project）、run 与 CLI
 ├── agents/                      # 专科 Agent 与共用运行时
 │   ├── shared_mental_model.md   # 全队唯一静态团队规约
@@ -96,13 +117,13 @@ ILD_MDDSystem/
 ├── mdd_orchestrator/            # 团队级 LangGraph 确定性编排层（支持 A / A+B / A+C / A+B+C）
 │   ├── chair.py                 # 专科中立主持人（仲裁、全局证据合并与共享终判成文）
 │   ├── boundary_probe.py        # 机制 B/C 共用隔离反事实决策边界探针
-│   ├── mechanism_b.py           # 机制 B：可靠性感知对比证伪与 Shafer 折扣融合
-│   ├── mechanism_c.py           # 机制 C：诊断与安全解耦分桶与最坏情况决策不变性门控
-│   ├── workflow.py              # 6 节点 LangGraph StateGraph 与四组消融模式路由
+│   ├── mechanism_b.py           # 机制 B 的证据可靠性审查与定向复核
+│   ├── mechanism_c.py           # 机制 C 的病因探索、实证审查与缺项压力测试
+│   ├── workflow.py              # LangGraph 状态机与配对分支
 │   ├── treatment.py             # 终判治疗段落的统一呈现
-│   ├── reporter.py              # gemini-4-neon 会诊纪要撰写（锁定经典骨架、无重复可行性、折叠指南列表）与 outputs/mdd/<ablation_mode>/ 落盘
-│   ├── html_renderer.py         # 离线交互产物报告渲染（支持盲评视图 / 科研审计视图）
-│   ├── cli.py                   # 实验运行与四组消融参数 CLI（支持交互选择 A / A+B / A+C / A+B+C，本地对照写入 data/case_run_index.csv）
+│   ├── reporter.py              # 综合判断、各科署名意见和临床安排与 outputs/mdd/<ablation_mode>/ 落盘
+│   ├── html_renderer.py         # 离线交互产物报告渲染（默认临床纪要，可切换科研审计视图）
+│   ├── cli.py                   # 实验运行与四组消融参数 CLI（支持独立运行、配对消融与续跑，本地对照写入 data/case_run_index.csv）
 │   ├── clear_cache.py           # CT 视觉与定量磁盘缓存独立清理脚本（支持 VS Code 直接点击运行）
 │   └── prompts/                 # 仲裁、证据合并、边界探针、机制 B/C、基线裁决与指南检索提示词
 ├── tools/                       # 影像输入与外部工具（ct_input.py、ct_metadata.py、ct_reader/、ct_quant/、ragflow/）

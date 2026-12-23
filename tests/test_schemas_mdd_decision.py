@@ -160,3 +160,37 @@ def test_mdd_decision_requires_medication_chunk_in_cited_guidelines() -> None:
             treatment_guidance=tg,
             narrative_report_md="# 报告",
         )
+
+
+def test_phenotype_alone_cannot_promote_etiology_or_enable_treatment():
+    import pytest
+    from pydantic import ValidationError
+    from schemas.mdd_state import EstablishedPhenotype
+
+    phenotype = EstablishedPhenotype(
+        diagnosis="间质性肺疾病",
+        support_strength="strong",
+        rationale="已有形态学证据。",
+        supporting_fact_ids=["CT1"],
+        supporting_specialties=["radiology"],
+    )
+    payload = dict(
+        case_id="03",
+        ablation_mode="A+C",
+        stage_rationale="尚无明确病因。",
+        conclusions=[phenotype],
+        recommended_workups=[
+            RecommendedWorkup(
+                item="复核暴露史",
+                priority="essential",
+                purpose="补充依据。",
+                expected_impact="明确病因。",
+                feasibility_note="床旁核实。",
+            )
+        ],
+        narrative_report_md="",
+    )
+    assert MDDDecision(final_stage=1, **payload).conclusions == [phenotype]
+    for stage in (2, 3):
+        with pytest.raises(ValidationError, match=f"Stage {stage}"):
+            MDDDecision(final_stage=stage, **payload)

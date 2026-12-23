@@ -15,7 +15,7 @@ from schemas.radiology_reading import HRCTReadingAssessment
 from schemas.specialist_opinion import (
     DifferentialCandidate,
     GuidelineCitation,
-    ReasoningItem,
+    ObjectiveFinding,
     SpecialistOpinion,
 )
 from tools.ct_reader.cache import CTObservationRecord
@@ -155,8 +155,8 @@ def test_demo_renders_pattern_first_and_collapsible_reading_sheet(tmp_path: Path
             case_id="case_demo",
             specialty="radiology",
             clinical_summary="影像呈现可能 UIP 模式。",
-            reasoning_chain=[
-                ReasoningItem(
+            objective_findings=[
+                ObjectiveFinding(
                     dimension="纤维化征象",
                     finding="双下肺可见胸膜下网格与牵拉支扩。",
                     supporting_fact_ids=["CT1"],

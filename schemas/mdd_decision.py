@@ -11,6 +11,8 @@ from schemas.mdd_state import (
     AblationMode,
     ArbitrationRoundRecord,
     ConflictRecord,
+    DiagnosticConclusion,
+    EstablishedPhenotype,
     FalsificationResult,
     GatingAuditResult,
     GatingDecision,
@@ -18,7 +20,7 @@ from schemas.mdd_state import (
     MergedEvidenceSummary,
     ResolvedFalseGap,
 )
-from schemas.radiology_reading import HRCTReadingRecord
+from schemas.radiology_reading import HRCTPattern, HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
 from tools.ct_input import DicomSeriesInfo, research_series
 from tools.ct_quant.schema import CTQuantRecord
@@ -31,6 +33,8 @@ class LLMCallMetrics(BaseModel):
     """单次 Agent LLM 调用的耗时、步数、重试与 Token 用量统计。"""
 
     label: str
+    restored: bool = False
+    shared_from: AblationMode | None = None
     elapsed_seconds: float = 0.0
     requests: int = 0
     tool_calls: int = 0
@@ -66,6 +70,7 @@ class MDDRunMetrics(BaseModel):
     total_elapsed_seconds: float = 0.0
     llm_calls: list[LLMCallMetrics] = Field(default_factory=list)
     total_llm_requests: int = 0
+    new_llm_requests: int = 0
     total_llm_retries: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -76,7 +81,10 @@ class MDDDecision(GatingDecision):
     """定稿沿用主持人裁决一致性约束。生成报告后写入运行指标。"""
 
     case_id: CaseId
+    pair_id: str | None = None
     ablation_mode: AblationMode
+    conclusions: list[DiagnosticConclusion | EstablishedPhenotype] = Field(default_factory=list)
+    working_pattern: HRCTPattern | None = None
     metrics: MDDRunMetrics | None = None
     unresolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
     resolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
@@ -101,6 +109,7 @@ class MDDTrace(BaseModel):
     """单次病例会诊的完整可复现留痕档案。"""
 
     run_id: str
+    pair_id: str | None = None
     timestamp: str
     case_id: CaseId
     ablation_mode: AblationMode
@@ -130,5 +139,5 @@ class MDDTrace(BaseModel):
 
     @model_validator(mode="after")
     def _attach_metrics(self) -> MDDTrace:
-        self.decision = self.decision.model_copy(update={"metrics": self.metrics})
+        self.decision = self.decision.model_copy(update={"metrics": self.metrics, "pair_id": self.pair_id})
         return self

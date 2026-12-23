@@ -26,6 +26,9 @@ chair:
   timeout: 180.0
   max_steps: 12
 
+independent:
+  profile: qwen4-max
+
 reporter:
   profile: gemini-4-neon
   timeout: 240.0

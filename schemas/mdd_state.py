@@ -6,10 +6,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from schemas.case_views import CaseId
-from schemas.radiology_reading import HRCTPattern, HRCTSignKey
+from schemas.case_views import BaseAnchors, CaseId
+from schemas.radiology_reading import HRCTPattern
 from schemas.specialist_opinion import (
     GuidelineCitation,
+    OpinionUpdate,
     SpecialistOpinion,
     Specialty,
     SupportStrength,
@@ -63,7 +64,7 @@ class QueryResponse(BaseModel):
     status: QueryResponseStatus = Field(
         description="核查结论：confirmed / excluded / not_recorded / limited_by_exam。"
     )
-    answer: str = Field(description="基于己方可用证据对核查问题的明确临床答复。")
+    answer: str = Field(description="简短直接回答所问事实及必要局限，不复述既往病史或分析过程。")
     supporting_fact_ids: list[str] = Field(
         default_factory=list,
         description="支撑本条答复的事实编号或影像观察编号列表。",
@@ -72,6 +73,13 @@ class QueryResponse(BaseModel):
         default_factory=list,
         description="支撑本条答复的指南片段编号列表。",
     )
+
+
+class RecheckDraft(BaseModel):
+    """模型答复与增量，省略更新表示无变化。"""
+
+    responses: list[QueryResponse]
+    updated_opinion: OpinionUpdate = Field(default_factory=OpinionUpdate)
 
 
 class SpecialistRecheckResult(BaseModel):
@@ -121,106 +129,95 @@ class DiagnosticAxisState(BaseModel):
         default="",
         description="慢性/主要 ILD 病因归属（使用简短规范的标准中文疾病名称；若当前证据连慢性方向都无法建立则留空）。",
     )
+    leading_alternative: str = Field(default="", description="最重要且有事实依据的另一病因，缺少依据时留空。")
+    support_ids: list[str] = Field(default_factory=list, description="直接支持主要病因的观察编号。")
+    opposing_ids: list[str] = Field(default_factory=list, description="与主要病因相冲突的实际观察编号。")
+    alternative_ids: list[str] = Field(default_factory=list, description="支持竞争病因的观察编号。")
     anchor_stable: bool = Field(
-        default=True,
-        description="叠加扰动后，现有客观证据是否仍足以稳定锚定一个主候选方向。",
+        default=False,
+        description="现有客观证据能否稳定支持一个主要病因。只有表型或影像模式时，病因仍未定。",
     )
     rationale: str = Field(
         default="",
-        description="用 1 至 2 句简明临床中文说明判定依据，不写内部编号，不臆测未提供信息。",
+        description="仅简述决定性依据，不展开推演。",
     )
 
 
 class ObservedEvidenceItem(BaseModel):
-    """纳入对比证伪探测的单条已观测证据条目。"""
+    """可单独屏蔽的观察。来源由程序从记录绑定。"""
 
-    evidence_id: NonBlank = Field(description="本条候选证据唯一编号（如 E1、E2）。")
-    source_specialty: Specialty = Field(description="提供或持有该证据的专科。")
-    modality: Literal[
-        "radiology_sign",
-        "radiology_distribution",
-        "ct_quant",
-        "clinical_lab",
-        "clinical_history",
-        "pathology",
-    ] = Field(description="证据模态分类。")
-    sign_key: HRCTSignKey | None = Field(
-        default=None,
-        description="仅影像分布或征象证据必填，对应结构化阅片记录中的规范键名；非影像证据留空。",
+    evidence_id: NonBlank
+    statement: NonBlank
+    supporting_fact_ids: list[str] = Field(min_length=1)
+    sources: list[Specialty] = Field(min_length=1)
+
+
+class SupportedAlternative(BaseModel):
+    """对实际病例有独立支持的替代解释。"""
+
+    diagnosis: NonBlank
+    evidence_ids: list[NonBlank] = Field(min_length=1, description="明确支持该替代解释且与待核实观察独立的既有观察编号。")
+
+
+class EvidenceReview(BaseModel):
+    """对一个实际观察及其临床用途的核实结果。"""
+
+    evidence_id: NonBlank
+    action: Literal["retain", "limit", "correct", "withdraw", "uncertain", "conflict"] = Field(
+        description="保留、限制推断、据原文纠正引述、撤销已推翻的观察、暂不能核实、独立实证相互矛盾。"
     )
-    statement: NonBlank = Field(description="客观证据陈述摘要。")
-    supporting_fact_ids: list[str] = Field(
-        default_factory=list,
-        description="支撑该证据的事实、观察或定量编号。",
+    basis_ids: list[NonBlank] = Field(min_length=1, description="据以核实的实际观察编号。")
+    finding: NonBlank = Field(description="原始记录能够确认的事实及其具体局限，不写病因假设。")
+    affected_claim: NonBlank = Field(description="该观察所支持或需修订的具体临床判断及影响。")
+    affects_primary: bool = Field(description="是否实质影响主病因成立。")
+    alternative: SupportedAlternative | None = None
+    query: TargetedQuery | None = Field(default=None, description="可用已有材料核实且影响判断的具体疑问。")
+    query_scope: Literal["observation", "conditions"] = Field(
+        default="conditions", description="问题直接核实观察是否成立，或仅核实观察条件。"
     )
 
 
 class ContrastivePivotRecord(BaseModel):
-    """单条已观测证据的一阶对比边界探测与可靠度审计记录。"""
-
     evidence: ObservedEvidenceItem
-    flipped: bool = Field(description="删改或取反该证据后是否翻转任一核心诊断轴。")
-    flipped_axes: list[Literal["imaging_pattern", "primary_etiology"]] = Field(
-        default_factory=list,
-        description="发生翻转的核心诊断轴列表。",
-    )
-    baseline_state: DiagnosticAxisState
+    removed_ids: list[str]
+    flipped_axes: list[str]
     perturbed_state: DiagnosticAxisState
-    reliability_before: float = Field(ge=0.0, le=1.0, description="复核前确定性客观可靠度评分。")
-    reliability_reasons: list[str] = Field(
-        default_factory=list,
-        description="客观可靠度评分依据说明。",
-    )
-    cross_modal_tension: bool = Field(
-        default=False,
-        description="是否存在跨模态高可靠证据先验张力。",
-    )
-    tension_summary: str = Field(default="", description="跨模态张力说明。")
-    recheck_dispatched: bool = Field(
-        default=False,
-        description="是否已针对该支点派发定向复核。",
-    )
-    reliability_after: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="复核后确定性客观可靠度评分。",
-    )
+    claim: str = ""
+    concerns: list[str]
+    alternative_changed: bool = False
+    assessment: EvidenceReview | None = None
+    suggested_alternative: SupportedAlternative | None = None
+    query_id: str | None = None
+    review: Literal["not_requested", "confirmed", "excluded", "not_recorded", "limited_by_exam"] = "not_requested"
 
+    exclusion_ids: list[str] = Field(default_factory=list)
 
-class DiscountedFusionRecord(BaseModel):
-    """基于 Shafer 可靠度折扣与 Dempster 融合的跨模态重称重记录。"""
+    @property
+    def withdrawn(self) -> bool:
+        a = self.assessment
+        return bool(a and (a.action == "withdraw" or (
+            a.query_scope == "observation" and self.review == "excluded" and self.exclusion_ids
+        )))
 
-    axis: Literal["imaging_pattern", "primary_etiology"]
-    candidates: list[str]
-    original_top: str
-    fused_top: str
-    revised: bool
-    fused_beliefs: dict[str, float]
-    fused_uncertainty: float = Field(ge=0.0, le=1.0)
-    discounted_sources: dict[str, float]
-    outcome: Literal[
-        "revised_by_recheck",
-        "revised_by_discounting",
-        "retained_confirmed",
-        "no_conflict",
-    ]
-    audit_note: str
+    @property
+    def flipped(self) -> bool:
+        return bool(self.flipped_axes)
 
 
 class FalsificationResult(BaseModel):
-    """机制 B 团队级跨学科证伪与可靠度折扣融合结果。"""
+    """反事实敏感性和实际复核分开记录。"""
 
-    triggered: bool = Field(description="是否触发了定向证伪复核。")
-    baseline_state: DiagnosticAxisState
-    candidate_evidence_count: int = Field(default=0, ge=0)
-    pivots: list[ContrastivePivotRecord] = Field(default_factory=list)
-    dispatched_queries: list[TargetedQuery] = Field(default_factory=list)
-    responses: list[QueryResponse] = Field(default_factory=list)
-    fusion_records: list[DiscountedFusionRecord] = Field(default_factory=list)
-    downgraded_pivots: list[str] = Field(default_factory=list)
-    revised_directives: list[str] = Field(default_factory=list)
-    probes_used: int = Field(default=0, ge=0)
+    triggered: bool
+    baseline_state: DiagnosticAxisState | None
+    pivots: list[ContrastivePivotRecord]
+    observations: list[ObservedEvidenceItem] = Field(default_factory=list)
+    dispatched_queries: list[TargetedQuery]
+    responses: list[QueryResponse]
+    probes_used: int
+
+    @property
+    def withdrawn_ids(self) -> set[str]:
+        return {k for p in self.pivots if p.withdrawn for k in p.removed_ids}
 
 
 GapBucket = Literal["diagnostic", "treatment_safety", "auxiliary", "infeasible"]
@@ -229,7 +226,7 @@ GapBucket = Literal["diagnostic", "treatment_safety", "auxiliary", "infeasible"]
 class PartitionedGapItem(BaseModel):
     """机制 C 诊断与安全解耦分桶后的单条缺口条目。"""
 
-    gap_id: NonBlank = Field(description="分桶后缺口唯一编号（如 G1、G2）。")
+    gap_id: str = Field(default="", description="由程序填写。")
     item: NonBlank = Field(description="归并后的缺口项目名称（简洁平实的临床中文，不含内部编号）。")
     bucket: GapBucket = Field(
         description=(
@@ -244,11 +241,19 @@ class PartitionedGapItem(BaseModel):
         description="归并前的原始缺失或在途条目名称列表（全部输入原始缺口须被互斥且完整覆盖，不得遗漏或凭空新增）。",
     )
     is_pending: bool = Field(default=False, description="是否包含已送检在途项。")
-    rationale: str = Field(description="用简洁平实的临床中文说明归入该分桶的依据（不含内部编号）。")
-    worst_case_hypothesis: str | None = Field(
-        default=None,
-        description="仅 diagnostic 桶必填：该项检查或问诊最不利、最可能动摇当前主诊断的临床合理结果；其余分桶留空。",
+    rationale: str = Field(description="以接诊医生能直接使用的短句说明检查的临床目的。")
+    finding: str | None = Field(default=None, description="仅诊断缺口填写可观察的检验指标或征象名称。")
+    result: Literal["阳性", "阴性", "升高", "降低", "正常", "存在", "缺如", "不确定", "进展", "稳定"] | None = Field(
+        default=None, description="单一最不利且临床合理的观察结果。"
     )
+    feasibility: NonBlank = Field(description="现阶段获取结果的方式、时机与必要限制。")
+    urgent: bool = Field(default=False, description="需当下优先处理的安全或急症问题。")
+
+    @property
+    def worst_case_hypothesis(self) -> str | None:
+        if self.finding and self.result:
+            return f"{self.finding}：{self.result}"
+        return None
 
 
 class GapFlipProbeRecord(BaseModel):
@@ -262,16 +267,35 @@ class GapFlipProbeRecord(BaseModel):
     perturbed_etiology: str
     baseline_pattern: str = ""
     perturbed_pattern: str = ""
+    anchor_stable: bool
     flipped_axes: list[str] = Field(default_factory=list)
     rationale: str = ""
+
+
+class HypothesisReview(BaseModel):
+    """主持人审查实际依据后，保留能够成立的病因判断。"""
+
+    diagnosis: NonBlank = Field(description="有正向依据的初步或高置信度工作诊断。")
+    support_strength: Literal["moderate", "strong"]
+    supporting_ids: list[NonBlank] = Field(min_length=1, description="经核对、直接支持该病因的客观观察编号。")
+    discriminating_ids: list[NonBlank] = Field(description="上述依据中具有鉴别价值的编号。")
+    opposing_ids: list[NonBlank] = Field(description="实际反驳这一方向的观察编号。")
+    competing_ids: list[NonBlank] = Field(description="支持尚难排除的有力竞争解释的观察编号。")
+    rationale: NonBlank = Field(description="决定该判断的临床依据。")
+    limiting_points: list[str] = Field(default_factory=list, description="实际反证或竞争解释具体限制了哪项结论。")
 
 
 class GatingAuditResult(BaseModel):
     """机制 C 最小充分证据门控的完整审计与锁定结果。"""
 
+    observations: list[ObservedEvidenceItem] = Field(default_factory=list)
+
     baseline_state: DiagnosticAxisState
+    review: HypothesisReview | None = None
+    reused_baseline: bool = False
     partitioned_gaps: list[PartitionedGapItem] = Field(default_factory=list)
     diagnostic_probes: list[GapFlipProbeRecord] = Field(default_factory=list)
+    joint_probes: list[GapFlipProbeRecord] = Field(default_factory=list)
     joint_worst_case_checked: bool = False
     joint_worst_case_flipped: bool = False
     minimal_flipping_set: list[str] = Field(default_factory=list)
@@ -338,39 +362,11 @@ class GlobalEvidenceGap(BaseModel):
     reason_needed: str = Field(description="补齐该项信息对诊断分流的临床意义。")
 
 
-class MergedEvidenceSummary(BaseModel):
-    """全局证据合并产出：核销假缺失并锁定全局真缺失。"""
-
-    resolved_false_gaps: list[ResolvedFalseGap] = Field(
-        default_factory=list,
-        description="已由他科已有结果核销的局部假缺失清单。",
-    )
-    pending_gaps: list[GlobalEvidenceGap] = Field(
-        default_factory=list,
-        description="已送检待回报的全局在途检查清单。",
-    )
-    true_gaps: list[GlobalEvidenceGap] = Field(
-        default_factory=list,
-        description="全科均无记录且未送检的全局真缺失清单。",
-    )
-    confirmed_key_findings: list[str] = Field(
-        default_factory=list,
-        description="跨学科核对后已确认的关键阳性与重要阴性发现摘要。",
-    )
-    updated_conflicts: list[ConflictRecord] = Field(
-        default_factory=list,
-        description="结合全部复核答复后更新的全局分歧最新状态清单（已消解分歧保留并标 resolved=True）。",
-    )
-
-
-class DiagnosticConclusion(BaseModel):
-    """最终多学科诊断结论条目（支持主次分明的多观点并行表述）。"""
+class ClinicalConclusion(BaseModel):
+    """会诊结论及其证据来源。"""
 
     diagnosis: NonBlank = Field(
-        description="简短规范的单一临床诊断或表型名称（如“纤维化性 ILD 伴急性呼吸恶化”）。"
-    )
-    priority: ConclusionPriority = Field(
-        description="主次定位：primary（主要结论）或 secondary（次要观点/重要待排方向）。"
+        description="简短规范的单一临床诊断或表型名称。"
     )
     support_strength: SupportStrength = Field(
         description="多学科证据支持强度：strong / moderate / weak。"
@@ -393,6 +389,53 @@ class DiagnosticConclusion(BaseModel):
     cited_guidelines: list[GuidelineCitation] = Field(
         default_factory=list,
         description="支撑该条结论的真实指南引用。",
+    )
+
+
+class DiagnosticConclusion(ClinicalConclusion):
+    priority: ConclusionPriority = Field(
+        description="主次定位：primary（主要结论）或 secondary（次要观点/重要待排方向）。"
+    )
+
+
+class EstablishedPhenotype(ClinicalConclusion):
+    """独立于病因归属的肺部病变判断。"""
+
+    priority: Literal["phenotype"] = "phenotype"
+    support_strength: Literal["moderate", "strong"]
+    diagnosis: NonBlank = Field(description="已成立的肺部病变名称，含有依据的性质和类型。")
+
+
+class MergedEvidenceSummary(BaseModel):
+    """全局证据合并产出：核销假缺失并锁定全局真缺失。"""
+
+    established_phenotype: EstablishedPhenotype | None = Field(
+        default=None, description="各科核对后有中等以上支持的肺部病变。即使病因或模式未定也独立记录，证据不足时留空。"
+    )
+    working_diagnosis: DiagnosticConclusion | None = Field(
+        default=None, description="主持人目前有事实支持的主要 ILD 病因工作诊断。使用主要结论的优先级，无法确立方向时留空。"
+    )
+    working_pattern: HRCTPattern | None = Field(default=None, description="当前主导影像模式，未定或无图时留空。")
+    etiology_limitation: str = Field(default="", description="主要病因仍未定时，指出阻碍判断的具体事实或鉴别问题。")
+    resolved_false_gaps: list[ResolvedFalseGap] = Field(
+        default_factory=list,
+        description="已由他科已有结果核销的局部假缺失清单。",
+    )
+    pending_gaps: list[GlobalEvidenceGap] = Field(
+        default_factory=list,
+        description="已送检待回报的全局在途检查清单。",
+    )
+    true_gaps: list[GlobalEvidenceGap] = Field(
+        default_factory=list,
+        description="全科均无记录且未送检的全局真缺失清单。",
+    )
+    confirmed_key_findings: list[str] = Field(
+        default_factory=list,
+        description="跨学科核对后已确认的关键阳性与重要阴性发现摘要。",
+    )
+    updated_conflicts: list[ConflictRecord] = Field(
+        default_factory=list,
+        description="结合全部复核答复后更新的全局分歧最新状态清单（已消解分歧保留并标 resolved=True）。",
     )
 
 
@@ -468,10 +511,10 @@ class TreatmentGuidance(BaseModel):
     )
     core_strategy: NonBlank = Field(description="核心治疗方向与选择理由，给药细节只在药物方案中填写。")
     pre_treatment_safety: NonBlank = Field(
-        description="用药前必须核实的安全基线、禁忌排查与可行性评估（如肝肾功、血常规、活动性感染排查、基础合并症等）。"
+        description="用药前必须核实的安全基线、禁忌排查与可行性评估。"
     )
     supportive_and_comorbidity_care: NonBlank = Field(
-        description="非药物支持治疗与合并症管理要点（如氧疗评估、基础病控制、营养或心肺支持）。"
+        description="非药物支持治疗与合并症管理要点。"
     )
     monitoring_and_followup: NonBlank = Field(
         description="启动治疗后的疗效评估节点与药物不良反应监测随访要点。"
@@ -530,12 +573,12 @@ class GatingDecision(BaseModel):
                 raise ValueError("Stage 1 材料不足必须至少包含 1 项 essential 最小必要补查建议")
             if has_primary:
                 raise ValueError(
-                    "Stage 1 材料不足不得包含 primary 主要诊断结论（仅允许空列表或 secondary 待排方向）"
+                    "Stage 1 病因未定，不得包含 primary 主要病因结论"
                 )
             if self.treatment_guidance is not None:
                 raise ValueError("Stage 1 不得输出 treatment_guidance 治疗与用药指导")
         elif self.final_stage == 2:
-            if not self.conclusions:
+            if not any(c.priority != "phenotype" for c in self.conclusions):
                 raise ValueError("Stage 2 必须给出至少 1 项候选诊断结论")
             if not self.recommended_workups:
                 raise ValueError("Stage 2 必须给出至少 1 项针对性下一步检查建议")
@@ -556,6 +599,8 @@ class SharedMDDState(BaseModel):
 
     case_id: CaseId
     ablation_mode: AblationMode = "A"
+    base_anchors: BaseAnchors = Field(default_factory=BaseAnchors)
+    source_facts: dict[str, str] = Field(default_factory=dict, exclude=True)
     pending_fact_ids: list[str] = Field(default_factory=list)
     max_rounds: int = Field(default=2, ge=0)
     current_round: int = Field(default=0, ge=0)

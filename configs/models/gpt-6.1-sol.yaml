@@ -1,0 +1,5 @@
+model: gpt-6.1-sol
+reasoning_effort: low
+max_tokens: 16384
+timeout: 180.0
+max_retries: 2

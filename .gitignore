@@ -1,5 +1,6 @@
 # Large local model weights & clinical input data
 models/
+!configs/models/
 data/
 
 # Experiment outputs & trace logs

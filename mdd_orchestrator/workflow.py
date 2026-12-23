@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from copy import deepcopy
 from contextvars import copy_context
 from datetime import datetime
 from pathlib import Path
 import time
-from typing import Any, Literal, TypedDict
-from uuid import uuid4
+from typing import Any, TypedDict
+from uuid import UUID, uuid4, uuid5
 
 from langgraph.graph import END, START, StateGraph
 from pydantic_ai.models import Model
@@ -33,6 +34,7 @@ from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_p
 from configs.ragflow_config import load_ragflow_params
 from intake.run import run_intake
 from llm.client import capture_llm_usage
+from mdd_orchestrator.boundary_probe import build_anchor_free_evidence_snapshot, observation_index, run_boundary_probe
 from mdd_orchestrator.chair import (
     run_baseline_gating,
     run_chair_arbitration,
@@ -41,14 +43,18 @@ from mdd_orchestrator.chair import (
 from mdd_orchestrator.mechanism_b import (
     finalize_mechanism_b_falsification,
     plan_mechanism_b_falsification,
+    review_conflicts,
 )
 from mdd_orchestrator.mechanism_c import run_mechanism_c_gating
 from mdd_orchestrator.reporter import generate_narrative_report, save_mdd_outputs
 from schemas.case_views import CaseInput, CaseViews
-from schemas.mdd_decision import MDDDecision, MDDRunMetrics, MDDTrace
+from schemas.mdd_decision import LLMCallMetrics, MDDDecision, MDDRunMetrics, MDDTrace
 from schemas.mdd_state import (
     AblationMode,
     ArbitrationRoundRecord,
+    DiagnosticAxisState,
+    DiagnosticConclusion,
+    EstablishedPhenotype,
     QueryResponse,
     SharedMDDState,
     TargetedQuery,
@@ -77,7 +83,7 @@ class _GraphState(TypedDict, total=False):
     case_views: CaseViews | None
     shared_state: SharedMDDState
     last_round_dispatched: bool
-    mechanism_b_done: bool
+    independent_assessment: DiagnosticAxisState | None
     radiology_reading_initial: HRCTReadingRecord | None
     radiology_reading_latest: HRCTReadingRecord | None
     radiology_reading_dirty: bool
@@ -97,6 +103,27 @@ class _GraphState(TypedDict, total=False):
     trace: MDDTrace
 
 
+class PairedRun(ExitStack):
+    """同一病例、同一次采样的分支起点。仅在本次进程内持有影像会话和状态副本。"""
+
+    def __init__(self, pair_id: str):
+        super().__init__()
+        self.pair_id = pair_id
+        self.ct_session: CTReadSession | None = None
+        self.branches: dict[str, tuple[_GraphState, list[LLMCallMetrics]]] = {}
+
+    def run_id(self, mode: AblationMode) -> str:
+        return uuid5(UUID(self.pair_id), mode).hex[:12]
+
+    def remember(self, key: str, state: _GraphState, calls: list[LLMCallMetrics]) -> None:
+        if key in self.branches:
+            return
+        origin = state["shared_state"].ablation_mode
+        self.branches[key] = deepcopy(state), [
+            c.model_copy(update={"shared_from": c.shared_from or origin, "restored": False}) for c in calls
+        ]
+
+
 def _notify(on_progress: Callable[[str], None] | None, message: str) -> None:
     if on_progress is not None:
         on_progress(message)
@@ -104,12 +131,14 @@ def _notify(on_progress: Callable[[str], None] | None, message: str) -> None:
 
 def _collect_llm_metadata(
     *,
+    independent: bool,
     role_models: dict[str, Model],
     role_configs: dict[str, LLMConfig | LLMParams],
 ) -> dict[str, dict[str, Any]]:
     metadata: dict[str, dict[str, Any]] = {}
     has_injected_models = bool(role_models)
-    for role in _ALL_ROLES:
+    roles = (*_ALL_ROLES, "independent") if independent else _ALL_ROLES
+    for role in roles:
         cfg = role_configs.get(role)
         if isinstance(cfg, LLMConfig):
             metadata[role] = cfg.safe_metadata()
@@ -152,6 +181,33 @@ def _collect_tool_metadata(
     return metadata
 
 
+def _assemble_decision(shared: SharedMDDState) -> MDDDecision:
+    """病因判断由终判产生。独立成立的肺部病变和影像模式沿用证据合并结果。"""
+    merged, gating = shared.merged_evidence, shared.gating_decision
+    assert merged is not None and gating is not None
+    conclusions: list[DiagnosticConclusion | EstablishedPhenotype] = list(gating.conclusions)
+    if merged.established_phenotype:
+        conclusions.append(merged.established_phenotype)
+    return MDDDecision(
+        case_id=shared.case_id,
+        ablation_mode=shared.ablation_mode,
+        final_stage=gating.final_stage,
+        stage_rationale=gating.stage_rationale,
+        stage_cited_guidelines=gating.stage_cited_guidelines,
+        conclusions=conclusions,
+        working_pattern=merged.working_pattern,
+        recommended_workups=gating.recommended_workups,
+        treatment_guidance=gating.treatment_guidance,
+        unresolved_conflicts=[c for c in shared.conflicts if not c.resolved],
+        resolved_conflicts=[c for c in shared.conflicts if c.resolved],
+        resolved_false_gaps=merged.resolved_false_gaps,
+        pending_gaps=merged.pending_gaps,
+        true_gaps=merged.true_gaps,
+        cited_guideline_ids=_collect_cited_guideline_ids(shared),
+        narrative_report_md="",
+    )
+
+
 def _collect_cited_guideline_ids(
     shared: SharedMDDState,
 ) -> list[str]:
@@ -166,6 +222,9 @@ def _collect_cited_guideline_ids(
 
     for cite in shared.gating_decision.stage_cited_guidelines:
         _add(cite.chunk_id)
+    if shared.merged_evidence and shared.merged_evidence.established_phenotype:
+        for cite in shared.merged_evidence.established_phenotype.cited_guidelines:
+            _add(cite.chunk_id)
     for conclusion in shared.gating_decision.conclusions:
         for cite in conclusion.cited_guidelines:
             _add(cite.chunk_id)
@@ -266,6 +325,7 @@ def run_mdd_workflow(
     *,
     case_views: CaseViews | None = None,
     ablation_mode: AblationMode = "A",
+    paired: PairedRun | None = None,
     max_rounds: int = 2,
     max_ct_probes: int | None = None,
     output_dir: Path | None = None,
@@ -294,13 +354,14 @@ def run_mdd_workflow(
     models_map = dict(role_models or {})
     configs_map = dict(role_configs or {})
     llm_metadata = _collect_llm_metadata(
+        independent=use_b or use_c,
         role_models=models_map,
         role_configs=configs_map,
     )
 
     run_start = time.perf_counter()
     rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-    owned_ct_session: CTReadSession | None = None
+    owned_ct_session = paired.ct_session if paired else None
 
     with rag_cm as active_retriever:
 
@@ -316,6 +377,9 @@ def run_mdd_workflow(
                     dicom_path,
                     config=ct_config,
                 )
+                if paired:
+                    paired.ct_session = owned_ct_session
+                    paired.callback(owned_ct_session.close)
             return owned_ct_session
 
         def _node_intake(state: _GraphState) -> dict[str, Any]:
@@ -340,6 +404,16 @@ def run_mdd_workflow(
                 ablation_mode=ablation_mode,
                 max_rounds=max_rounds,
                 current_round=0,
+                base_anchors=views.radiology_view.base_anchors,
+                source_facts={
+                    f.fact_id: f.content
+                    for f in (
+                        *views.pulmonology_view.clinical_facts,
+                        *views.rheumatology_view.clinical_facts,
+                        *(views.pathology_view.pathology_facts if views.pathology_view else []),
+                    )
+                    if f.polarity != "pending"
+                },
                 pending_fact_ids=sorted({
                     f.fact_id for f in (*views.pulmonology_view.clinical_facts,
                                         *views.rheumatology_view.clinical_facts)
@@ -354,7 +428,6 @@ def run_mdd_workflow(
                 "case_views": views,
                 "shared_state": shared,
                 "last_round_dispatched": False,
-                "mechanism_b_done": False,
                 "radiology_reading_initial": None,
                 "radiology_reading_latest": None,
                 "radiology_reading_dirty": False,
@@ -616,7 +689,7 @@ def run_mdd_workflow(
                     on_progress=on_progress,
                 )
 
-        def _node_chair_arbitration(state: _GraphState) -> dict[str, Any]:
+        def _node_chair_arbitration(state: _GraphState, *, verify: bool = False) -> dict[str, Any]:
             t0 = time.perf_counter()
             views = state["case_views"]
             assert views is not None
@@ -640,11 +713,9 @@ def run_mdd_workflow(
             current_round = shared.current_round
             falsification_rounds_used = state.get("falsification_rounds_used", 0)
             boundary_probes_used = state.get("boundary_probes_used", 0)
-            mechanism_b_done = state.get("mechanism_b_done", False)
-            falsification_result = shared.falsification_result
             dispatched: list[TargetedQuery] = []
 
-            if shared.max_rounds > 0 and current_round < shared.max_rounds:
+            if not verify:
                 round_idx = current_round + 1
                 _notify(
                     on_progress,
@@ -714,12 +785,7 @@ def run_mdd_workflow(
                 }
             )
 
-            baseline_finished = (
-                shared.max_rounds == 0
-                or not dispatched
-                or current_round >= shared.max_rounds
-            )
-            if use_b and baseline_finished and not mechanism_b_done:
+            if verify:
                 if radiology_reading_dirty and raw_ct_obs and "radiology" in latest_opinions:
                     radiology_reading_latest = _backfill_reading(
                         views=views,
@@ -734,12 +800,13 @@ def run_mdd_workflow(
                     radiology_reading_dirty = False
                 _notify(
                     on_progress,
-                    "[mechanism_b] 正在执行对比边界证伪与客观可靠度审计……",
+                    "[mechanism_b] 正在核对关键证据并组织定向复核……",
                 )
                 b_plan = plan_mechanism_b_falsification(
                     updated_shared,
                     reading=radiology_reading_latest,
-                    raw_ct_observations=raw_ct_obs,
+                    independent_model=models_map.get("independent"),
+                    independent_config=configs_map.get("independent"),
                     model=models_map.get("chair"),
                     config=configs_map.get("chair"),
                     on_progress=on_progress,
@@ -775,19 +842,8 @@ def run_mdd_workflow(
                             chair_notes="机制 B 主动对比证伪复核轮次。",
                         )
                     )
-                    if rad_rechecked and raw_ct_obs and "radiology" in latest_opinions:
-                        radiology_reading_latest = _backfill_reading(
-                            views=views,
-                            ct_series=ct_series,
-                            raw_ct_obs=raw_ct_obs,
-                            ct_quant=ct_quant,
-                            opinion=latest_opinions["radiology"],
-                            prior_reading=state.get("radiology_reading_initial"),
-                            recheck_queries=radiology_recheck_queries,
-                            recheck_responses=radiology_recheck_responses,
-                        )
-                        radiology_reading_dirty = False
-                    elif rad_rechecked:
+                    if rad_rechecked:
+                        # 最终阅片记录与证据合并并行生成。
                         radiology_reading_dirty = True
 
                 updated_shared = updated_shared.model_copy(
@@ -798,29 +854,24 @@ def run_mdd_workflow(
                     }
                 )
                 falsification_result = finalize_mechanism_b_falsification(
-                    b_plan,
-                    updated_state=updated_shared,
-                    updated_reading=radiology_reading_latest,
-                    raw_ct_observations=raw_ct_obs,
-                    responses=b_responses,
-                    model=models_map.get("chair"),
-                    config=configs_map.get("chair"),
-                    on_progress=on_progress,
+                    b_plan, responses=b_responses, dispatched=b_dispatched,
                 )
                 updated_shared = updated_shared.model_copy(
-                    update={"falsification_result": falsification_result}
+                    update={
+                        "falsification_result": falsification_result,
+                        "conflicts": [*conflicts, *review_conflicts(falsification_result)],
+                    }
                 )
-                mechanism_b_done = True
 
             elapsed = dict(state.get("elapsed_seconds_by_node", {}))
-            elapsed["chair_arbitration"] = round(
-                elapsed.get("chair_arbitration", 0.0) + (time.perf_counter() - t0),
+            node = "mechanism_b" if verify else "chair_arbitration"
+            elapsed[node] = round(
+                elapsed.get(node, 0.0) + (time.perf_counter() - t0),
                 3,
             )
             return {
                 "shared_state": updated_shared,
                 "last_round_dispatched": bool(dispatched),
-                "mechanism_b_done": mechanism_b_done,
                 "radiology_reading_latest": radiology_reading_latest,
                 "radiology_reading_dirty": radiology_reading_dirty,
                 "radiology_recheck_queries": radiology_recheck_queries,
@@ -834,15 +885,22 @@ def run_mdd_workflow(
                 "elapsed_seconds_by_node": elapsed,
             }
 
-        def _route_after_arbitration(
-            state: _GraphState,
-        ) -> Literal["chair_arbitration", "evidence_merge"]:
+        def _route_after_arbitration(state: _GraphState) -> str:
             shared = state["shared_state"]
             if state.get("last_round_dispatched") and shared.current_round < shared.max_rounds:
                 return "chair_arbitration"
-            if use_b and not state.get("mechanism_b_done"):
-                return "chair_arbitration"
-            return "evidence_merge"
+            return "after_discussion"
+
+        def _after_discussion(state: _GraphState) -> dict[str, Any]:
+            if paired:
+                paired.remember("discussion", state, llm_calls)
+            return _node_chair_arbitration(state, verify=True) if use_b else {}
+
+        def _reusable_assessment(shared: SharedMDDState) -> DiagnosticAxisState | None:
+            previous = shared.falsification_result
+            if previous and previous.observations == list(observation_index(shared).values()):
+                return previous.baseline_state
+            return None
 
         def _node_evidence_merge(state: _GraphState) -> dict[str, Any]:
             t0 = time.perf_counter()
@@ -859,16 +917,17 @@ def run_mdd_workflow(
             )
 
             _notify(on_progress, "[evidence_merge] 正在合并全局证据并核销假缺失……")
-            if need_reading_backfill:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    merge_fut = pool.submit(
-                        copy_context().run,
-                        run_evidence_merge,
-                        shared,
-                        model=models_map.get("chair"),
-                        config=configs_map.get("chair"),
+            # 盲评和阅片回填均不依赖主持人的合并结果。
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                blind = None
+                if use_c and _reusable_assessment(shared) is None:
+                    blind = pool.submit(
+                        copy_context().run, run_boundary_probe,
+                        build_anchor_free_evidence_snapshot(shared, observation_index(shared)),
+                        model=models_map.get("independent"), config=configs_map.get("independent"),
                         on_progress=on_progress,
                     )
+                if need_reading_backfill:
                     backfill_fut = pool.submit(
                         copy_context().run,
                         _backfill_reading,
@@ -881,16 +940,16 @@ def run_mdd_workflow(
                         recheck_queries=state.get("radiology_recheck_queries", ()),
                         recheck_responses=state.get("radiology_recheck_responses", ()),
                     )
-                    merge_res = merge_fut.result()
-                    radiology_reading_latest = backfill_fut.result()
-                    radiology_reading_dirty = False
-            else:
                 merge_res = run_evidence_merge(
                     shared,
                     model=models_map.get("chair"),
                     config=configs_map.get("chair"),
                     on_progress=on_progress,
                 )
+                if need_reading_backfill:
+                    radiology_reading_latest = backfill_fut.result()
+                    radiology_reading_dirty = False
+                assessment = blind.result() if blind else None
             updated_shared = shared.model_copy(
                 update={
                     "merged_evidence": merge_res.merged,
@@ -900,6 +959,7 @@ def run_mdd_workflow(
             elapsed = dict(state.get("elapsed_seconds_by_node", {}))
             elapsed["evidence_merge"] = round(time.perf_counter() - t0, 3)
             return {
+                "independent_assessment": assessment,
                 "shared_state": updated_shared,
                 "radiology_reading_latest": radiology_reading_latest,
                 "radiology_reading_dirty": radiology_reading_dirty,
@@ -907,6 +967,8 @@ def run_mdd_workflow(
             }
 
         def _node_evidence_gating(state: _GraphState) -> dict[str, Any]:
+            if paired:
+                paired.remember(merge_key, state, llm_calls)
             t0 = time.perf_counter()
             views = state["case_views"]
             assert views is not None
@@ -922,10 +984,15 @@ def run_mdd_workflow(
             ]
             boundary_probes_used = state.get("boundary_probes_used", 0)
             if use_c:
+                reusable = _reusable_assessment(shared)
                 c_res = run_mechanism_c_gating(
                     shared,
+                    independent_assessment=reusable or state.get("independent_assessment"),
+                    reused_baseline=reusable is not None,
                     age=views.radiology_view.base_anchors.age,
                     prior_retrieval_traces=all_prior_traces,
+                    independent_model=models_map.get("independent"),
+                    independent_config=configs_map.get("independent"),
                     model=models_map.get("chair"),
                     config=configs_map.get("chair"),
                     retriever=active_retriever,
@@ -971,43 +1038,11 @@ def run_mdd_workflow(
             assert shared.gating_decision is not None
             _notify(on_progress, "[emit_decision] 正在生成临床会诊纪要与离线报告……")
 
-            resolved_conflicts = [c for c in shared.conflicts if c.resolved]
-            unresolved_conflicts = [c for c in shared.conflicts if not c.resolved]
-            cited_ids = _collect_cited_guideline_ids(shared)
-            gating = shared.gating_decision
-
-            decision_core = MDDDecision(
-                case_id=shared.case_id,
-                ablation_mode=shared.ablation_mode,
-                final_stage=gating.final_stage,
-                stage_rationale=gating.stage_rationale,
-                stage_cited_guidelines=list(gating.stage_cited_guidelines),
-                conclusions=list(gating.conclusions),
-                recommended_workups=list(gating.recommended_workups),
-                treatment_guidance=gating.treatment_guidance,
-                unresolved_conflicts=unresolved_conflicts,
-                resolved_conflicts=resolved_conflicts,
-                resolved_false_gaps=list(shared.merged_evidence.resolved_false_gaps),
-                pending_gaps=list(shared.merged_evidence.pending_gaps),
-                true_gaps=list(shared.merged_evidence.true_gaps),
-                cited_guideline_ids=cited_ids,
-                narrative_report_md="",
-            )
-
+            decision_core = _assemble_decision(shared)
             retrieval_traces = state.get("retrieval_traces_by_role", {})
-            valid_chunk_ids = {
-                chunk.chunk_id
-                for traces in retrieval_traces.values()
-                for res in traces
-                for chunk in res.chunks
-            }
             narrative_md = generate_narrative_report(
                 decision_core,
-                initial_opinions=shared.initial_opinions,
                 latest_opinions=shared.latest_opinions,
-                arbitration_rounds=shared.arbitration_rounds,
-                merged_evidence=shared.merged_evidence,
-                valid_chunk_ids=valid_chunk_ids,
                 model=models_map.get("reporter"),
                 config=configs_map.get("reporter"),
                 on_progress=on_progress,
@@ -1035,10 +1070,10 @@ def run_mdd_workflow(
                 rag_calls_by_role={
                     role: len(traces) for role, traces in retrieval_traces.items()
                 },
-                unique_guidelines_cited=len(cited_ids),
+                unique_guidelines_cited=len(decision.cited_guideline_ids),
                 conflicts_identified=len(shared.conflicts),
-                conflicts_resolved=len(resolved_conflicts),
-                conflicts_unresolved=len(unresolved_conflicts),
+                conflicts_resolved=len(decision.resolved_conflicts),
+                conflicts_unresolved=len(decision.unresolved_conflicts),
                 false_gaps_resolved=len(shared.merged_evidence.resolved_false_gaps),
                 pending_gaps_count=len(shared.merged_evidence.pending_gaps),
                 true_gaps_count=len(shared.merged_evidence.true_gaps),
@@ -1056,7 +1091,8 @@ def run_mdd_workflow(
                 ct_quant_config=ct_quant_config,
             )
             trace = MDDTrace(
-                run_id=uuid4().hex[:12],
+                run_id=paired.run_id(ablation_mode) if paired else uuid4().hex[:12],
+                pair_id=paired.pair_id if paired else None,
                 timestamp=timestamp,
                 case_id=shared.case_id,
                 ablation_mode=shared.ablation_mode,
@@ -1091,24 +1127,30 @@ def run_mdd_workflow(
         graph.add_node("intake", _node_intake)
         graph.add_node("specialist_review", _node_specialist_review)
         graph.add_node("chair_arbitration", _node_chair_arbitration)
+        graph.add_node("after_discussion", _after_discussion)
         graph.add_node("evidence_merge", _node_evidence_merge)
         graph.add_node("evidence_gating", _node_evidence_gating)
         graph.add_node("emit_decision", _node_emit_decision)
 
-        graph.add_edge(START, "intake")
+        merge_key = "with_b" if use_b else "without_b"
+        start = "intake"
+        initial: _GraphState = {"case_input": case_input, "case_views": case_views}
+        shared_calls = []
+        if paired and "discussion" in paired.branches:
+            merged = merge_key in paired.branches
+            saved, shared_calls = paired.branches[merge_key if merged else "discussion"]
+            initial = deepcopy(saved)
+            initial["shared_state"].ablation_mode = ablation_mode
+            initial["elapsed_seconds_by_node"] = {}
+            start = "evidence_gating" if merged else "after_discussion"
+            _notify(on_progress, f"[paired] 复用已完成的{'证据合并' if merged else '常规讨论'}。")
+        graph.add_edge(START, start)
         graph.add_edge("intake", "specialist_review")
-        graph.add_edge(
-            "specialist_review",
-            "chair_arbitration" if (max_rounds > 0 or use_b) else "evidence_merge",
-        )
+        graph.add_edge("specialist_review", "chair_arbitration" if max_rounds else "after_discussion")
         graph.add_conditional_edges(
-            "chair_arbitration",
-            _route_after_arbitration,
-            {
-                "chair_arbitration": "chair_arbitration",
-                "evidence_merge": "evidence_merge",
-            },
+            "chair_arbitration", _route_after_arbitration, ["chair_arbitration", "after_discussion"],
         )
+        graph.add_edge("after_discussion", "evidence_merge")
         graph.add_edge("evidence_merge", "evidence_gating")
         graph.add_edge("evidence_gating", "emit_decision")
         graph.add_edge("emit_decision", END)
@@ -1116,14 +1158,10 @@ def run_mdd_workflow(
         compiled = graph.compile()
         try:
             with capture_llm_usage() as llm_calls:
-                final_state = compiled.invoke(
-                    {
-                        "case_input": case_input,
-                        "case_views": case_views,
-                    }
-                )
+                llm_calls.extend(shared_calls)
+                final_state = compiled.invoke(initial)
         finally:
-            if owned_ct_session is not None:
+            if owned_ct_session is not None and not paired:
                 owned_ct_session.close()
 
     trace_result: MDDTrace = final_state["trace"]
@@ -1131,6 +1169,7 @@ def run_mdd_workflow(
         update={
             "llm_calls": list(llm_calls),
             "total_llm_requests": sum(c.requests for c in llm_calls),
+            "new_llm_requests": sum(c.requests for c in llm_calls if not c.restored and not c.shared_from),
             "total_llm_retries": sum(c.retries for c in llm_calls),
             "total_input_tokens": sum(c.input_tokens for c in llm_calls),
             "total_output_tokens": sum(c.output_tokens for c in llm_calls),

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import nullcontext
+from hashlib import sha256
 import json
 from pathlib import Path
+import shutil
 import sys
-from typing import cast
+import time
+from typing import Literal, cast
+from uuid import uuid4
 import webbrowser
 
 # 支持直接在 VS Code 点击运行或 python mdd_orchestrator/cli.py 启动
@@ -18,8 +23,9 @@ if str(_REPO_ROOT) not in sys.path:
 from dotenv import load_dotenv
 
 from intake.run import case_from_payload
+from llm.checkpoint import checkpoint_calls
 from mdd_orchestrator.treatment import treatment_lines
-from mdd_orchestrator.workflow import run_mdd_workflow
+from mdd_orchestrator.workflow import PairedRun, run_mdd_workflow
 from schemas.case_views import CaseInput, CaseViews, normalize_case_id
 from schemas.mdd_decision import MDDTrace
 from schemas.mdd_state import AblationMode
@@ -56,6 +62,10 @@ def _append_local_case_index(
         output_dir_text = str(resolved_saved)
 
     write_header = not index_path.exists() or index_path.stat().st_size == 0
+    if trace.pair_id and not write_header:
+        with index_path.open(encoding="utf-8-sig", newline="") as fp:
+            if any(row["run_id"] == trace.run_id for row in csv.DictReader(fp)):
+                return index_path
     encoding = "utf-8-sig" if write_header else "utf-8"
     with index_path.open("a", encoding=encoding, newline="") as fp:
         writer = csv.DictWriter(fp, fieldnames=_CASE_INDEX_FIELDS)
@@ -115,6 +125,10 @@ def _resolve_case_file(raw_target: str) -> Path:
     ):
         if candidate.is_file():
             return candidate
+    if raw_target.isdecimal():
+        matches = [p for p in _DEFAULT_CASES_DIR.glob("*.json") if p.stem.rpartition(" ")[2] == raw_target]
+        if len(matches) == 1:
+            return matches[0]
     raise FileNotFoundError(
         f"未找到病例文件 {raw_target!r}（已检查当前路径及 {_DEFAULT_CASES_DIR}）"
     )
@@ -123,11 +137,15 @@ def _resolve_case_file(raw_target: str) -> Path:
 _ABLATION_MODES: tuple[AblationMode, ...] = ("A", "A+B", "A+C", "A+B+C")
 
 
-def _prompt_ablation_mode() -> AblationMode:
+Experiment = AblationMode | Literal["paired"]
+
+
+def _prompt_ablation_mode() -> Experiment:
     print("\n=== 请选择消融实验模式 ===")
     for idx, mode in enumerate(_ABLATION_MODES, start=1):
         suffix = "（默认基线）" if mode == "A" else ""
         print(f"  {idx}. {mode}{suffix}")
+    print("  5. 四组配对消融（共享常规讨论）")
     while True:
         raw = input("输入编号或模式名 [默认 1: A] > ").strip()
         if not raw:
@@ -135,9 +153,11 @@ def _prompt_ablation_mode() -> AblationMode:
         if raw.isdecimal() and 1 <= int(raw) <= len(_ABLATION_MODES):
             return _ABLATION_MODES[int(raw) - 1]
         normalized = raw.upper().replace(" ", "")
+        if normalized in {"5", "PAIRED"}:
+            return "paired"
         if normalized in _ABLATION_MODES:
             return cast(AblationMode, normalized)
-        print("未匹配到有效模式，请输入 1-4 或 A / A+B / A+C / A+B+C。")
+        print("未匹配到有效模式，请输入 1-5 或 A / A+B / A+C / A+B+C / paired。")
 
 
 def _interactive_select() -> tuple[Path, Path | None]:
@@ -155,14 +175,14 @@ def _interactive_select() -> tuple[Path, Path | None]:
         print(f"  {idx}. {path.stem}  {img_status}")
 
     while True:
-        raw = input(f"输入编号或病例名称 [默认 1: {case_files[0].stem}] > ").strip()
+        raw = input(f"输入序号、登记号或病例名称 [默认 1: {case_files[0].stem}] > ").strip()
         if not raw:
             case_path = case_files[0]
             break
-        if raw.isdecimal() and 1 <= int(raw) <= len(case_files):
+        if raw.isdecimal() and not raw.startswith("0") and 1 <= int(raw) <= len(case_files):
             case_path = case_files[int(raw) - 1]
             break
-        name_hits = [p for p in case_files if raw in {p.stem, p.name}]
+        name_hits = [p for p in case_files if raw in {p.stem, p.name} or (raw.isdecimal() and p.stem.rpartition(" ")[2] == raw)]
         if len(name_hits) == 1:
             case_path = name_hits[0]
             break
@@ -203,6 +223,45 @@ def _load_input(
     return None, views
 
 
+def _checkpoint_root(
+    output_dir: Path | None, input_file: Path, image: Path | None, case_id: str,
+    mode: Experiment, max_rounds: int, max_ct_probes: int | None,
+) -> Path:
+    """病例及实验条件隔离。目录名和断点均不保存患者文件名或影像路径。"""
+    digest = sha256(input_file.read_bytes())
+    digest.update(json.dumps([case_id, mode, max_rounds, max_ct_probes]).encode())
+    if image:
+        files = (
+            [image]
+            if image.is_file()
+            else sorted(
+                p
+                for p in image.rglob("*")
+                if p.is_file() and not p.name.startswith(".")
+            )
+        )
+        digest.update(str(image.resolve()).encode())
+        for path in files:
+            stat = path.stat()
+            digest.update(
+                json.dumps(
+                    [
+                        str(path.relative_to(image.parent)),
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                    ]
+                ).encode()
+            )
+    for folder, glob in (
+        ("configs", "**/*.yaml"),
+        ("agents", "**/*.md"),
+        ("mdd_orchestrator/prompts", "*.md"),
+    ):
+        for path in sorted((_REPO_ROOT / folder).glob(glob)):
+            digest.update(path.read_bytes())
+    return (output_dir or _REPO_ROOT / "outputs/mdd") / ".pending" / digest.hexdigest()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Run deterministic ILD-MDD team orchestration and generate HTML/JSON/Markdown outputs."
@@ -211,7 +270,7 @@ def main(argv: list[str] | None = None) -> None:
         "input_file",
         nargs="?",
         default=None,
-        help="Optional case name (under data/cases/) or path to ild-record/3.1 / CaseViews JSON; omit to launch interactive picker.",
+        help="Optional registration number, case name (under data/cases/) or path to ild-record/3.1 / CaseViews JSON; omit to launch interactive picker.",
     )
     parser.add_argument(
         "--dicom",
@@ -225,9 +284,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Force running without HRCT even if a matching directory/file exists under data/images/.",
     )
     parser.add_argument("--case-id", default=None, help="Optional case ID override.")
-    parser.add_argument(
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--paired", dest="mode", action="store_const", const="paired", help="同一常规会诊派生四组配对消融。")
+    experiment.add_argument(
         "--mode",
-        choices=("A", "A+B", "A+C", "A+B+C"),
+        choices=_ABLATION_MODES,
         default=None,
         help="Ablation mode: A, A+B, A+C, or A+B+C (default: A).",
     )
@@ -240,6 +301,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--output-dir", type=Path, default=None, help="Output root directory (default: outputs/mdd).")
     parser.add_argument("--interactive", action="store_true", help="Launch interactive experiment menu.")
+    restart = parser.add_mutually_exclusive_group()
+    restart.add_argument("--resume", action="store_true", help="续跑相同输入与实验条件下最近的未完成任务。")
+    restart.add_argument("--fresh", action="store_true", help="全新运行，不使用未完成任务的断点。")
     args = parser.parse_args(argv)
 
     load_dotenv(_REPO_ROOT / ".env", override=False)
@@ -252,12 +316,12 @@ def main(argv: list[str] | None = None) -> None:
         if not sys.stdin.isatty():
             parser.error("非交互式终端下请提供 input_file 路径或病例名称。")
         input_file, auto_dicom = _interactive_select()
-        mode: AblationMode = (
-            cast(AblationMode, args.mode) if args.mode is not None else _prompt_ablation_mode()
+        mode: Experiment = (
+            cast(Experiment, args.mode) if args.mode is not None else _prompt_ablation_mode()
         )
         dicom_path = None if args.no_dicom else (args.dicom if args.dicom is not None else auto_dicom)
     else:
-        mode = cast(AblationMode, args.mode) if args.mode is not None else "A"
+        mode = cast(Experiment, args.mode) if args.mode is not None else "A"
         input_file = _resolve_case_file(args.input_file)
         dicom_path = (
             None
@@ -275,27 +339,125 @@ def main(argv: list[str] | None = None) -> None:
         if case_input is not None
         else ""
     )
-    if args.no_dicom and case_views is not None:
-        case_views.radiology_view.hrct_dicom_path = None
-    trace, saved_dir = run_mdd_workflow(
-        case_input=case_input,
-        case_views=case_views,
-        ablation_mode=mode,
-        max_rounds=max_rounds,
-        max_ct_probes=max_ct_probes,
-        output_dir=args.output_dir,
-        save_outputs=True,
-        on_progress=print,
+    if case_views is not None:
+        if args.no_dicom:
+            case_views.radiology_view.hrct_dicom_path = None
+        elif case_views.radiology_view.hrct_dicom_path:
+            dicom_path = Path(case_views.radiology_view.hrct_dicom_path)
+    case_id = case_input.case_id if case_input is not None else case_views.case_id
+    root = _checkpoint_root(
+        args.output_dir,
+        input_file,
+        dicom_path,
+        case_id,
+        mode,
+        max_rounds,
+        max_ct_probes,
     )
+    pending = max(
+        (
+            d
+            for d in root.glob("*")
+            if d.is_dir() and (any(d.glob("*.json")) or (d / "paired").exists())
+        ),
+        key=lambda d: d.stat().st_mtime_ns,
+        default=None,
+    )
+    if args.resume and not pending:
+        parser.error(
+            "没有匹配当前病例、影像和实验配置的断点。可去掉 --resume 全新运行。"
+        )
+    resume = args.resume or (
+        is_interactive
+        and not args.fresh
+        and pending is not None
+        and _prompt_yes_no(f"发现病例 {case_id} 的 {mode} 未完成任务，是否继续？")
+    )
+    directory = pending if resume and pending else root / uuid4().hex
+    started = time.perf_counter()
+    new_requests = 0
+    try:
+        with PairedRun(directory.name) if mode == "paired" else nullcontext() as paired:
+            if paired:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (directory / "paired").touch()
+                print(f"配对编号 {paired.pair_id}")
+            for arm in _ABLATION_MODES if paired else (mode,):
+                if paired:
+                    print(f"\n正在运行配对组 {arm}")
+                    saved = next(
+                        (root.parent.parent / arm).glob(f"*_{paired.run_id(arm)}"), None
+                    )
+                    if saved:
+                        trace = MDDTrace.model_validate_json(
+                            (saved / f"{saved.name}_trace.json").read_bytes()
+                        )
+                        _append_local_case_index(
+                            trace=trace,
+                            input_file=input_file,
+                            source_record_id=source_record_id,
+                            saved_dir=saved,
+                        )
+                        print(f"已完成，保留原结果 {saved}")
+                        continue
+                with checkpoint_calls(
+                    directory,
+                    mode=arm if paired else None,
+                    private_labels=frozenset({"chair:evidence_gating", "reporter"}),
+                ):
+                    trace, saved_dir = run_mdd_workflow(
+                        case_input=case_input,
+                        case_views=case_views,
+                        ablation_mode=arm,
+                        paired=paired,
+                        max_rounds=max_rounds,
+                        max_ct_probes=max_ct_probes,
+                        output_dir=args.output_dir,
+                        save_outputs=True,
+                        on_progress=print,
+                    )
+                new_requests += trace.metrics.new_llm_requests
+                _show_result(
+                    trace,
+                    saved_dir,
+                    input_file,
+                    source_record_id,
+                    is_interactive and not paired,
+                )
+            if paired:
+                print(
+                    f"四组配对完成。本次启动新增 {new_requests} 次模型请求，耗时 {time.perf_counter() - started:.1f} 秒。"
+                )
+    except (Exception, KeyboardInterrupt):
+        count = len(list(directory.glob("*.json")))
+        if count or mode == "paired":
+            print(
+                f"已保留 {count} 项成功调用。重新选择相同病例和模式后回车续跑，命令行可加 --resume。"
+            )
+        raise
+    if directory.exists():
+        shutil.rmtree(directory)
 
+
+def _show_result(
+    trace: MDDTrace, saved_dir: Path | None, input_file: Path,
+    source_record_id: str, is_interactive: bool,
+) -> None:
     decision = trace.decision
     print("\n================ ILD-MDD 会诊完成 ================")
     print(f"病例编号: {decision.case_id} | 消融模式: {decision.ablation_mode} | 决策深度: Stage {decision.final_stage}")
     print(f"深度依据: {decision.stage_rationale}")
+    restored = sum(call.restored for call in trace.metrics.llm_calls)
+    if restored:
+        print(f"本次续跑使用了 {restored} 项已完成调用。")
+    if trace.pair_id:
+        print(f"组内共享 {sum(bool(c.shared_from) for c in trace.metrics.llm_calls)} 项调用，本次新增 {trace.metrics.new_llm_requests} 次模型请求。")
+    if decision.working_pattern:
+        print(f"影像模式: {decision.working_pattern}")
     if decision.conclusions:
         print("\n主次诊断结论:")
         for item in decision.conclusions:
-            tag = "主" if item.priority == "primary" else "次"
+            tag = {"primary": "主", "secondary": "次", "phenotype": "肺部病变"}[item.priority]
             print(f"  - [{tag} | {item.support_strength}] {item.diagnosis}")
     if decision.recommended_workups:
         print("\n建议检查:")

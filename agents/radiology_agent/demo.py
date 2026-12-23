@@ -215,13 +215,13 @@ def format_demo_markdown(
             )
         )
 
-    reasoning_lines: list[str] = []
-    if not op.reasoning_chain:
-        reasoning_lines.append("- （无）")
+    finding_lines: list[str] = []
+    if not op.objective_findings:
+        finding_lines.append("- （无）")
     else:
-        for idx, item in enumerate(op.reasoning_chain, start=1):
-            reasoning_lines.append(f"{idx}. **{item.dimension}**：{item.finding}")
-    sections.append(("分维度影像推理链", reasoning_lines))
+        for idx, item in enumerate(op.objective_findings, start=1):
+            finding_lines.append(f"{idx}. **{item.dimension}**：{item.finding}")
+    sections.append(("影像客观发现", finding_lines))
 
     diff_lines: list[str] = []
     if not op.differential_diagnoses:

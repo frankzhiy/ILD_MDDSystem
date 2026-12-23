@@ -126,7 +126,7 @@ def _opinion_payload(
         "case_id": case_id,
         "specialty": specialty,
         "clinical_summary": "存在抗 EJ 与抗 SSA/Ro52 阳性伴雷诺现象，高度提示抗合成酶综合征方向。",
-        "reasoning_chain": [
+        "objective_findings": [
             {
                 "dimension": "自身抗体谱与肺外表现关联",
                 "finding": "抗 EJ 阳性合并雷诺现象5年，符合抗合成酶综合征特征谱。",
@@ -507,14 +507,8 @@ def test_sparse_empty_rheumatology_facts_allows_empty_differentials() -> None:
             include_citation=False,
             differentials=[],
         )
-        payload["reasoning_chain"] = [
-            {
-                "dimension": "免疫与肺外线索核查",
-                "finding": "无已记录自身抗体或肺外风湿体征，保持待补查结论。",
-                "supporting_fact_ids": [],
-                "cited_chunk_ids": [],
-            }
-        ]
+        payload["clinical_summary"] = "现有资料无法判断有无风湿免疫系统受累。"
+        payload["objective_findings"] = []
         return ModelResponse(
             parts=[
                 ToolCallPart(

@@ -16,7 +16,7 @@ from pydantic_ai.models import Model
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
 from llm.client import ProgressCallback, close_model, create_model, run_agent_sync
 from schemas.case_views import normalize_case_id
-from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
+from schemas.mdd_state import RecheckDraft, SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ragflow.retrieve import (
     DiagnosticClinicalStage,
@@ -226,15 +226,15 @@ def validate_guideline_citation_items(
 
 
 def collect_opinion_fact_ids(opinion: SpecialistOpinion) -> list[str]:
-    """提取专科意见中推理链与候选鉴别诊断引用的全部事实编号。"""
+    """提取专科意见中客观发现与候选鉴别诊断引用的全部事实编号。"""
     return [
         fid
-        for item in opinion.reasoning_chain
+        for item in opinion.objective_findings
         for fid in item.supporting_fact_ids
     ] + [
         fid
         for candidate in opinion.differential_diagnoses
-        for fid in candidate.supporting_fact_ids
+        for fid in (*candidate.supporting_fact_ids, *candidate.opposing_fact_ids)
     ]
 
 
@@ -268,18 +268,32 @@ def validate_guideline_citations(
         output.cited_guidelines,
         retrieval_trace,
     )
-    chain_ids = [cid for item in output.reasoning_chain for cid in item.cited_chunk_ids]
-    validate_chunk_ids(chain_ids, retrieval_trace)
+    finding_ids = [cid for item in output.objective_findings for cid in item.cited_chunk_ids]
+    validate_chunk_ids(finding_ids, retrieval_trace)
     return output.model_copy(update={"cited_guidelines": aligned_citations})
 
 
+def format_prior_opinion(opinion: SpecialistOpinion) -> str:
+    """复核时按本次所见序号撤回，避免相同措辞误删其它部位的发现。"""
+    data = opinion.model_dump(exclude_defaults=True)
+    for n, finding in enumerate(data.get("objective_findings", []), 1):
+        finding["序号"] = n
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
 def validate_recheck_output(
-    result: SpecialistRecheckResult,
+    draft: RecheckDraft,
     *,
+    prior_opinion: SpecialistOpinion,
     expected_queries: Sequence[TargetedQuery],
     retrieval_traces: Sequence[RetrievalResult],
 ) -> SpecialistRecheckResult:
     """校验复核答复覆盖全部核查问题，且所有指南引用均真实可溯源。"""
+    if any(i > len(prior_opinion.objective_findings) for i in draft.updated_opinion.withdrawn_findings):
+        raise ModelRetry("请按本次提供的发现序号撤回旧所见。")
+    result = SpecialistRecheckResult(
+        responses=draft.responses, updated_opinion=draft.updated_opinion.apply(prior_opinion)
+    )
     expected_ids = [q.query_id for q in expected_queries]
     responded_ids = [r.query_id for r in result.responses]
     if len(set(responded_ids)) != len(responded_ids):
@@ -303,7 +317,7 @@ def validate_recheck_output(
         cid for resp in result.responses for cid in resp.cited_chunk_ids
     ] + [
         cid
-        for item in result.updated_opinion.reasoning_chain
+        for item in result.updated_opinion.objective_findings
         for cid in item.cited_chunk_ids
     ]
     validate_chunk_ids(referenced_chunk_ids, retrieval_traces)
@@ -380,7 +394,7 @@ def run_clinical_recheck_session(
         agent: Agent[SpecialistRagDeps, SpecialistRecheckResult] = Agent(
             model=resolved_model,
             deps_type=SpecialistRagDeps,
-            output_type=SpecialistRecheckResult,
+            output_type=RecheckDraft,
             system_prompt=system_prompt,
             retries=params.max_retries,
         )
@@ -391,10 +405,11 @@ def run_clinical_recheck_session(
         @agent.output_validator
         def _validate_outputs(
             ctx: RunContext[SpecialistRagDeps],
-            output: SpecialistRecheckResult,
+            output: RecheckDraft,
         ) -> SpecialistRecheckResult:
             validated = validate_recheck_output(
                 output,
+                prior_opinion=prior_opinion,
                 expected_queries=queries,
                 retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
             )
@@ -408,7 +423,7 @@ def run_clinical_recheck_session(
         user_prompt = (
             f"case_id: {case_id}\n\n"
             f"clinical_record:\n{view_json}\n\n"
-            f"prior_opinion:\n{prior_opinion.model_dump_json(indent=2)}\n\n"
+            f"prior_opinion:\n{format_prior_opinion(prior_opinion)}\n\n"
             f"targeted_queries:\n{format_targeted_queries(queries)}"
         )
         population_group = infer_population_group(age)
@@ -427,6 +442,7 @@ def run_clinical_recheck_session(
                 usage_limits=UsageLimits(request_limit=effective_max_steps),
                 on_progress=on_progress,
                 label=f"{role}:recheck",
+                validated_type=SpecialistRecheckResult,
             )
 
     aligned = align_recheck_result(

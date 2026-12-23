@@ -42,6 +42,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RunUsage
 
 from configs.llm_config import LLMConfig, load_llm_config
+from llm.checkpoint import CompletedCall, current_journal
 from schemas.mdd_decision import LLMCallMetrics
 
 OutputT = TypeVar("OutputT")
@@ -58,6 +59,11 @@ def _is_retryable_transport_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, ModelHTTPError) and exc.provider_retry_hint is False:
         return False
+    # 部分 Responses 网关在 HTTP 200 后以未分类的 SSE 错误提前结束。
+    if type(exc) is ModelAPIError and exc.in_stream:
+        return exc.provider_error_code in {"stream_incomplete", "upstream_stream_error"} or (
+            "upstream ended the stream unexpectedly before completion" in exc.message.casefold()
+        )
     return isinstance(
         exc,
         (
@@ -114,7 +120,7 @@ def _record_run_metrics(
     label: str | None,
     elapsed_seconds: float,
     on_progress: ProgressCallback | None,
-) -> None:
+) -> LLMCallMetrics:
     usage = run_result.usage
     retry_reasons = [
         _format_retry_summary(getattr(part, "content", ""))
@@ -144,6 +150,7 @@ def _record_run_metrics(
             f"工具{metrics.tool_calls}次 | 重试{metrics.retries}次 | "
             f"in={metrics.input_tokens} out={metrics.output_tokens} think={metrics.reasoning_tokens}）"
         )
+    return metrics
 
 
 def create_model(
@@ -206,10 +213,46 @@ def run_agent_sync(
     usage_limits: UsageLimits | None = None,
     on_progress: ProgressCallback | None = None,
     label: str | None = None,
+    validated_type: type | None = None,
 ) -> AgentRunResult[OutputT]:
     """统一同步执行 Agent：支持流式的模型自动启用 SSE 流式接收、轻度进度回调与单步断流续跑。"""
     run_t0 = time.perf_counter()
     tag = f"[{label}] " if label else ""
+
+    journal = current_journal.get()
+    if journal is not None:
+        result_type = validated_type or agent.output_type
+        path = journal.next_path(
+            label,
+            agent.model.model_name,
+            model_settings,
+            user_prompt,
+            agent.output_json_schema(),
+            result_type.model_json_schema(),
+        )
+        if path.is_file():
+            saved = CompletedCall.model_validate_json(path.read_bytes())
+            output = saved.restore(result_type, deps)
+            recorder = _ACTIVE_USAGE_RECORDER.get()
+            shared = saved.owner if saved.owner != journal.mode else None
+            if recorder is not None:
+                recorder.record(saved.metrics.model_copy(update={
+                    "restored": not shared, "shared_from": shared,
+                }))
+            if on_progress:
+                on_progress(f"{tag}复用配对组 {shared} 的结果。" if shared else f"{tag}已从断点恢复。")
+            return AgentRunResult(output=output)
+
+    def finish(result: AgentRunResult[OutputT]) -> AgentRunResult[OutputT]:
+        metrics = _record_run_metrics(
+            result,
+            label=label,
+            elapsed_seconds=time.perf_counter() - run_t0,
+            on_progress=on_progress,
+        )
+        if journal is not None:
+            journal.save(path, result.output, metrics, deps)
+        return result
 
     if not _supports_streaming(agent.model):
         run_result: AgentRunResult[OutputT] | None = None
@@ -236,13 +279,7 @@ def run_agent_sync(
                     )
                 time.sleep(delay)
         assert run_result is not None
-        _record_run_metrics(
-            run_result,
-            label=label,
-            elapsed_seconds=time.perf_counter() - run_t0,
-            on_progress=on_progress,
-        )
-        return run_result
+        return finish(run_result)
 
     step = 0
     step_t0 = time.perf_counter()
@@ -327,13 +364,7 @@ def run_agent_sync(
             step_t0 = time.perf_counter()
 
     assert run_result is not None
-    _record_run_metrics(
-        run_result,
-        label=label,
-        elapsed_seconds=time.perf_counter() - run_t0,
-        on_progress=on_progress,
-    )
-    return run_result
+    return finish(run_result)
 
 
 def close_model(model: object) -> None:

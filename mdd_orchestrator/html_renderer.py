@@ -14,6 +14,7 @@ from schemas.mdd_decision import MDDTrace
 from schemas.mdd_state import (
     ConflictRecord,
     DiagnosticConclusion,
+    EstablishedPhenotype,
     GlobalEvidenceGap,
     QueryResponseStatus,
     RecommendedWorkup,
@@ -37,7 +38,7 @@ _SPECIALTY_LABELS: dict[Specialty, str] = {
 }
 
 _STAGE_LABELS: dict[int, tuple[str, str, str]] = {
-    1: ("Stage 1 · 材料不足需补查", "stage-1", "基础关键材料不足，需先补齐最小必要基础材料以完成最初级判断"),
+    1: ("Stage 1 · 材料不足需补查", "stage-1", "病因方向仍待明确，保留已有肺部判断并安排必要补查"),
     2: ("Stage 2 · 初步判断与下一步检查", "stage-2", "已建立初步判断与鉴别方向，需按可行性与优先级补齐下一步关键检查"),
     3: ("Stage 3 · 明确诊断与完整治疗方案", "stage-3", "多学科证据已支持明确诊断，同步给出完整治疗方案"),
 }
@@ -87,33 +88,21 @@ def _render_falsification_audit(trace: MDDTrace) -> str:
     if fr is None:
         return ""
     pivot_rows = "".join(
-        f"<tr><td>{_esc(p.evidence.evidence_id)}</td>"
+        f"<tr><td>{_esc(', '.join(p.removed_ids))}</td>"
         f"<td>{_esc(p.evidence.statement)}</td>"
         f"<td>{'是 (' + ', '.join(p.flipped_axes) + ')' if p.flipped else '否'}</td>"
-        f"<td>{p.reliability_before:.2f}"
-        + (f" → {p.reliability_after:.2f}" if p.reliability_after is not None else "")
-        + "</td>"
-        f"<td>{'是' if p.recheck_dispatched else '否'}</td></tr>"
+        f"<td>{_esc(p.claim)}<br>{_esc('、'.join(p.concerns))}</td>"
+        f"<td>{_esc(p.assessment.affected_claim if p.assessment else '—')}<br>"
+        f"{_esc('、'.join(p.assessment.basis_ids) if p.assessment else '')}</td>"
+        f"<td>{_esc(p.review)}{' · 已撤销' if p.withdrawn else ''}</td>"
+        f"<td>{_esc(p.suggested_alternative.diagnosis if p.suggested_alternative else '—')}</td></tr>"
         for p in fr.pivots
     )
-    fusion_rows = "".join(
-        f"<tr><td>{_esc(f.axis)}</td><td>{_esc(f.original_top)}</td>"
-        f"<td>{_esc(f.fused_top)}</td><td>{_esc(f.outcome)}</td>"
-        f"<td>{_esc(f.audit_note)}</td></tr>"
-        for f in fr.fusion_records
-    )
     return (
-        "<details class=\"cite-item\">"
-        f"<summary>机制 B 对比证伪与可靠度折扣融合审计（触发：{'是' if fr.triggered else '否'}，探针 {fr.probes_used} 次）</summary>"
-        "<table><thead><tr><th>编号</th><th>候选证据</th><th>翻转</th><th>可靠度</th><th>派发复核</th></tr></thead>"
-        f"<tbody>{pivot_rows or '<tr><td colspan=\"5\" class=\"muted\">无候选支点</td></tr>'}</tbody></table>"
-        + (
-            "<table><thead><tr><th>轴</th><th>原主导</th><th>融合主导</th><th>结果</th><th>审计说明</th></tr></thead>"
-            f"<tbody>{fusion_rows}</tbody></table>"
-            if fusion_rows
-            else ""
-        )
-        + "</details>"
+        '<details class="cite-item">'
+        f"<summary>机制 B 证据移除与复核（探针 {fr.probes_used} 次）</summary>"
+        "<table><thead><tr><th>编号</th><th>移除观察</th><th>判断变化</th><th>原判断与疑点</th><th>审查结论与依据</th><th>实际复核</th><th>独立依据支持的备选</th></tr></thead>"
+        f"<tbody>{pivot_rows}</tbody></table></details>"
     )
 
 
@@ -121,6 +110,10 @@ def _render_gating_audit(trace: MDDTrace) -> str:
     ga = trace.gating_audit
     if ga is None:
         return ""
+    initial = trace.merged_evidence.working_diagnosis
+    review = ga.review
+    supporting = "、".join(review.discriminating_ids) if review else ""
+    opposing = "、".join([*review.opposing_ids, *review.competing_ids]) if review else ""
     gap_rows = "".join(
         f"<tr><td>{_esc(g.gap_id)}</td><td>{_esc(g.item)}</td><td>{_esc(g.bucket)}</td>"
         f"<td>{_esc(g.worst_case_hypothesis or '-')}</td><td>{_esc(g.rationale)}</td></tr>"
@@ -136,14 +129,19 @@ def _render_gating_audit(trace: MDDTrace) -> str:
             else ""
         )
         + "</td></tr>"
-        for p in ga.diagnostic_probes
+        for p in [*ga.diagnostic_probes, *ga.joint_probes]
     )
     mfs = "、".join(ga.minimal_flipping_set) if ga.minimal_flipping_set else "空"
     return (
         "<details class=\"cite-item\">"
         f"<summary>机制 C 诊断与安全解耦门控审计（锁定 Stage {ga.locked_stage}，探针 {ga.probes_used} 次）</summary>"
+        f"<p>合并时病因判断　{_esc(initial.diagnosis if initial else '未定')}<br>"
+        f"独立评估　{_esc(ga.baseline_state.primary_etiology or '未定')}"
+        f"{'（复用同一份完整观察）' if ga.reused_baseline else ''}<br>"
+        f"审查后病因判断　{_esc(review.diagnosis if review else '未定')}<br>"
+        f"有鉴别价值的观察　{_esc(supporting or '—')}　反证或竞争依据　{_esc(opposing or '—')}</p>"
         f"<p><strong>锁定依据：</strong>{_esc(ga.locking_rationale)}</p>"
-        f"<p><strong>最小翻转集：</strong>{_esc(mfs)} | <strong>联合最坏兜底：</strong>"
+        f"<p><strong>决定性缺口：</strong>{_esc(mfs)} | <strong>联合最坏兜底：</strong>"
         f"{'已测·翻转' if ga.joint_worst_case_flipped else ('已测·不变' if ga.joint_worst_case_checked else '未触发')}</p>"
         "<table><thead><tr><th>编号</th><th>缺口项</th><th>分桶</th><th>最坏假设</th><th>依据</th></tr></thead>"
         f"<tbody>{gap_rows or '<tr><td colspan=\"5\" class=\"muted\">无全局缺口</td></tr>'}</tbody></table>"
@@ -411,12 +409,12 @@ def _render_citations(
 
 
 def _render_conclusion_card(
-    item: DiagnosticConclusion,
+    item: DiagnosticConclusion | EstablishedPhenotype,
     chunk_lookup: dict[str, RetrievedChunk],
     fact_lookup: dict[str, str],
 ) -> str:
     is_primary = item.priority == "primary"
-    priority_label = "主要结论" if is_primary else "次要观点 / 待排方向"
+    priority_label = {"primary": "主要结论", "secondary": "次要观点 / 待排方向", "phenotype": "已确认的肺部病变"}[item.priority]
     priority_cls = "pill-emerald" if is_primary else "pill-indigo"
     card_cls = "card conclusion-primary" if is_primary else "card conclusion-secondary"
     strength_label = _STRENGTH_LABELS.get(item.support_strength, item.support_strength)
@@ -502,7 +500,7 @@ def _render_treatment_guidance(
     return (
         '<h3 style="margin-top: 18px;">治疗方案与用药指导（Stage 3）</h3>'
         '<div class="card">'
-        + "".join(f"<p>{_esc(line)}</p>" for line in treatment_lines(guidance))
+        + "".join(f"<p>{_esc(line)}</p>" for line in treatment_lines(guidance, audit=True))
         + '<div class="subblock"><strong>依据指南：</strong>'
         f'{_render_citations(guidance.cited_guidelines, chunk_lookup)}</div>'
         "</div>"
@@ -520,12 +518,13 @@ def _render_opinion_block(
         for cand in opinion.differential_diagnoses:
             s_label = _STRENGTH_LABELS.get(cand.support_strength, cand.support_strength)
             fids = ", ".join(cand.supporting_fact_ids) or "无"
+            opposing = ", ".join(cand.opposing_fact_ids) or "无"
             against = "；".join(cand.against_or_limiting_points) or "无"
             diff_items.append(
                 "<li>"
                 f"<strong>{_esc(cand.diagnosis)}</strong>（{_esc(s_label)}）— "
                 f"{_esc(cand.rationale)}<br>"
-                f"<span class=\"muted\">支持编号：{_esc(fids)} ｜ 限制因素：{_esc(against)}</span>"
+                f"<span class=\"muted\">支持编号：{_esc(fids)} ｜ 反证编号：{_esc(opposing)} ｜ 限制因素：{_esc(against)}</span>"
                 "</li>"
             )
         diffs_html = f"<h5>候选鉴别方向</h5><ul>{''.join(diff_items)}</ul>"
@@ -538,7 +537,7 @@ def _render_opinion_block(
         f"<br><span class=\"muted\">事实编号：{_esc(', '.join(r.supporting_fact_ids) or '无')} ｜ "
         f"引用片段：{_esc(', '.join(r.cited_chunk_ids) or '无')}</span>"
         "</li>"
-        for r in opinion.reasoning_chain
+        for r in opinion.objective_findings
     )
     gaps_items = "".join(
         "<li>"
@@ -559,7 +558,7 @@ def _render_opinion_block(
         f"<h4>{_esc(title)}</h4>"
         f"<p><strong>核心摘要：</strong>{_esc(opinion.clinical_summary)}</p>"
         f"{diffs_html}"
-        f"<h5>推理链</h5><ul>{chain_items or '<li class=\"muted\">无</li>'}</ul>"
+        f"<h5>客观发现</h5><ul>{chain_items or '<li class=\"muted\">无</li>'}</ul>"
         f"<h5>上报缺口</h5><ul>{gaps_items or '<li class=\"muted\">无</li>'}</ul>"
         f"<h5>跨科核查提问</h5><ul>{queries_items or '<li class=\"muted\">无</li>'}</ul>"
         f"<h5>采信指南</h5>{_render_citations(opinion.cited_guidelines, chunk_lookup)}"
@@ -810,11 +809,15 @@ def render_mdd_html(trace: MDDTrace) -> str:
     decision = trace.decision
     stage_title, stage_cls, stage_desc = _STAGE_LABELS[decision.final_stage]
     primary_diagnoses = [c.diagnosis for c in decision.conclusions if c.priority == "primary"]
+    if not primary_diagnoses:
+        primary_diagnoses = [c.diagnosis for c in decision.conclusions if c.priority == "phenotype"]
     primary_summary_html = (
         f'<p style="margin: 8px 0 4px 0;"><strong>核心临床判断：</strong>{_esc("；".join(primary_diagnoses))}</p>'
         if primary_diagnoses
         else ""
     )
+    if decision.working_pattern:
+        primary_summary_html += f"<p><strong>影像模式：</strong>{_esc(decision.working_pattern)}</p>"
     chunk_lookup = _build_chunk_lookup(trace)
     fact_lookup = _build_fact_lookup(trace)
 
@@ -826,7 +829,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
     workups_html = _render_workups_by_category(decision.recommended_workups, chunk_lookup)
     treatment_html = _render_treatment_guidance(decision.treatment_guidance, chunk_lookup)
 
-    narrative_html = _markdown_to_html(decision.narrative_report_md)
+    narrative_html = _markdown_to_html(decision.narrative_report_md.removeprefix(f"# 间质性肺疾病多学科会诊纪要\n\n**病例编号**：{decision.case_id}"))
 
     # Specialist tabs
     tab_buttons: list[str] = []
@@ -1297,11 +1300,11 @@ def render_mdd_html(trace: MDDTrace) -> str:
   .qc-card figcaption {{ margin-top: 8px; font-size: 13px; }}
 </style>
 </head>
-<body>
+<body class="blind-mode">
 <div class="container">
   <div class="header">
     <div>
-      <h1>ILD-MDD 多学科会诊产物报告</h1>
+      <h1>间质性肺疾病多学科会诊纪要</h1>
       <div class="meta-row">
         <span><strong>病例编号：</strong>{_esc(trace.case_id)}</span>
         <span><strong>参会专科：</strong>{_esc("、".join(_SPECIALTY_LABELS.get(s, s) for s in metrics.active_specialties))}</span>
@@ -1312,11 +1315,11 @@ def render_mdd_html(trace: MDDTrace) -> str:
       </div>
     </div>
     <div>
-      <button type="button" id="toggleBlindBtn" class="mode-btn">切换至临床盲评视图</button>
+      <button type="button" id="toggleBlindBtn" class="mode-btn">切换至科研审计视图</button>
     </div>
   </div>
 
-  <div class="stage-banner {stage_cls}">
+  <div class="stage-banner audit-only {stage_cls}">
     <div class="stage-title">{_esc(stage_title)}</div>
     <div class="muted">{_esc(stage_desc)}</div>
     {primary_summary_html}
@@ -1327,10 +1330,10 @@ def render_mdd_html(trace: MDDTrace) -> str:
   </div>
 
   <div class="section">
-    <h2>一、临床会诊纪要</h2>
     <div class="narrative-body">{narrative_html}</div>
   </div>
 
+  <div class="audit-only">
   <div class="section">
     <h2>二、结构化主次结论、检查建议与指南原文溯源</h2>
     <h3>诊断结论与主次观点</h3>
@@ -1381,6 +1384,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
     </div>
   </div>
 
+  </div>
   <div class="section audit-only">
     <h2>六、科研评测指标与全链路审计留痕</h2>
     <div class="metrics-grid">
@@ -1393,11 +1397,12 @@ def render_mdd_html(trace: MDDTrace) -> str:
       <div class="metric-card"><div class="metric-val">{metrics.unique_guidelines_cited}</div><div class="metric-label">去重采信指南片段数</div></div>
       <div class="metric-card"><div class="metric-val">{metrics.conflicts_resolved} / {metrics.conflicts_identified}</div><div class="metric-label">分歧消解 / 识别数</div></div>
       <div class="metric-card"><div class="metric-val">{metrics.false_gaps_resolved}</div><div class="metric-label">假缺失核销数</div></div>
-      <div class="metric-card"><div class="metric-val">{metrics.total_elapsed_seconds:.1f}s</div><div class="metric-label">总耗时</div></div>
+      <div class="metric-card"><div class="metric-val">{metrics.total_elapsed_seconds:.1f}s</div><div class="metric-label">本次运行耗时</div></div>
     </div>
 
     <details class="cite-item">
       <summary>节点耗时、角色模型与工具配置</summary>
+      <p class="muted">{'配对编号 ' + _esc(trace.pair_id) if trace.pair_id else '独立运行'}　从断点恢复 {sum(c.restored for c in metrics.llm_calls)} 项调用，组内共享 {sum(bool(c.shared_from) for c in metrics.llm_calls)} 项调用。本次新增 {metrics.new_llm_requests} 次模型请求。</p>
       <p class="muted">节点耗时：{_esc(metrics.elapsed_seconds_by_node)}</p>
       <table>
         <thead><tr><th>角色</th><th>模型</th><th>推理/采样</th><th>Max Tokens</th><th>Max Steps</th></tr></thead>

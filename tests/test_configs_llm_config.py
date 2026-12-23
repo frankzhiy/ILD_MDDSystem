@@ -65,6 +65,7 @@ def test_env_credentials_plus_yaml_params(
         "rheumatology",
         "pathology",
         "chair",
+        "independent",
         "reporter",
     ):
         role_cfg = load_llm_config(role)
@@ -73,6 +74,7 @@ def test_env_credentials_plus_yaml_params(
         assert "api_key" not in role_cfg.safe_metadata()
 
     chair_params = load_llm_params("chair")
+    assert load_llm_params("independent").model != chair_params.model
     assert chair_params.provider == "apiyi"
     assert chair_params.model == "gpt-6.1-sol"
     assert chair_params.reasoning_effort == "medium"

@@ -225,8 +225,10 @@ def test_capture_llm_usage_records_steps_retries_and_threads() -> None:
     assert records[0].elapsed_seconds >= 0.0
 
 
+@pytest.mark.parametrize("gateway_error", [False, True])
 def test_run_agent_sync_resumes_step_on_mid_stream_connection_error(
     monkeypatch: pytest.MonkeyPatch,
+    gateway_error: bool,
 ) -> None:
     from pydantic_ai.exceptions import ModelConnectionError
 
@@ -249,6 +251,14 @@ def test_run_agent_sync_resumes_step_on_mid_stream_connection_error(
             yield {0: DeltaToolCall(name="ping", json_args="{}")}
         elif model_calls == 2:
             yield "partial..."
+            if gateway_error:
+                from pydantic_ai.exceptions import ModelAPIError
+
+                raise ModelAPIError(
+                    "test-model",
+                    "upstream ended the stream unexpectedly before completion",
+                    in_stream=True,
+                )
             raise ModelConnectionError(
                 "test-model",
                 "incomplete chunked read",
@@ -270,7 +280,7 @@ def test_run_agent_sync_resumes_step_on_mid_stream_connection_error(
     assert res.output.value == 42
     assert model_calls == 3
     assert tool_calls == 1
-    assert any("模型连接中断（ModelConnectionError）" in line and "第 1/2 次" in line for line in logs)
+    assert any("模型连接中断" in line and "第 1/2 次" in line for line in logs)
 
 
 def test_run_agent_sync_does_not_retry_timeout_error(
@@ -325,3 +335,18 @@ def test_run_agent_sync_raises_after_transport_retry_budget_exhausted(
 
     assert attempts == 3
     assert sum("模型连接中断（ModelConnectionError）" in line for line in logs) == 2
+
+def test_unrelated_api_error_does_not_replay():
+    from pydantic_ai.exceptions import ModelAPIError
+
+    calls = 0
+
+    async def stream_fn(messages, info):
+        nonlocal calls
+        calls += 1
+        yield "start"
+        raise ModelAPIError("test-model", "blocked", in_stream=True)
+
+    with pytest.raises(ModelAPIError, match="blocked"):
+        run_agent_sync(Agent(FunctionModel(stream_function=stream_fn)), "go")
+    assert calls == 1

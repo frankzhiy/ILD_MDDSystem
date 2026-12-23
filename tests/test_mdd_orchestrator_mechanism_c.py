@@ -4,20 +4,36 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from configs.llm_config import LLMParams
 from mdd_orchestrator.mechanism_c import determine_locked_stage, run_mechanism_c_gating
-from schemas.mdd_state import GlobalEvidenceGap, MergedEvidenceSummary, SharedMDDState
-from schemas.specialist_opinion import DifferentialCandidate, ReasoningItem, SpecialistOpinion
+from schemas.mdd_state import (
+    ConflictRecord,
+    DiagnosticConclusion,
+    GlobalEvidenceGap,
+    MergedEvidenceSummary,
+    SharedMDDState,
+)
+from schemas.specialist_opinion import (
+    DifferentialCandidate,
+    ObjectiveFinding,
+    SpecialistOpinion,
+)
 from tools.ragflow.retrieve import RetrievalFilter, RetrievalResult
 
 
 class _StubRetriever:
-    def retrieve(self, query: str, filt: RetrievalFilter | None = None) -> RetrievalResult:
+    def retrieve(
+        self, query: str, filt: RetrievalFilter | None = None
+    ) -> RetrievalResult:
         del filt
-        return RetrievalResult(query=query, chunks=[], applied_stage="strict", matched_document_count=0)
+        return RetrievalResult(
+            query=query, chunks=[], applied_stage="strict", matched_document_count=0
+        )
 
 
 def _make_state_with_gaps(
@@ -35,7 +51,13 @@ def _make_state_with_gaps(
                 case_id="03",
                 specialty="pulmonology",
                 clinical_summary="抗 PL-7 阳性抗合成酶综合征相关 ILD",
-                reasoning_chain=[ReasoningItem(dimension="抗体", finding="抗 PL-7 强阳性", supporting_fact_ids=["P1"])],
+                objective_findings=[
+                    ObjectiveFinding(
+                        dimension="抗体",
+                        finding="抗 PL-7 强阳性",
+                        supporting_fact_ids=["P1"],
+                    )
+                ],
                 differential_diagnoses=[
                     DifferentialCandidate(
                         diagnosis="抗合成酶综合征相关ILD",
@@ -46,577 +68,424 @@ def _make_state_with_gaps(
                 ],
             ),
         },
+        source_facts={"P1": "抗 PL-7 强阳性"},
         merged_evidence=MergedEvidenceSummary(
-            true_gaps=[GlobalEvidenceGap(item=g, reason_needed="待补") for g in true_gaps],
-            pending_gaps=[GlobalEvidenceGap(item=g, is_pending=True, reason_needed="在途") for g in pending_gaps],
+            working_diagnosis=DiagnosticConclusion(
+                diagnosis="抗合成酶综合征相关ILD",
+                priority="primary",
+                support_strength=strength,
+                rationale="抗 PL-7 强阳性",
+                supporting_fact_ids=["P1"],
+                supporting_specialties=["pulmonology"],
+            ),
+            true_gaps=[
+                GlobalEvidenceGap(item=g, reason_needed="待补") for g in true_gaps
+            ],
+            pending_gaps=[
+                GlobalEvidenceGap(item=g, is_pending=True, reason_needed="在途")
+                for g in pending_gaps
+            ],
         ),
     )
 
 
 def test_determine_locked_stage_rules() -> None:
-    assert determine_locked_stage(
-        anchor_stable=False,
-        has_moderate_or_strong_candidate=True,
-        has_unresolved_core_conflict=False,
-        minimal_flipping_set=[],
-    )[0] == 1
-    assert determine_locked_stage(
-        anchor_stable=True,
-        has_moderate_or_strong_candidate=False,
-        has_unresolved_core_conflict=False,
-        minimal_flipping_set=[],
-    )[0] == 1
-    assert determine_locked_stage(
-        anchor_stable=True,
-        has_moderate_or_strong_candidate=True,
-        has_unresolved_core_conflict=True,
-        minimal_flipping_set=[],
-    )[0] == 2
-    assert determine_locked_stage(
-        anchor_stable=True,
-        has_moderate_or_strong_candidate=True,
-        has_unresolved_core_conflict=False,
-        minimal_flipping_set=["抗Scl-70抗体"],
-    )[0] == 2
-    assert determine_locked_stage(
-        anchor_stable=True,
-        has_moderate_or_strong_candidate=True,
-        has_unresolved_core_conflict=False,
-        minimal_flipping_set=[],
-    )[0] == 3
+    assert (
+        determine_locked_stage(
+            anchor_stable=False,
+            has_moderate_or_strong_candidate=True,
+            has_unresolved_core_conflict=False,
+            minimal_flipping_set=[],
+        )[0]
+        == 2
+    )
+    assert (
+        determine_locked_stage(
+            anchor_stable=True,
+            has_moderate_or_strong_candidate=False,
+            has_unresolved_core_conflict=False,
+            minimal_flipping_set=[],
+        )[0]
+        == 1
+    )
+    assert (
+        determine_locked_stage(
+            anchor_stable=True,
+            has_moderate_or_strong_candidate=True,
+            has_unresolved_core_conflict=True,
+            minimal_flipping_set=[],
+        )[0]
+        == 2
+    )
+    assert (
+        determine_locked_stage(
+            anchor_stable=True,
+            has_moderate_or_strong_candidate=True,
+            has_unresolved_core_conflict=False,
+            minimal_flipping_set=["抗Scl-70抗体"],
+        )[0]
+        == 2
+    )
+    assert (
+        determine_locked_stage(
+            anchor_stable=True,
+            has_moderate_or_strong_candidate=True,
+            has_unresolved_core_conflict=False,
+            minimal_flipping_set=[],
+        )[0]
+        == 3
+    )
 
 
-def test_mechanism_c_rule1_decouples_safety_and_unlocks_stage3() -> None:
+def _run(
+    state, buckets, *, changes=lambda items: False, mismatch=False, missing_once=False
+):
+    partition_calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal partition_calls
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        payload = json.loads(
+            next(
+                p.content
+                for m in messages
+                for p in m.parts
+                if p.part_kind == "user-prompt"
+            )
+        )
+        if "items" in props:
+            partition_calls += 1
+            items = [
+                {
+                    "item": g,
+                    "gap_id": "temp",
+                    "source_items": [g],
+                    "bucket": bucket,
+                    "finding": g,
+                    "result": "阳性",
+                    "feasibility": "床旁评估。",
+                    "urgent": g == "急症排查",
+                    "rationale": "检查目的。",
+                }
+                for g, bucket in buckets.items()
+            ]
+            anchor = state.merged_evidence.working_diagnosis
+            out = {
+                "review": {
+                    "diagnosis": anchor.diagnosis,
+                    "support_strength": anchor.support_strength,
+                    "supporting_ids": ["P1"],
+                    "discriminating_ids": ["P1"],
+                    "opposing_ids": [],
+                    "competing_ids": ["P1"] if mismatch else [],
+                    "rationale": anchor.rationale,
+                }
+                if anchor and anchor.support_strength != "weak"
+                else None,
+                "items": items[1:] if missing_once and partition_calls == 1 else items,
+            }
+        elif "primary_etiology" in props:
+            extra = payload.get("additional_observations", [])
+            assert all(set(o) == {"finding", "result"} for o in extra)
+            assert "检查目的" not in str(payload) and "抗合成酶综合征" not in str(
+                payload
+            )
+            out = {
+                "imaging_pattern": ("UIP型" if extra else "NSIP型")
+                if state.has_hrct
+                else None,
+                "primary_etiology": "其他病因" if mismatch else "抗合成酶综合征相关ILD",
+                "anchor_stable": not changes({o["finding"] for o in extra}),
+            }
+        elif "equivalent" in props:
+            out = {"equivalent": False}
+        elif "treatment_guidance" in props and "final_stage" not in props:
+            out = {
+                "treatment_guidance": {
+                    "core_strategy": "观察。",
+                    "withholding_reason": "等候结果。",
+                    "pre_treatment_safety": "暂缓。",
+                    "supportive_and_comorbidity_care": "评估氧合。",
+                    "monitoring_and_followup": "定期复查。",
+                }
+            }
+        elif "basic_gap_ids" in props:
+            options = payload["gating_constraints"]["basic_options"]
+            out = {"basic_gap_ids": list(options)[:1]}
+        else:
+            assert "recommended_workups" not in props
+            out = {"differentials": []}
+        return ModelResponse(parts=[ToolCallPart("final_result", out)])
+
+    result = run_mechanism_c_gating(
+        state,
+        model=FunctionModel(respond),
+        independent_model=FunctionModel(respond),
+        config=LLMParams(max_steps=5),
+        retriever=_StubRetriever(),
+    )
+    assert partition_calls == (2 if missing_once else 1)
+    return result
+
+
+def test_partition_complete_and_safety_goes_to_treatment():
     state = _make_state_with_gaps(
-        true_gaps=["胸椎MRI肿瘤筛查", "稳定期肺功能"],
-        pending_gaps=["痰病原学培养"],
+        true_gaps=["严重度", "不耐受", "急症排查"], pending_gaps=["在途检查"]
     )
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        text = json.dumps([str(m) for m in messages], ensure_ascii=False)
-        final_tool = next(t for t in info.output_tools if t.name == "final_result")
-        schema_props = final_tool.parameters_json_schema.get("properties", {})
-        if "equivalent" in schema_props:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={"equivalent": False, "reason": "不同病因"},
-                    )
-                ]
-            )
-        if "raw_gaps" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "items": [
-                                {
-                                    "gap_id": "G1",
-                                    "item": "痰病原学培养",
-                                    "bucket": "treatment_safety",
-                                    "source_items": ["痰病原学培养"],
-                                    "is_pending": True,
-                                    "rationale": "影响急性期是否上激素，不翻慢性主诊断",
-                                },
-                                {
-                                    "gap_id": "G2",
-                                    "item": "胸椎MRI肿瘤筛查",
-                                    "bucket": "treatment_safety",
-                                    "source_items": ["胸椎MRI肿瘤筛查"],
-                                    "is_pending": False,
-                                    "rationale": "影响用药安全与激素减量，不翻抗 PL-7 主诊断",
-                                },
-                                {
-                                    "gap_id": "G3",
-                                    "item": "稳定期肺功能",
-                                    "bucket": "auxiliary",
-                                    "source_items": ["稳定期肺功能"],
-                                    "is_pending": False,
-                                    "rationale": "严重度评估",
-                                },
-                            ]
-                        },
-                    )
-                ]
-            )
-        if "gating_constraints" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "final_stage": 3,
-                            "stage_rationale": "主诊断稳固，安全排查转交治疗阶段。",
-                            "conclusions": [
-                                {
-                                    "diagnosis": "抗合成酶综合征相关ILD",
-                                    "priority": "primary",
-                                    "support_strength": "strong",
-                                    "rationale": "抗 PL-7 支持",
-                                    "supporting_fact_ids": ["P1"],
-                                    "supporting_specialties": ["pulmonology"],
-                                }
-                            ],
-                            "recommended_workups": [],
-                            "treatment_guidance": {
-                                "withholding_reason": "感染与胸椎病灶待排，暂缓启动激素并在回报后复评。",
-                                "core_strategy": "先控制风险与完善安全基线。",
-                                "pre_treatment_safety": "需完成痰病原学与胸椎肿瘤筛查。",
-                                "supportive_and_comorbidity_care": "监测氧合。",
-                                "monitoring_and_followup": "待急症排查回报后复评免疫抑制时机。",
-                            },
-                        },
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args={
-                        "imaging_pattern": None,
-                        "primary_etiology": "抗合成酶综合征相关ILD",
-                        "anchor_stable": True,
-                        "rationale": "证据充分",
-                    },
-                )
-            ]
-        )
-
-    res = run_mechanism_c_gating(
+    res = _run(
         state,
-        model=FunctionModel(respond),
-        config=LLMParams(model="test-model", max_steps=4),
-        retriever=_StubRetriever(),
+        {
+            "严重度": "auxiliary",
+            "不耐受": "infeasible",
+            "在途检查": "treatment_safety",
+            "急症排查": "treatment_safety",
+        },
+        missing_once=True,
     )
-    assert res.audit.locked_stage == 3
-    assert res.audit.minimal_flipping_set == []
-    assert set(res.audit.safety_handoff_gaps) == {"痰病原学培养", "胸椎MRI肿瘤筛查"}
-    assert res.decision.final_stage == 3
-    assert res.decision.treatment_guidance is not None
+    assert res.decision.final_stage == 3 and res.audit.probes_used == 1
+    assert res.decision.conclusions == [state.merged_evidence.working_diagnosis]
+    assert [w.item for w in res.decision.recommended_workups] == ["急症排查"]
+    assert (
+        "追踪已送检结果：在途检查"
+        in res.decision.treatment_guidance.pre_treatment_safety
+    )
+    assert all(not g.worst_case_hypothesis for g in res.audit.partitioned_gaps)
 
 
-def test_mechanism_c_conjunctive_guard_catches_multi_gap_flip() -> None:
-    state = _make_state_with_gaps(true_gaps=["抗Scl-70抗体", "禽鸟暴露史"])
-
-    seen_gating_prompts: list[str] = []
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        text = json.dumps([str(m) for m in messages], ensure_ascii=False)
-        if "gating_constraints" in text:
-            seen_gating_prompts.append(text)
-        final_tool = next(t for t in info.output_tools if t.name == "final_result")
-        schema_props = final_tool.parameters_json_schema.get("properties", {})
-        if "equivalent" in schema_props:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={"equivalent": False, "reason": "不同病因"},
-                    )
-                ]
-            )
-        if "raw_gaps" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "items": [
-                                {
-                                    "gap_id": "G1",
-                                    "item": "抗Scl-70抗体",
-                                    "bucket": "diagnostic",
-                                    "source_items": ["抗Scl-70抗体"],
-                                    "rationale": "核心抗体",
-                                    "worst_case_hypothesis": "强阳性",
-                                },
-                                {
-                                    "gap_id": "G2",
-                                    "item": "禽鸟暴露史",
-                                    "bucket": "diagnostic",
-                                    "source_items": ["禽鸟暴露史"],
-                                    "rationale": "关键暴露",
-                                    "worst_case_hypothesis": "长期高暴露",
-                                },
-                            ]
-                        },
-                    )
-                ]
-            )
-        if "联合最坏情况假设" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "imaging_pattern": None,
-                            "primary_etiology": "系统性硬化症相关ILD",
-                            "anchor_stable": True,
-                            "rationale": "联合最坏情况下主病因翻转",
-                        },
-                    )
-                ]
-            )
-        if "gating_constraints" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "final_stage": 2,
-                            "stage_rationale": "联合最坏翻转锁定 Stage 2。",
-                            "conclusions": [
-                                {
-                                    "diagnosis": "抗合成酶综合征相关ILD",
-                                    "priority": "primary",
-                                    "support_strength": "moderate",
-                                    "rationale": "待核实",
-                                    "supporting_fact_ids": ["P1"],
-                                    "supporting_specialties": ["pulmonology"],
-                                }
-                            ],
-                            "recommended_workups": [
-                                {
-                                    "item": "抗Scl-70抗体",
-                                    "priority": "essential",
-                                    "purpose": "鉴别病因",
-                                    "expected_impact": "区分主病因",
-                                    "feasibility_note": "静脉抽血可行",
-                                }
-                            ],
-                        },
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args={
-                        "imaging_pattern": None,
-                        "primary_etiology": "抗合成酶综合征相关ILD",
-                        "anchor_stable": True,
-                        "rationale": "单项不足以翻转",
-                    },
-                )
-            ]
-        )
-
-    res = run_mechanism_c_gating(
+def test_loss_of_support_without_change_of_name_locks_only_decisive_pending_test():
+    state = _make_state_with_gaps(
+        true_gaps=["甲", "急症排查", "乙"], pending_gaps=["丙"]
+    )
+    res = _run(
         state,
-        model=FunctionModel(respond),
-        config=LLMParams(model="test-model", max_steps=4),
-        retriever=_StubRetriever(),
+        {
+            "甲": "diagnostic",
+            "乙": "diagnostic",
+            "急症排查": "treatment_safety",
+            "丙": "diagnostic",
+        },
+        changes=lambda items: "丙" in items,
     )
-    assert res.audit.joint_worst_case_checked is True
-    assert res.audit.joint_worst_case_flipped is True
-    assert res.audit.locked_stage == 2
-    assert set(res.audit.minimal_flipping_set) == {"抗Scl-70抗体", "禽鸟暴露史"}
     assert res.decision.final_stage == 2
-    assert seen_gating_prompts and "max_core_workups" in seen_gating_prompts[0]
+    assert res.audit.minimal_flipping_set == ["丙"]
+    assert [w.item for w in res.decision.recommended_workups] == [
+        "急症排查",
+        "追踪已送检结果：丙",
+    ]
+    assert res.audit.probes_used == 4 and not res.audit.joint_worst_case_checked
 
 
-def test_mechanism_c_partition_dedups_gap_id_and_clears_non_diagnostic_hypothesis() -> None:
-    state = _make_state_with_gaps(true_gaps=["胸椎MRI", "稳定期肺功能"])
-    captured_constraints: list[dict[str, object]] = []
+def test_joint_flip_removes_redundant_gap_and_retains_joint_trace():
+    names = ["甲", "乙", "丙"]
+    state = _make_state_with_gaps(true_gaps=names)
+    res = _run(
+        state,
+        dict.fromkeys(names, "diagnostic"),
+        changes=lambda items: {"乙", "丙"} <= items,
+    )
+    assert res.decision.final_stage == 2
+    assert res.audit.minimal_flipping_set == ["乙", "丙"]
+    assert res.audit.joint_worst_case_flipped
+    assert [p.gap_id for p in res.audit.joint_probes] == ["G1+G2+G3", "G2+G3"]
+    assert [w.item for w in res.decision.recommended_workups] == ["乙", "丙"]
 
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
-        text = json.dumps([str(m) for m in messages], ensure_ascii=False)
-        if "raw_gaps" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "items": [
-                                {
-                                    "gap_id": "G1",
-                                    "item": "胸椎MRI",
-                                    "bucket": "treatment_safety",
-                                    "source_items": ["胸椎MRI"],
-                                    "rationale": "影响激素安全",
-                                    "worst_case_hypothesis": "冗余最坏假设",
-                                },
-                                {
-                                    "gap_id": "G1",
-                                    "item": "稳定期肺功能",
-                                    "bucket": "auxiliary",
-                                    "source_items": ["稳定期肺功能"],
-                                    "rationale": "严重度评估",
-                                    "worst_case_hypothesis": "另一条冗余假设",
-                                },
-                            ]
-                        },
-                    )
-                ]
+
+def test_stable_combination_releases_treatment():
+    state = _make_state_with_gaps(true_gaps=["甲", "乙"])
+    res = _run(state, {"甲": "diagnostic", "乙": "diagnostic"})
+    assert res.decision.final_stage == 3 and res.audit.probes_used == 4
+    assert not res.decision.recommended_workups
+
+
+def test_core_disagreement_without_decisive_test_requests_review_only():
+    state = _make_state_with_gaps(true_gaps=[])
+    state.conflicts = [
+        ConflictRecord(
+            conflict_id="review-L1",
+            is_core=True,
+            topic="检查质量",
+            summary="待核实",
+            resolved=False,
+        )
+    ]
+    res = _run(state, {})
+    assert res.decision.final_stage == 2
+    (review,) = res.decision.recommended_workups
+    assert review.category == "auxiliary_followup" and "检查质量" in review.purpose
+    state.conflicts = []
+    assert _run(state, {}, mismatch=True).decision.final_stage == 2
+
+
+def test_unstable_direction_preserves_urgent_issue_without_inventing_diagnostics():
+    state = _make_state_with_gaps(true_gaps=["急症排查"], strength="weak")
+    res = _run(state, {"急症排查": "treatment_safety"})
+    assert res.decision.final_stage == 1
+    assert [w.item for w in res.decision.recommended_workups] == [
+        "急症排查",
+    ]
+
+
+def test_pattern_change_alone_does_not_block_stable_etiology():
+    state = _make_state_with_gaps(true_gaps=["甲"])
+    state.has_hrct = True
+    state.merged_evidence.working_pattern = "NSIP型"
+    res = _run(state, {"甲": "diagnostic"})
+    assert res.decision.final_stage == 3
+    assert res.audit.diagnostic_probes[0].flipped_axes == ["imaging_pattern"]
+    assert not res.audit.minimal_flipping_set
+
+
+def test_stage1_options_preserve_pending_and_exclude_unavailable_or_monitoring():
+    state = _make_state_with_gaps(
+        true_gaps=["急症排查", "无法耐受的检查", "随访项目"],
+        pending_gaps=["在途病因检查"],
+    )
+    state.merged_evidence.working_diagnosis = None
+    res = _run(
+        state,
+        {
+            "急症排查": "treatment_safety",
+            "无法耐受的检查": "infeasible",
+            "随访项目": "auxiliary",
+            "在途病因检查": "diagnostic",
+        },
+    )
+    assert res.decision.final_stage == 1
+    assert res.audit.probes_used == 1
+    assert [w.item for w in res.decision.recommended_workups] == [
+        "急症排查",
+        "追踪已送检结果：在途病因检查",
+    ]
+
+
+def test_no_feasible_diagnostic_gap_reviews_outstanding_question_without_new_test():
+    state = _make_state_with_gaps(true_gaps=["无法耐受的检查"])
+    state.merged_evidence.working_diagnosis = None
+    state.conflicts = [
+        ConflictRecord(
+            conflict_id="C1",
+            is_core=True,
+            topic="病程与暴露的先后关系",
+            summary="需核对时序",
+            resolved=False,
+        )
+    ]
+    result = _run(state, {"无法耐受的检查": "infeasible"})
+    assert result.decision.final_stage == 1
+    (review,) = result.decision.recommended_workups
+    assert review.category == "auxiliary_followup"
+    assert state.conflicts[0].topic in review.purpose
+
+
+@pytest.mark.parametrize(
+    "independent_ids,discriminating,opposing,expected",
+    [
+        ([], [], [], 1),
+        (["P1"], [], [], 2),
+        (["P1"], ["P1"], ["P2"], 2),
+        (["P1"], ["P1"], [], 3),
+    ],
+)
+def test_independent_candidate_without_initial_etiology(
+    independent_ids, discriminating, opposing, expected
+):
+    state = _make_state_with_gaps(true_gaps=[])
+    state.merged_evidence.working_diagnosis = None
+    state.source_facts["P2"] = "另一项观察"
+    state.latest_opinions["pulmonology"].clinical_summary = "原判断仍不明确"
+    state.latest_opinions["pulmonology"].objective_findings.append(
+        ObjectiveFinding(
+            dimension="另一观察", finding="待比较", supporting_fact_ids=["P2"]
+        )
+    )
+    calls = []
+
+    def independent(messages, info):
+        data = json.loads(
+            next(
+                p.content
+                for m in messages
+                for p in m.parts
+                if p.part_kind == "user-prompt"
             )
-        if "gating_constraints" in text:
-            captured_constraints.append({"seen": True})
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "final_stage": 3,
-                            "stage_rationale": "主诊断稳固。",
-                            "conclusions": [
-                                {
-                                    "diagnosis": "抗合成酶综合征相关ILD",
-                                    "priority": "primary",
-                                    "support_strength": "strong",
-                                    "rationale": "抗 PL-7 支持",
-                                    "supporting_fact_ids": ["P1"],
-                                    "supporting_specialties": ["pulmonology"],
-                                }
-                            ],
-                            "recommended_workups": [],
-                            "treatment_guidance": {
-                                "withholding_reason": "待完成安全排查。",
-                                "core_strategy": "先完善安全基线。",
-                                "pre_treatment_safety": "胸椎MRI。",
-                                "supportive_and_comorbidity_care": "监测氧合。",
-                                "monitoring_and_followup": "复评。",
-                            },
-                        },
-                    )
-                ]
-            )
+        )
+        assert set(data) == {"observations", "base_anchors", "has_hrct"}
+        assert "原判断" not in str(data) and "抗合成酶综合征" not in str(data)
+        calls.append("blind")
         return ModelResponse(
             parts=[
                 ToolCallPart(
-                    tool_name="final_result",
-                    args={
-                        "imaging_pattern": None,
-                        "primary_etiology": "抗合成酶综合征相关ILD",
+                    "final_result",
+                    {
+                        "primary_etiology": "新方向",
                         "anchor_stable": True,
-                        "rationale": "稳定",
+                        "support_ids": independent_ids,
                     },
                 )
             ]
         )
 
-    res = run_mechanism_c_gating(
-        state,
-        model=FunctionModel(respond),
-        config=LLMParams(model="test-model", max_steps=4),
-        retriever=_StubRetriever(),
-    )
-    assert len({g.gap_id for g in res.audit.partitioned_gaps}) == 2
-    assert all(g.worst_case_hypothesis is None for g in res.audit.partitioned_gaps)
-    assert captured_constraints
-
-
-def test_mechanism_c_rejects_negating_existing_positives_and_separates_safety_workups() -> None:
-    state = _make_state_with_gaps(true_gaps=["抗PL-7抗体方法学复核", "抗Scl-70抗体"])
-    partition_attempts = 0
-    gating_attempts = 0
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal partition_attempts, gating_attempts
-        text = json.dumps([str(m) for m in messages], ensure_ascii=False)
-        final_tool = next(t for t in info.output_tools if t.name == "final_result")
-        schema_props = final_tool.parameters_json_schema.get("properties", {})
-        if "equivalent" in schema_props:
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args={"equivalent": False, "reason": "不同病因"})]
+    def chair(messages, info):
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        data = json.loads(
+            next(
+                p.content
+                for m in messages
+                for p in m.parts
+                if p.part_kind == "user-prompt"
             )
-        if "raw_gaps" in text:
-            partition_attempts += 1
-            if partition_attempts == 1:
-                items = [
-                    {
-                        "gap_id": "G1",
-                        "item": "抗PL-7抗体方法学复核",
-                        "bucket": "diagnostic",
-                        "source_items": ["抗PL-7抗体方法学复核"],
-                        "rationale": "质控",
-                        "worst_case_hypothesis": "换方法学复核抗PL-7转阴，查体否定技工手",
-                    },
-                    {
-                        "gap_id": "G2",
-                        "item": "抗Scl-70抗体",
-                        "bucket": "diagnostic",
-                        "source_items": ["抗Scl-70抗体"],
-                        "rationale": "未查抗体",
-                        "worst_case_hypothesis": "强阳性",
-                    },
-                ]
-            else:
-                items = [
-                    {
-                        "gap_id": "G1",
-                        "item": "抗PL-7抗体方法学复核",
-                        "bucket": "auxiliary",
-                        "source_items": ["抗PL-7抗体方法学复核"],
-                        "rationale": "质控复核，不否定既有阳性事实",
-                    },
-                    {
-                        "gap_id": "G2",
-                        "item": "抗Scl-70抗体",
-                        "bucket": "diagnostic",
-                        "source_items": ["抗Scl-70抗体"],
-                        "rationale": "未查抗体",
-                        "worst_case_hypothesis": "强阳性",
-                    },
-                ]
-            return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args={"items": items})])
-        if "gating_constraints" in text:
-            gating_attempts += 1
-            if gating_attempts == 1:
-                # 故意打包多项检查进一条超长标题，应被拦截重试
-                workups = [
-                    {
-                        "item": "动脉血气；贫血病因化验；CRP与痰病原学",
-                        "priority": "essential",
-                        "category": "safety_baseline",
-                        "purpose": "安全基线",
-                        "expected_impact": "评估急症与安全",
-                        "feasibility_note": "床旁可行",
-                    }
-                ]
-            else:
-                # diagnostic 核心检查 1 条（<= max_core_workups=2），另加 3 条独立 safety_baseline 检查不应计入诊断核心上限
-                workups = [
-                    {
-                        "item": "抗Scl-70抗体",
-                        "priority": "essential",
-                        "category": "diagnostic",
-                        "purpose": "鉴别重叠综合征",
-                        "expected_impact": "确定病因归属",
-                        "feasibility_note": "抽血可行",
-                    },
-                    {
-                        "item": "静息动脉血气分析",
-                        "priority": "essential",
-                        "category": "safety_baseline",
-                        "purpose": "评估低氧严重度",
-                        "expected_impact": "保障安全",
-                        "feasibility_note": "床旁采血可行",
-                    },
-                    {
-                        "item": "贫血病因化验组合",
-                        "priority": "essential",
-                        "category": "safety_baseline",
-                        "purpose": "排查重度贫血病因",
-                        "expected_impact": "指导纠贫",
-                        "feasibility_note": "抽血可行",
-                    },
-                    {
-                        "item": "CRP与痰病原学",
-                        "priority": "essential",
-                        "category": "safety_baseline",
-                        "purpose": "排除活动性感染",
-                        "expected_impact": "明确感染状态",
-                        "feasibility_note": "无创留痰可行",
-                    },
-                ]
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "final_stage": 2,
-                            "stage_rationale": "待核实抗Scl-70抗体。",
-                            "conclusions": [
-                                {
-                                    "diagnosis": "抗合成酶综合征相关ILD",
-                                    "priority": "primary",
-                                    "support_strength": "strong",
-                                    "rationale": "抗 PL-7 支持",
-                                    "supporting_fact_ids": ["P1"],
-                                    "supporting_specialties": ["pulmonology"],
-                                }
-                            ],
-                            "recommended_workups": workups,
-                        },
-                    )
-                ]
-            )
-        if "抗Scl-70抗体" in text and "inject_worst_case" in text:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args={
-                            "imaging_pattern": None,
-                            "primary_etiology": "系统性硬化病相关ILD",
-                            "anchor_stable": True,
-                            "rationale": "抗Scl-70强阳性翻转",
-                        },
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args={
-                        "imaging_pattern": None,
-                        "primary_etiology": "抗合成酶综合征相关ILD",
-                        "anchor_stable": True,
-                        "rationale": "基线稳定",
-                    },
-                )
-            ]
         )
+        if "items" in props:
+            calls.append("review")
+            assert data["eligible_hypotheses"] == (
+                ["新方向"] if independent_ids else []
+            )
+            out = {
+                "items": [],
+                "review": {
+                    "diagnosis": "新方向",
+                    "support_strength": "moderate",
+                    "supporting_ids": ["P1"],
+                    "discriminating_ids": discriminating,
+                    "opposing_ids": opposing,
+                    "competing_ids": [],
+                    "rationale": "已有可核实依据。",
+                }
+                if independent_ids
+                else None,
+            }
+        else:
+            calls.append("finish")
+            if expected > 1:
+                assert (
+                    data["merged_evidence"]["working_diagnosis"]["diagnosis"]
+                    == "新方向"
+                )
+            out = {}
+            if expected == 3:
+                out["treatment_guidance"] = {
+                    "core_strategy": "观察。",
+                    "withholding_reason": "等候结果。",
+                    "pre_treatment_safety": "暂缓。",
+                    "supportive_and_comorbidity_care": "评估氧合。",
+                    "monitoring_and_followup": "定期复查。",
+                }
+        return ModelResponse(parts=[ToolCallPart("final_result", out)])
 
-    res = run_mechanism_c_gating(
+    result = run_mechanism_c_gating(
         state,
-        model=FunctionModel(respond),
-        config=LLMParams(model="test-model", max_steps=6, max_retries=2),
+        model=FunctionModel(chair),
+        independent_model=FunctionModel(independent),
+        config=LLMParams(max_steps=5),
         retriever=_StubRetriever(),
     )
-    assert partition_attempts == 2
-    assert gating_attempts == 2
-    assert res.audit.locked_stage == 2
-    assert res.audit.minimal_flipping_set == ["抗Scl-70抗体"]
-    assert sum(1 for w in res.decision.recommended_workups if w.category == "safety_baseline") == 3
-
-
-def test_mechanism_c_locks_stage2_on_mechanism_b_revision() -> None:
-    stage, rationale = determine_locked_stage(
-        anchor_stable=True,
-        has_moderate_or_strong_candidate=True,
-        has_unresolved_core_conflict=True,
-        minimal_flipping_set=[],
-        has_mechanism_b_revision=True,
-    )
-    assert stage == 2
-    assert "机制 B" in rationale
-
-
-def test_mechanism_c_allows_uncorroborated_single_method_positive_verification() -> None:
-    from mdd_orchestrator.mechanism_c import _allows_uncorroborated_positive_verification
-    from schemas.mdd_state import PartitionedGapItem
-
-    item = PartitionedGapItem(
-        gap_id="G1",
-        item="抗PL-12抗体第二方法复核",
-        bucket="diagnostic",
-        source_items=["抗PL-12抗体第二方法复核"],
-        rationale="单一方法学阳性且无肺外佐证",
-        worst_case_hypothesis="第二方法复核转阴/假阳性",
-    )
-    assert _allows_uncorroborated_positive_verification(
-        item,
-        {"抗PL-12抗体第二方法复核": {"item": "抗PL-12抗体第二方法复核", "reason_needed": "单一方法学阳性缺乏肺外佐证"}},
-        has_downgraded_clinical=False,
-    ) is True
-
-    corroborated_item = PartitionedGapItem(
-        gap_id="G2",
-        item="抗PL-7抗体复核",
-        bucket="diagnostic",
-        source_items=["抗PL-7抗体复核"],
-        rationale="常规质控",
-        worst_case_hypothesis="复核转阴",
-    )
-    assert _allows_uncorroborated_positive_verification(
-        corroborated_item,
-        {"抗PL-7抗体复核": {"item": "抗PL-7抗体复核", "reason_needed": "补录检测批号"}},
-        has_downgraded_clinical=False,
-    ) is False
+    assert calls == ["blind", "review", "finish"]
+    assert result.decision.final_stage == expected
+    assert state.merged_evidence.working_diagnosis is None
+    if expected > 1:
+        (conclusion,) = result.decision.conclusions
+        assert conclusion.diagnosis == "新方向" and conclusion.supporting_fact_ids == [
+            "P1"
+        ]
+    else:
+        assert not result.decision.conclusions

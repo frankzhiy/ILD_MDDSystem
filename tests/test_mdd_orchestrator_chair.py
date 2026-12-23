@@ -21,7 +21,7 @@ from mdd_orchestrator.chair import (
     run_evidence_merge,
 )
 from schemas.mdd_state import ConflictRecord, MergedEvidenceSummary, SharedMDDState
-from schemas.specialist_opinion import DifferentialCandidate, ReasoningItem, SpecialistOpinion
+from schemas.specialist_opinion import DifferentialCandidate, ObjectiveFinding, SpecialistOpinion
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -75,15 +75,15 @@ def _sample_state(*, has_hrct: bool = True, with_fact_ids: bool = False) -> Shar
         case_id="case_03",
         specialty="radiology",
         clinical_summary="双肺胸膜下网格伴牵拉性支扩。" if has_hrct else "缺本次胸部 HRCT 影像。",
-        reasoning_chain=(
+        objective_findings=(
             [
-                ReasoningItem(
+                ObjectiveFinding(
                     dimension="纤维化分布",
                     finding="双下肺胸膜下网格影",
-                    supporting_fact_ids=["CT1"] if has_hrct else [],
+                    supporting_fact_ids=["CT1"],
                 )
             ]
-            if with_fact_ids
+            if with_fact_ids and has_hrct
             else []
         ),
     )
@@ -91,9 +91,9 @@ def _sample_state(*, has_hrct: bool = True, with_fact_ids: bool = False) -> Shar
         case_id="case_03",
         specialty="pulmonology",
         clinical_summary="慢性劳力性气促伴弥散减低。",
-        reasoning_chain=(
+        objective_findings=(
             [
-                ReasoningItem(
+                ObjectiveFinding(
                     dimension="肺功能",
                     finding="DLCO 明显减低",
                     supporting_fact_ids=["P1"],
@@ -237,6 +237,9 @@ def test_evidence_merge_only_reads_shared_board_not_raw_text() -> None:
                 ToolCallPart(
                     tool_name="final_result",
                     args={
+                        "established_phenotype": None,
+                        "working_pattern": None,
+                        "working_diagnosis": None,
                         "resolved_false_gaps": [
                             {
                                 "original_specialty": "pulmonology",
@@ -582,6 +585,9 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                     ToolCallPart(
                         tool_name="final_result",
                         args={
+                            "established_phenotype": None,
+                            "working_pattern": None,
+                            "working_diagnosis": None,
                             "resolved_false_gaps": [],
                             "pending_gaps": [],
                             "true_gaps": [
@@ -605,6 +611,9 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                     ToolCallPart(
                         tool_name="final_result",
                         args={
+                            "established_phenotype": None,
+                            "working_pattern": None,
+                            "working_diagnosis": None,
                             "resolved_false_gaps": [],
                             "pending_gaps": [],
                             "true_gaps": [],
@@ -619,6 +628,9 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                 ToolCallPart(
                     tool_name="final_result",
                     args={
+                        "established_phenotype": None,
+                        "working_pattern": None,
+                        "working_diagnosis": None,
                         "resolved_false_gaps": [],
                         "pending_gaps": [],
                         "true_gaps": [],
@@ -1221,6 +1233,9 @@ def test_evidence_merge_aligns_is_pending_flag_without_retry() -> None:
                 ToolCallPart(
                     tool_name="final_result",
                     args={
+                        "established_phenotype": None,
+                        "working_pattern": None,
+                        "working_diagnosis": None,
                         "pending_gaps": [
                             {
                                 "item": "痰病原学培养",
@@ -1321,102 +1336,3 @@ def test_stage3_auto_appends_valid_tx_chunk_and_still_rejects_bad_or_non_tx_chun
     assert res.decision.treatment_guidance is not None
     assert [c.chunk_id for c in res.decision.treatment_guidance.cited_guidelines] == ["chk-tx-ok"]
     assert res.decision.treatment_guidance.cited_guidelines[0].document_name == "001_ATS_ERS_ILD_2022.pdf"
-
-
-def test_synthesize_gating_decision_blocks_moderate_locked_imaging_pattern_after_b_revision() -> None:
-    from schemas.mdd_state import DiagnosticAxisState, DiscountedFusionRecord, FalsificationResult
-
-    state = SharedMDDState(
-        case_id="03",
-        active_specialties=["radiology", "pulmonology"],
-        has_hrct=True,
-        latest_opinions={
-            "radiology": SpecialistOpinion(
-                case_id="03",
-                specialty="radiology",
-                clinical_summary="影像复核矛盾",
-                reasoning_chain=[ReasoningItem(dimension="征象", finding="蜂窝可疑", supporting_fact_ids=["CT1"])],
-            ),
-            "pulmonology": SpecialistOpinion(
-                case_id="03",
-                specialty="pulmonology",
-                clinical_summary="抗PL-12阳性",
-                reasoning_chain=[ReasoningItem(dimension="抗体", finding="PL-12+", supporting_fact_ids=["R1"])],
-            ),
-        },
-        merged_evidence=MergedEvidenceSummary(confirmed_key_findings=["PL-12+"]),
-        falsification_result=FalsificationResult(
-            triggered=True,
-            baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="抗合成酶综合征"),
-            fusion_records=[
-                DiscountedFusionRecord(
-                    axis="imaging_pattern",
-                    candidates=["NSIP型", "UIP型"],
-                    original_top="NSIP型",
-                    fused_top="UIP型",
-                    revised=True,
-                    fused_beliefs={"nsip型": 0.21},
-                    fused_uncertainty=0.79,
-                    discounted_sources={"radiology": 0.35},
-                    outcome="revised_by_discounting",
-                    audit_note="解除 NSIP型 锁死",
-                )
-            ],
-            revised_directives=["不得再锁死 NSIP型"],
-        ),
-    )
-
-    attempts = 0
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
-        del messages, info
-        attempts += 1
-        diag = (
-            "抗合成酶综合征相关ILD（纤维化性NSIP型）"
-            if attempts == 1
-            else "抗合成酶综合征相关ILD（纤维化性NSIP型与UIP型待定）"
-        )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "final_stage": 2,
-                        "stage_rationale": "影像模式存在未解竞争，需薄层重建。",
-                        "conclusions": [
-                            {
-                                "diagnosis": diag,
-                                "priority": "primary",
-                                "support_strength": "moderate",
-                                "rationale": "基于证据",
-                                "supporting_fact_ids": ["CT1", "R1"],
-                                "supporting_specialties": ["radiology", "pulmonology"],
-                            }
-                        ],
-                        "recommended_workups": [
-                            {
-                                "item": "薄层重建",
-                                "priority": "essential",
-                                "category": "diagnostic",
-                                "purpose": "明确蜂窝",
-                                "expected_impact": "区分模式",
-                                "feasibility_note": "即刻可行",
-                            }
-                        ],
-                    },
-                )
-            ]
-        )
-
-    res = run_baseline_gating(
-        state,
-        age="77岁",
-        model=FunctionModel(respond),
-        config=LLMParams(max_steps=4, max_retries=2),
-        retriever=_StubRetriever(
-            RetrievalResult(query="q", chunks=[], applied_stage="strict", matched_document_count=0)
-        ),
-    )
-    assert attempts == 2
-    assert "待定" in res.decision.conclusions[0].diagnosis

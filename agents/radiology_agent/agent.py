@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
 from typing import Literal, Protocol, get_args
 
 from pydantic import Field
@@ -26,6 +25,7 @@ from agents.specialist_runtime import (
     align_recheck_result,
     collect_opinion_fact_ids,
     execute_guideline_search,
+    format_prior_opinion,
     format_targeted_queries,
     infer_population_group,
     managed_specialist_model,
@@ -38,7 +38,7 @@ from configs.ct_reader_config import CTReaderConfig
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import run_agent_sync
 from schemas.case_views import RadiologyView, normalize_case_id
-from schemas.mdd_state import SpecialistRecheckResult, TargetedQuery
+from schemas.mdd_state import RecheckDraft, SpecialistRecheckResult, TargetedQuery
 from schemas.radiology_reading import HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_input import DicomSeriesInfo, open_ct_session, research_series
@@ -139,7 +139,6 @@ class RadiologyDeps(SpecialistRagDeps):
     max_ct_probes: int | None = None
     ct_probe_count: int = 0
     on_progress: Callable[[str], None] | None = None
-    _ct_lock: Lock = field(default_factory=Lock, repr=False)
 
 
 def _load_pass1_probe_prompts() -> list[str]:
@@ -216,7 +215,8 @@ def _register_radiology_tools(
 ) -> None:
     if allow_ct_probe:
 
-        @agent.tool
+        # 一个 CT 会话按顺序分配编号。首次加载失败时不再调度后续原生调用。
+        @agent.tool(sequential=True)
         def inspect_ct(
             ctx: RunContext[RadiologyDeps],
             region: CTRegion,
@@ -226,20 +226,19 @@ def _register_radiology_tools(
             """针对 Pass 1 未充分明确或存在前后矛盾的关键疑点，选择解剖区域和客观征象进行聚焦复核；易混淆或冲突征象可传入 contrast_finding 做互斥对比观察。"""
             clean_question = probe_question(region, finding, contrast_finding=contrast_finding)
             assert ctx.deps.ct_session is not None
-            with ctx.deps._ct_lock:
-                if (
-                    ctx.deps.max_ct_probes is not None
-                    and ctx.deps.ct_probe_count >= ctx.deps.max_ct_probes
-                ):
-                    return "已达到本轮影像追问上限，请基于已有 CT 观察编号完成影像评估。"
-                for existing in ctx.deps.ct_trace:
-                    if existing.prompt == clean_question:
-                        return f"[{existing.obs_id}]\n{existing.text}"
-                if ctx.deps.on_progress is not None:
-                    ctx.deps.on_progress(f"影像追问：{clean_question}")
-                record = ctx.deps.ct_session.ask(clean_question)
-                ctx.deps.ct_probe_count += 1
-                ctx.deps.ct_trace.append(record)
+            if (
+                ctx.deps.max_ct_probes is not None
+                and ctx.deps.ct_probe_count >= ctx.deps.max_ct_probes
+            ):
+                return "已达到本轮影像追问上限，请基于已有 CT 观察编号完成影像评估。"
+            for existing in ctx.deps.ct_trace:
+                if existing.prompt == clean_question:
+                    return f"[{existing.obs_id}]\n{existing.text}"
+            if ctx.deps.on_progress is not None:
+                ctx.deps.on_progress(f"影像追问：{clean_question}")
+            record = ctx.deps.ct_session.ask(clean_question)
+            ctx.deps.ct_probe_count += 1
+            ctx.deps.ct_trace.append(record)
             return f"[{record.obs_id}]\n{record.text}"
 
     @agent.tool
@@ -310,6 +309,7 @@ def _build_recheck_agent(
     model: Model,
     *,
     has_ct: bool,
+    prior_opinion: SpecialistOpinion,
     prior_ct_trace: Sequence[CTObservationRecord],
     prior_retrieval_trace: Sequence[RetrievalResult],
     queries: Sequence[TargetedQuery],
@@ -319,7 +319,7 @@ def _build_recheck_agent(
     agent = Agent(
         model=model,
         deps_type=RadiologyDeps,
-        output_type=SpecialistRecheckResult,
+        output_type=RecheckDraft,
         system_prompt=build_system_prompt(has_ct=has_ct, mode="recheck"),
         retries=retries,
     )
@@ -328,10 +328,11 @@ def _build_recheck_agent(
     @agent.output_validator
     def _validate_outputs(
         ctx: RunContext[RadiologyDeps],
-        output: SpecialistRecheckResult,
+        output: RecheckDraft,
     ) -> SpecialistRecheckResult:
         validated = validate_recheck_output(
             output,
+            prior_opinion=prior_opinion,
             expected_queries=queries,
             retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
         )
@@ -551,7 +552,7 @@ def _build_recheck_user_prompt(
         )
     parts.extend(
         [
-            f"prior_radiology_opinion:\n{prior_opinion.model_dump_json(indent=2)}",
+            f"prior_radiology_opinion:\n{format_prior_opinion(prior_opinion)}",
             f"targeted_queries:\n{format_targeted_queries(queries)}",
         ]
     )
@@ -600,6 +601,7 @@ def run_radiology_recheck(
         agent = _build_recheck_agent(
             resolved_model,
             has_ct=has_ct and (max_ct_probes is None or max_ct_probes > 0),
+            prior_opinion=prior_opinion,
             prior_ct_trace=prior_ct_trace,
             prior_retrieval_trace=prior_retrieval_trace,
             queries=queries,
@@ -638,6 +640,7 @@ def run_radiology_recheck(
                 usage_limits=UsageLimits(request_limit=effective_max_steps),
                 on_progress=on_progress,
                 label="radiology:recheck",
+                validated_type=SpecialistRecheckResult,
             )
 
         aligned = align_recheck_result(

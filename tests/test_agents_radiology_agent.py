@@ -188,7 +188,7 @@ def _opinion_payload(
         "case_id": case_id,
         "specialty": specialty,
         "clinical_summary": "胸部 CT 提示双下肺胸膜下优势纤维化伴牵拉性支气管扩张，呈可能 UIP 影像模式。",
-        "reasoning_chain": [
+        "objective_findings": [
             {
                 "dimension": "解剖分布与优势征象",
                 "finding": "双下肺及胸膜下网格伴牵拉性支气管扩张。",
@@ -407,6 +407,17 @@ def test_system_prompt_composition_with_and_without_ct() -> None:
     )
 
 
+@pytest.mark.parametrize("mode", ["initial", "recheck"])
+def test_radiologist_keeps_ordered_clinical_reading_framework(mode):
+    prompt = build_system_prompt(has_ct=True, mode=mode)
+    dimensions = [
+        "技术评估", "空间分布", "纤维化征象", "肺实质改变", "小气道病变", "囊性病变",
+        "伴随征象", "模式识别与鉴别",
+    ]
+    positions = [prompt.index(f"{i}. {name}") for i, name in enumerate(dimensions, 1)]
+    assert positions == sorted(positions)
+
+
 def test_tool_schema_allows_all_eleven_domains_without_initial_ct_probes() -> None:
     seen_tools: dict[str, dict[str, Any]] = {}
 
@@ -605,7 +616,7 @@ def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
     )
     assert attempts == 2
     assert backfill_attempts == 2
-    assert result.opinion.reasoning_chain[0].supporting_fact_ids == ["CT1"]
+    assert result.opinion.objective_findings[0].supporting_fact_ids == ["CT1"]
     assert result.reading_record is not None
 
 
@@ -638,7 +649,7 @@ def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
                         fact_ids=[],
                         include_citation=False,
                         include_differentials=False,
-                    ),
+                    ) | {"objective_findings": [], "clinical_summary": "缺少本次胸部影像，尚无法判断形态。"},
                 )
             ]
         )
@@ -656,6 +667,7 @@ def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
     assert "search_guidelines" in seen_tools
     assert result.ct_trace == []
     assert result.series is None
+    assert not result.opinion.objective_findings
     assert result.reading_record is None
     assert result.opinion.differential_diagnoses == []
     assert result.opinion.specialty == "radiology"
@@ -1130,7 +1142,7 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
     assert run_res.ct_quant is quant
     assert "31.8 mm" in captured_prompts[0]
     assert "[Q1]" in captured_prompts[0]
-    assert "Q1" in run_res.opinion.reasoning_chain[0].supporting_fact_ids
+    assert "Q1" in run_res.opinion.objective_findings[0].supporting_fact_ids
     assert run_res.reading_record is not None
     assert run_res.reading_record.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
     assert run_res.reading_record.other_findings.pulmonary_artery.pa_ao_ratio_enlarged == "unassessable"
@@ -1585,3 +1597,44 @@ def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None
     assert "片段正文:" not in second
     assert "chk-rad-01" in second
     assert "已返回完整原文" in second
+
+def test_new_ct_probes_stop_on_first_native_failure():
+    class UnavailableSession(_StubCTSession):
+        attempts = 0
+
+        def ask(self, question):
+            self.attempts += 1
+            raise ImportError("No Metal device available")
+
+    session = UnavailableSession()
+    initial = session.read_overview()
+
+    def respond(messages, info):
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "inspect_ct", {"region": region, "finding": "reticulation"}
+                )
+                for region in ("upper lobes", "lower lobes")
+            ]
+        )
+
+    with pytest.raises(ImportError, match="No Metal device"):
+        run_radiology_recheck(
+            "case_03",
+            RadiologyView(base_anchors=BaseAnchors(age="65岁", sex="男")),
+            prior_opinion=SpecialistOpinion(
+                case_id="case_03", specialty="radiology", clinical_summary="需复核。"
+            ),
+            prior_ct_trace=[initial],
+            ct_session=session,
+            queries=[
+                TargetedQuery(
+                    query_id="Q1", target_specialty="radiology", question="复核分布。"
+                )
+            ],
+            model=FunctionModel(respond),
+            config=LLMParams(max_steps=4),
+            retriever=_StubRetriever(_make_retrieval_result()),
+        )
+    assert session.attempts == 1
