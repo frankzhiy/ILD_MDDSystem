@@ -28,6 +28,10 @@ class ObjectiveFinding(BaseModel):
         description="支撑本条发现的指南片段编号（仅限本轮工具实际返回的片段）。",
     )
 
+    @property
+    def statement(self) -> str:
+        return f"{self.dimension}　{self.finding}".strip()
+
 
 class DifferentialCandidate(BaseModel):
     """按支持度排序的候选鉴别诊断条目。"""
@@ -78,8 +82,8 @@ class CrossSpecialtyQuery(BaseModel):
 class GuidelineCitation(BaseModel):
     """本轮指南检索实际返回并采信的文献引用。"""
 
-    chunk_id: str = Field(description="必须来自本轮指南检索工具实际返回的片段编号。")
-    document_name: str = Field(description="对应的指南文件名。")
+    chunk_id: str = Field(description="采用本次已提供且支持该判断的真实指南片段编号。")
+    document_name: str = Field(default="", description="文件名由程序按片段原文回填。")
     key_point: str = Field(description="本条指南片段在当前病例中的核心依据摘要。")
 
 
@@ -90,7 +94,7 @@ class SpecialistOpinion(BaseModel):
     specialty: Specialty = Field(description="产出本评估意见的专科。")
     clinical_summary: str = Field(
         min_length=1,
-        description="只写本专科可以署名的判断及直接依据，通常一至两句。涉及其他专科尚待核对的问题单列，检查清单另交主持人。",
+        description="直接写入病历的一句专科意见。用一处有鉴别价值的发现说明最倾向的诊断，约四十字。所见的具体性质与变化仅写实际记录能确认的部分。详细数据、鉴别及检查建议另列。",
     )
     objective_findings: list[ObjectiveFinding] = Field(
         default_factory=list,
@@ -127,7 +131,7 @@ class OpinionUpdate(BaseModel):
     """复核只传变化。诊断按当前优先级提交变更后的候选，保留未受影响的候选。"""
 
     clinical_summary: str | None = Field(
-        default=None, min_length=1, description="仅在意见改变时给出新的简短专科意见。"
+        default=None, min_length=1, description="仅在意见改变时更新本科署名。用一句自然的病历用语交代目前判断及决定性依据，约四十字。细节与变化须有实际记录支持。核查经过、鉴别排序与检查建议另列。"
     )
     objective_findings: list[ObjectiveFinding] = Field(
         default_factory=list,

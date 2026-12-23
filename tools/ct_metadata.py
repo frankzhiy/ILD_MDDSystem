@@ -61,6 +61,11 @@ def _selected(series: CTSeriesInfo) -> str:
     return "，".join(parts)
 
 
+def visual_review_scope(series: CTSeriesInfo) -> str:
+    """复核会话沿用初阅载入的三维序列。仅提供临床参数。"""
+    return f"初阅与复核仅可查看同一套图像（{_selected(series)}）。可直接阅片的时间点仅有本次，未载入既往图像。如需判读其他序列，应另行调阅原片。"
+
+
 def _visual_preprocessing_line(observations: Sequence[CTObservationRecord]) -> str | None:
     overview = next((rec for rec in observations if rec.kind == "overview"), None)
     if not overview:
@@ -86,7 +91,7 @@ def _clinical_lines(
     quant: CTQuantRecord | None,
     *,
     visual_line: str | None = None,
-    include_missing_phase_warning: bool = True,
+    audit: bool = True,
 ) -> list[str]:
     """生成临床序列与定量参数说明；审计场景可嵌入视觉预处理几何说明。"""
     lines: list[str] = []
@@ -99,7 +104,10 @@ def _clinical_lines(
         if series.selection_basis:
             lines.append(f"视觉选片依据：{series.selection_basis}")
     if series is not None:
-        lines.append(f"视觉原始输入：{_selected(series)}")
+        if audit:
+            lines.append(f"视觉原始输入：{_selected(series)}")
+        else:
+            lines.append(visual_review_scope(series))
     if visual_line:
         lines.append(visual_line)
     if quant:
@@ -109,7 +117,7 @@ def _clinical_lines(
             lines.append(f"定量原始输入：{_selected(measured)}")
         lines.append(f"定量测量体素：{_dimensions(quant.spacing_mm)} mm")
     if isinstance(series, DicomSeriesInfo):
-        if include_missing_phase_warning:
+        if audit:
             available = [series.parameters, *series.alternatives]
             missing = [
                 mark for mark in ("呼气", "俯卧")
@@ -140,7 +148,7 @@ def format_scan_metadata(
         series,
         quant,
         visual_line=_visual_preprocessing_line(observations),
-        include_missing_phase_warning=True,
+        audit=True,
     )
     return "\n".join(f"- {line}" for line in lines) or "未提供序列元信息"
 
@@ -154,6 +162,6 @@ def format_scan_metadata_for_agent(
         series,
         quant,
         visual_line=None,
-        include_missing_phase_warning=False,
+        audit=False,
     )
     return "\n".join(f"- {line}" for line in lines) or "未提供序列元信息"

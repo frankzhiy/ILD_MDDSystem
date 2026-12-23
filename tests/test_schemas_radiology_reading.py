@@ -410,3 +410,14 @@ def test_build_scan_info_finalize_quant_and_render_sheet() -> None:
     assert "主肺动脉直径增宽: 受限无法评估" in prompt_text
     assert "（受限原因：未提供呼气相序列，无法直接确认空气潴留。）" in prompt_text
     assert "[依据:" in prompt_text
+
+
+def test_unknown_attributes_include_only_unspecified_details_of_present_findings():
+    data = _assessment_payload()
+    data["cystic_emphysema"]["cysts"].update(
+        status="present", wall="not_specified", shape="round", size="not_specified",
+    )
+    reading = HRCTReadingAssessment.model_validate(data)
+    assert reading.unreported_attributes["cysts"] == ["wall", "size"]
+    assert "emphysema_bullae" not in reading.unreported_attributes
+    assert "pattern_synthesis" not in reading.unreported_attributes

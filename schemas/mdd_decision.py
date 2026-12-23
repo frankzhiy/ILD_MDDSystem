@@ -85,6 +85,7 @@ class MDDDecision(GatingDecision):
     ablation_mode: AblationMode
     conclusions: list[DiagnosticConclusion | EstablishedPhenotype] = Field(default_factory=list)
     working_pattern: HRCTPattern | None = None
+    pattern_components: list[HRCTPattern] = Field(default_factory=list)
     metrics: MDDRunMetrics | None = None
     unresolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
     resolved_conflicts: list[ConflictRecord] = Field(default_factory=list)

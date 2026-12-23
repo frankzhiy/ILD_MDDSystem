@@ -4,13 +4,15 @@
 
 ---
 
-输入前按[数据规范](docs/DATA_AND_VIEW_ISOLATION.md)完成 T0 截断和人工清洗。程序替换登记标识和影像 UID，导出的视图不保存本地路径，重新使用时可通过 `--dicom` 指定影像。影像初评独立盲读，复核可结合定向临床事实与待验证假设。缺图不固定 Stage。
+输入前按[数据规范](docs/DATA_AND_VIEW_ISOLATION.md)完成 T0 截断和人工清洗。程序剥离姓名并替换影像 UID，病例编号默认保留登记号，实验可用 `--case-id` 指定研究编号。导出的视图不保存本地路径，重新使用时可通过 `--dicom` 指定影像。影像初评独立盲读，复核可结合定向临床事实与待验证假设。无图时直接登记影像缺项，跳过阅片和影像复核，诊断深度由可用证据决定。
 
-专科按各自的临床框架完整评估，影像科初评和复核共用[八步阅片框架](agents/radiology_agent/prompts/clinical_reasoning.md)。团队交流结论和直接依据，纪要分别呈现综合判断及各参会专科的署名意见。四组消融均独立保留已确认的肺部病变、影像模式和病因判断。分析新版决策 JSON 时，`conclusions` 中的 `phenotype` 表示已确认的肺部病变，`primary` 和 `secondary` 表示主次诊断观点，`working_pattern` 保存影像模式。
+专科按各自的临床框架完整评估，影像科初评和复核共用[八步阅片框架](agents/radiology_agent/prompts/clinical_reasoning.md)。团队根据各科实际可见材料提出复核问题，交流结论和直接依据，纪要分别呈现综合判断及各参会专科的署名意见。核实后的事实改变了署名内容时，由涉及的专科各自修订，保留原文供审计。四组消融均独立保留已确认的肺部病变、影像模式和病因判断。分析新版决策 JSON 时，`conclusions` 中的 `phenotype` 表示已确认的肺部病变，`primary` 和 `secondary` 表示主次诊断观点，`working_pattern` 保存影像模式，混合模式的组成见 `pattern_components`。
 
 Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核对的指南原文，个体化建议还须满足患者安全条件。条件未齐时列参考方案与缺项，无可靠剂量依据时说明暂缓原因。科研输出需临床复核。
 
-临床阅读使用 Markdown 或 HTML 默认视图。结构化决策、阶段、机制审计和原始证据保留在 JSON 与 HTML 科研视图。HTML 文件仍包含全部审计信息。新版专科意见、复核和 B/C 审计契约有变化，旧结果请按生成时的版本读取。[机制与消融说明](docs/SYSTEM_DESIGN.md)
+影像科初阅和复核使用同一套载入的图像。其他序列的采集信息仅供判断是否需要调阅。未解决的核心分歧可单独安排定向复核，检查与安全事项在纪要中分列。
+
+临床盲评单独使用每组目录中的 `clinical.html`。该页收录会诊正文，展开检查可查看时机和执行条件。检查的决策依据留在科研记录中。分发前另行随机编号并复核自由文本。带运行标识的 HTML 仍有切换至科研审计的入口。结构化决策、阶段、机制审计和原始证据保留在 JSON 与科研视图。新版专科意见、复核和 B/C 审计契约有变化，旧结果请按生成时的版本读取。[机制与消融说明](docs/SYSTEM_DESIGN.md)
 
 ## 当前进展
 
@@ -20,10 +22,10 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 | ✅ 已完成 | 配置与模型入口（`configs/`、`llm/`） | `llm.yaml`（按角色引用 `configs/models/<profile>.yaml` 预设，无 `intake` LLM 角色，`reporter` 独立指向 `gemini-4-neon`）、`ragflow.yaml`、`ct_reader.yaml`、`ct_quant.yaml` 校验与 `llm/client.py` 唯一构建入口（含步数/重试/Token 留痕） |
 | ✅ 已完成 | Intake（`intake/`） | `ild-record/3.1` JSON 确定性解析（`parse.py`，自动脱敏与三态缺失）、非对称临床隔离投影（`project.py`）、`run.py` 与 CLI |
 | ✅ 已完成 | 外部工具与适配（`tools/`） | `ct_reader/`（3D HRCT 盲读与追问会话）、`ct_quant/`（TotalSegmentator 原图定量测量 `Q1`：三档 HU 衰减区间、密度分布直方图及大血管/食管/五肺叶质控图）与 `ragflow/`（分级阶段门控：专科/仲裁锁诊断阶段，主持人终判与 Stage 3 开放全阶段含治疗与监护指南） |
-| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 简洁盲读 `CT1` + `CT2`–`CT5` 结合 `Q1`，后置回填 `HRCTReadingRecord` 并校验 Pass 2 `limited_by_exam` 一致性）、呼吸与风湿（共享脱敏临床+化验，各自守住专科主轴并前置可行性评估）、病理（条件激活，按标本类型给足判断）、全科 `fact_id` 与指南引用强校验及静态团队规约 |
+| ✅ 已完成 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 简洁盲读 `CT1` + `CT2`–`CT6` 结合 `Q1`，后置回填 `HRCTReadingRecord` 并校验 Pass 2 `limited_by_exam` 一致性）、呼吸与风湿（共享脱敏临床+化验，各自守住专科主轴并前置可行性评估）、病理（条件激活，按标本类型给足判断）、全科 `fact_id` 与指南引用强校验及静态团队规约 |
 | ✅ 已完成 | 影像交互演示与预检（`agents/radiology_agent/`） | 面向医生现场核对的交互式影像评估（`demo.py`，主展示模式结论、定量清单、质控图与单轮上限 5 次有界追问）及只读批量 DICOM 预检脚本（`audit_images.py`） |
-| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、`reporter` 撰写简短综合判断，直接保留各参会专科最终意见与主持人定稿安排、按「病例编号_时间_模式_run_id」统一命名目录与全部四份产物（`.html` / `.md` / `_decision.json` / `_trace.json`）及实验 CLI |
-| 已实现，待临床验证 | 科研机制与配对消融 | [机制 B](mdd_orchestrator/mechanism_b.py)追踪关键依据，集中核实证据质量和解释范围。[机制 C](mdd_orchestrator/mechanism_c.py)独立探索病因，审查正向依据、反证和必要补查。四组均可单独运行，也可共享同一次常规讨论。 |
+| ✅ 已完成 | 团队编排与双层输出（`mdd_orchestrator/` · 强基线 `A`） | `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、`reporter` 撰写简短综合判断，直接保留各参会专科最终意见与主持人定稿安排、急症项目优先且只列一次，按「病例编号_时间_模式_run_id」统一命名目录及科研 HTML、会诊 Markdown、决策与留痕 JSON，另存独立盲评页 `clinical.html`及实验 CLI |
+| 已实现，待临床验证 | 科研机制与配对消融 | [机制 B](mdd_orchestrator/mechanism_b.py)追踪关键依据，集中核实证据质量和解释范围，包括各科引用的影像细节是否实际记录。更正的影像所见用于后续独立评估，保留原始出处。[机制 C](mdd_orchestrator/mechanism_c.py)独立探索病因，审查正向依据及反证。核对诊断检查的实际指征后，逐项评估结果对病因判断的影响。四组均可单独运行，也可共享同一次常规讨论。 |
 
 
 ---
@@ -38,7 +40,7 @@ set -a; source .env; set +a
 ```
 
 3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重、过滤衍生与非胸部序列、做轻量物理抽样与跨采集呼吸相校验，并按临床层厚分档与重建核分别选片（保留仅有 5mm 等厚层的病例，多于一次胸部检查时报错要求人工确认）。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见 [影像输入规则](docs/SYSTEM_DESIGN.md)。批跑前可用 `agents/radiology_agent/audit_images.py` 执行只读批量预检。初评使用 [全胸盲读提示词](agents/radiology_agent/prompts/ct_overview.md)与五项固定预读，保留指南检索；Pass 2 支持可选 `contrast_finding` 互斥对比式视觉追问。团队命令行的 `--max-ct-probes` 仅控制 Pass 2。
-4. 各角色模型选择见 `configs/llm.yaml`（通过 `profile` 引用 `configs/models/<profile>.yaml` 中的单模型参数，支持云端 `apiyi` 与本地 `ollama` 两类 provider；当前默认专科与主持人角色指向云端 `gpt-6.1-sol`（主持人 `reasoning_effort: medium`、专科 `low`），启用 B 或 C 时由 `independent` 角色使用 `qwen4-max` 独立评估，`reporter` 角色指向 `gemini-4-neon`（`timeout: 240.0`）负责撰写会诊综合判断，指南溯源保留在科研审计中），换模型只需修改对应角色的 `profile` 名；RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
+4. [角色配置](configs/llm.yaml) 通过 `profile` 引用 `configs/models/<profile>.yaml`，支持 APIYI 与本地 Ollama。专科默认使用 `qwen4-max` 低档推理，主持人的仲裁、B 选取、合并、C 审查及终判均使用同一模型中档推理。独立评估使用 `gpt-6.2-sol` 中档推理，名称等价判断用低档。综合意见仍由 `gemini-4-neon` 撰写。RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
 
 ---
 
@@ -63,13 +65,17 @@ python agents/radiology_agent/audit_images.py
 # 影像医生现场交互演示（默认复用视觉与定量缓存；需重跑时先运行 mdd_orchestrator/clear_cache.py）
 python agents/radiology_agent/demo.py
 
-# 团队会诊。无参数启动交互菜单，传病例名时默认全新运行 A 组。
+# 团队会诊。无参数启动交互菜单，传病例名时默认运行 A 组并允许使用已有影像缓存。
 python mdd_orchestrator/cli.py
 python mdd_orchestrator/cli.py "case_01"
 python mdd_orchestrator/cli.py "case_01" --mode A+B+C
 python mdd_orchestrator/cli.py "case_01" --mode A+B+C --resume
 python mdd_orchestrator/cli.py "case_01" --mode A+B+C --fresh
 python mdd_orchestrator/cli.py "case_01" --no-dicom
+
+# 按本地清单逐例运行，从原片开始。同一命令可以重启未完成批次。
+python mdd_orchestrator/batch.py
+python mdd_orchestrator/batch.py --paired
 
 # 同一次会诊的四组配对消融。若中断，使用相同参数加 --resume
 python mdd_orchestrator/cli.py "case_01" --paired
@@ -88,11 +94,15 @@ python -m tools.ragflow.cli "nintedanib dose" --disease-domain "纤维化性ILD�
 
 选择已安装项目依赖的 Python 环境，打开 [cli.py](mdd_orchestrator/cli.py)，点击右上角的“在终端中运行 Python 文件”。输入列表序号、病例名或文件名末尾以空格分隔的登记号，再选择消融组。第 4 项是单独运行 A+B+C，第 5 项是四组配对消融。程序会读取项目根目录的 `.env` 并匹配同名影像。新增 CT 观察需要在能访问 Metal GPU 的 Mac 环境运行。
 
+**批量运行**。在 VS Code 中打开 [batch.py](mdd_orchestrator/batch.py)，用本机 ILD 环境点击运行。默认按本地 `data/cohort.csv` 的顺序执行 A+B+C。清单为 UTF-8 CSV，两列分别为 `case_id`（研究编号）和 `source_file`（病例文件名）。病例与同名影像放在 `data/cases/` 和 `data/images/`。清单不含医生标签。每例使用独立影像目录。保持病例、影像、配置、提示词和实验参数不变时，失败后再次点击会跳过已完成的病例，从断点继续。修改提示词或模型配置会创建新批次并重新产生调用费用。缺图时停止。结果保存到 `outputs/mdd_batch/`。可用 `--cohort` 指定另一份清单，用 `--mode` 选单组或 `--paired` 选配对。独立重复实验请用 `--output-dir` 指定新的输出目录。
+
+如终端设置了 SOCKS 代理，请在所选解释器安装 HTTPX 的可选依赖 `python -m pip install 'httpx[socks]'`。使用 HTTP 或 HTTPS 代理无需这项依赖。
+
 配对时，四组共用常规讨论，A 与 A+C 共用一次证据合并，A+B 与 A+B+C 共用一次 B 审查和对应的合并结果。各组单独终判并生成报告。决策 JSON 与 Trace 用 `pair_id` 关联。中断后重新选择第 5 项，按回车续跑。程序跳过已落盘的组，恢复未完成组中已成功的调用。新一组独立采样用 `--paired --fresh`。
 
 遇到已识别的网关断流，程序会自动重试，最多两次。中断后修复问题，再次选择相同病例和消融组，看到续跑提示时按回车。已完成的模型调用会从本地恢复，未完成的调用会重新执行。续跑前请保留影像缓存。
 
-命令行指定病例时，`--resume` 只接受匹配的未完成任务，找不到就退出。`--fresh` 忽略会诊断点，沿用原有影像缓存策略。正式独立重复实验请全新运行。详见[断点与实验统计](docs/SYSTEM_DESIGN.md#75-中断恢复与实验统计)。
+命令行指定病例时，`--resume` 只接受匹配的未完成任务，找不到就退出。`--fresh` 从原片重算视觉观察和定量，并隔离本次会诊的断点。正常单例运行仍可复用全局影像缓存。详见[断点与实验统计](docs/SYSTEM_DESIGN.md#75-中断恢复与实验统计)。
 
 ---
 
@@ -124,6 +134,7 @@ ILD_MDDSystem/
 │   ├── reporter.py              # 综合判断、各科署名意见和临床安排与 outputs/mdd/<ablation_mode>/ 落盘
 │   ├── html_renderer.py         # 离线交互产物报告渲染（默认临床纪要，可切换科研审计视图）
 │   ├── cli.py                   # 实验运行与四组消融参数 CLI（支持独立运行、配对消融与续跑，本地对照写入 data/case_run_index.csv）
+│   ├── batch.py                 # 按本地病例清单执行有图单组或配对会诊，自动续跑
 │   ├── clear_cache.py           # CT 视觉与定量磁盘缓存独立清理脚本（支持 VS Code 直接点击运行）
 │   └── prompts/                 # 仲裁、证据合并、边界探针、机制 B/C、基线裁决与指南检索提示词
 ├── tools/                       # 影像输入与外部工具（ct_input.py、ct_metadata.py、ct_reader/、ct_quant/、ragflow/）

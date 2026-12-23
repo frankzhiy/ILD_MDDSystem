@@ -138,7 +138,8 @@ def test_determine_locked_stage_rules() -> None:
 
 
 def _run(
-    state, buckets, *, changes=lambda items: False, mismatch=False, missing_once=False
+    state, buckets, *, changes=lambda items: False, mismatch=False, missing_once=False, challenge=None, pattern_review=None,
+    resolutions=(), conflict_check=None, indications=None,
 ):
     partition_calls = 0
 
@@ -155,22 +156,26 @@ def _run(
         )
         if "items" in props:
             partition_calls += 1
-            items = [
-                {
-                    "item": g,
+            items = []
+            for key, entry in payload["raw_gaps"].items():
+                name = entry["item"]
+                items.append({
+                    "item": name,
                     "gap_id": "temp",
-                    "source_items": [g],
-                    "bucket": bucket,
-                    "finding": g,
+                    "source_items": [key],
+                    "bucket": buckets[name],
+                    "finding": name,
                     "result": "阳性",
                     "feasibility": "床旁评估。",
-                    "urgent": g == "急症排查",
+                    "urgent": name == "急症排查",
                     "rationale": "检查目的。",
-                }
-                for g, bucket in buckets.items()
-            ]
+                })
             anchor = state.merged_evidence.working_diagnosis
+            if anchor and anchor.support_strength == "weak":
+                assert payload["eligible_hypotheses"] == []
             out = {
+                "pattern_review": pattern_review,
+                "resolutions": list(resolutions),
                 "review": {
                     "diagnosis": anchor.diagnosis,
                     "support_strength": anchor.support_strength,
@@ -178,14 +183,25 @@ def _run(
                     "discriminating_ids": ["P1"],
                     "opposing_ids": [],
                     "competing_ids": ["P1"] if mismatch else [],
+                    "challenge": challenge,
                     "rationale": anchor.rationale,
                 }
                 if anchor and anchor.support_strength != "weak"
                 else None,
                 "items": items[1:] if missing_once and partition_calls == 1 else items,
             }
+        elif "indications" in props:
+            assert set(payload) == {"base_anchors", "observations", "has_hrct", "candidates"}
+            assert all(set(c) == {"item", "finding"} for c in payload["candidates"].values())
+            out = {"indications": indications if indications is not None else [
+                dict(gap_id=k, reason="有实际疑点", **v) for k, v in payload["candidates"].items()
+            ]}
         elif "primary_etiology" in props:
             extra = payload.get("additional_observations", [])
+            if extra:
+                assert not {"support_ids", "alternative_ids", "opposing_ids"}.intersection(props)
+            else:
+                assert "support_ids" in props
             assert all(set(o) == {"finding", "result"} for o in extra)
             assert "检查目的" not in str(payload) and "抗合成酶综合征" not in str(
                 payload
@@ -197,8 +213,8 @@ def _run(
                 "primary_etiology": "其他病因" if mismatch else "抗合成酶综合征相关ILD",
                 "anchor_stable": not changes({o["finding"] for o in extra}),
             }
-        elif "equivalent" in props:
-            out = {"equivalent": False}
+        elif "candidate_1" in props:
+            out = dict.fromkeys(props, False)
         elif "treatment_guidance" in props and "final_stage" not in props:
             out = {
                 "treatment_guidance": {
@@ -209,6 +225,10 @@ def _run(
                     "monitoring_and_followup": "定期复查。",
                 }
             }
+        elif "conflict_gap_ids" in props:
+            options = payload["gating_constraints"]["conflict_options"]
+            assert set(options) == set(props["conflict_gap_ids"]["items"]["enum"])
+            out = {"conflict_gap_ids": [conflict_check] if conflict_check else []}
         elif "basic_gap_ids" in props:
             options = payload["gating_constraints"]["basic_options"]
             out = {"basic_gap_ids": list(options)[:1]}
@@ -226,6 +246,32 @@ def _run(
     )
     assert partition_calls == (2 if missing_once else 1)
     return result
+
+
+def test_urgent_diagnostic_workup_is_preserved_once_independent_of_flip():
+    for flipped in (False, True):
+        state = _make_state_with_gaps(true_gaps=["急症排查"])
+        res = _run(state, {"急症排查": "diagnostic"}, changes=lambda items: flipped and bool(items))
+        assert [w.item for w in res.decision.recommended_workups] == ["急症排查"]
+        workup = res.decision.recommended_workups[0]
+        assert workup.urgent and workup.category == "diagnostic"
+        assert res.audit.minimal_flipping_set == (["急症排查"] if flipped else [])
+        assert res.decision.final_stage == (2 if flipped else 3)
+
+
+def test_urgent_diagnostic_is_already_included_when_selecting_basic_workups():
+    state = _make_state_with_gaps(true_gaps=["急症排查"], strength="weak")
+    res = _run(state, {"急症排查": "diagnostic"})
+    assert res.decision.final_stage == 1
+    assert [w.item for w in res.decision.recommended_workups] == ["急症排查"]
+
+
+def test_source_status_is_preserved_for_identically_named_items():
+    state = _make_state_with_gaps(true_gaps=["同名检查"], pending_gaps=["同名检查"])
+    res = _run(state, {"同名检查": "diagnostic"}, changes=bool)
+    assert [(i.source_items, i.is_pending) for i in res.audit.partitioned_gaps] == [
+        (["同名检查"], False), (["同名检查"], True)
+    ]
 
 
 def test_partition_complete_and_safety_goes_to_treatment():
@@ -489,3 +535,117 @@ def test_independent_candidate_without_initial_etiology(
         ]
     else:
         assert not result.decision.conclusions
+
+
+def test_existing_disagreement_is_not_a_change_caused_by_a_test():
+    state = _make_state_with_gaps(true_gaps=["检查甲"])
+    result = _run(state, {"检查甲": "diagnostic"}, mismatch=True)
+    assert result.decision.final_stage == 2
+    assert not result.audit.minimal_flipping_set
+    assert result.audit.diagnostic_probes[0].baseline_etiology == "其他病因"
+    assert not result.audit.diagnostic_probes[0].flipped
+
+
+def test_resolved_challenge_does_not_veto_discriminating_evidence():
+    state = _make_state_with_gaps(true_gaps=[])
+    resolved = _run(state, {}, mismatch=True, challenge="resolved")
+    assert resolved.audit.review.competing_ids
+    assert resolved.decision.final_stage == 3
+    assert _run(state, {}, mismatch=True, challenge="unresolved").decision.final_stage == 2
+
+
+def test_pattern_revision_needs_real_imaging_observations():
+    state = _make_state_with_gaps(true_gaps=[])
+    proposal = dict(pattern="混合型", components=["NSIP型", "OP型"],
+                    imaging_ids=["P1"], rationale="影像形态与分布。")
+    assert _run(state, {}, pattern_review=proposal).audit.pattern_review is None
+    state.has_hrct = True
+    state.active_specialties.append("radiology")
+    state.latest_opinions["radiology"] = SpecialistOpinion(
+        case_id="03", specialty="radiology", clinical_summary="混合模式。",
+        objective_findings=[ObjectiveFinding(
+            dimension="形态", finding="可核实的影像征象", supporting_fact_ids=["CT1"],
+        )],
+    )
+    from mdd_orchestrator.boundary_probe import observation_index
+    observation = next(k for k, v in observation_index(state).items() if "radiology" in v.sources)
+    proposal["imaging_ids"] = [observation]
+    review = _run(state, {}, pattern_review=proposal).audit.pattern_review
+    assert review and review.components == ["NSIP型", "OP型"]
+    proposal["components"] = ["OP型"]
+    assert _run(state, {}, pattern_review=proposal).audit.pattern_review is None
+    proposal["pattern"] = "OP型"
+    assert _run(state, {}, pattern_review=proposal).audit.pattern_review.components == []
+
+
+@pytest.mark.parametrize(
+    "challenge, evidence, depth",
+    [("resolved", "P1", 3), ("unresolved", "P1", 2), ("resolved", "absent", 2)],
+)
+def test_conflict_resolution_needs_existing_evidence_and_keeps_merge(challenge, evidence, depth):
+    state = _make_state_with_gaps(true_gaps=[])
+    original = ConflictRecord(
+        conflict_id="C1", is_core=True, topic="原始报告是否阳性",
+        summary="两科转述相反", resolved=False,
+    )
+    state.conflicts = [original]
+    state.merged_evidence.updated_conflicts = [original]
+    result = _run(state, {}, challenge=challenge, resolutions=[
+        {"conflict_id": "C1", "evidence_ids": [evidence], "resolution_note": "已核对原报告。"},
+    ])
+    assert result.decision.final_stage == depth
+    assert result.conflicts[0].resolved == bool(result.audit.resolutions) == (depth == 3)
+    assert not state.conflicts[0].resolved and not state.merged_evidence.updated_conflicts[0].resolved
+
+
+def test_core_dispute_preserves_direct_review_separately_from_flipping_tests():
+    state = _make_state_with_gaps(true_gaps=["调阅原报告", "独立检查", "无关检查"])
+    state.conflicts = [ConflictRecord(
+        conflict_id="C1", is_core=True, topic="病史记录", summary="原报告与转述不符", resolved=False,
+    )]
+    result = _run(
+        state, dict.fromkeys(["调阅原报告", "独立检查", "无关检查"], "diagnostic"),
+        changes=lambda items: "独立检查" in items, conflict_check="G1",
+    )
+    assert result.audit.locked_stage == 2
+    assert result.audit.minimal_flipping_set == ["独立检查"]
+    assert [(w.item, w.priority) for w in result.decision.recommended_workups] == [
+        ("独立检查", "essential"), ("调阅原报告", "targeted"),
+    ]
+
+
+def test_indications_select_one_observation_without_losing_urgent_or_pending_status():
+    state = _make_state_with_gaps(
+        true_gaps=["无临床线索的筛查", "急症排查"], pending_gaps=["组合检查"]
+    )
+    result = _run(
+        state, {name: "diagnostic" for name in ("无临床线索的筛查", "急症排查", "组合检查")},
+        indications=[dict(gap_id="G3", reason="已有临床疑点", item="定向检测", finding="单项指标")],
+        changes=lambda items: items == {"单项指标"},
+    )
+    audit = result.audit
+    assert [p.gap_id for p in audit.diagnostic_probes] == ["G3"]
+    assert audit.diagnostic_probes[0].worst_case_hypothesis == "单项指标：阳性"
+    assert audit.minimal_flipping_set == ["定向检测"]
+    assert audit.partitioned_gaps[2].source_items == ["组合检查"]
+    assert [w.item for w in result.decision.recommended_workups] == ["急症排查", "追踪已送检结果：定向检测"]
+
+
+def test_no_indicated_pressure_test_does_not_silence_real_counterevidence():
+    state = _make_state_with_gaps(true_gaps=["泛化筛查"])
+    result = _run(state, {"泛化筛查": "diagnostic"}, indications=[], challenge="unresolved")
+    assert result.audit.indications == []
+    assert not result.audit.diagnostic_probes
+    assert result.decision.final_stage == 2
+
+
+def test_undetermined_etiology_limits_basic_choices_without_simulating_results():
+    state = _make_state_with_gaps(true_gaps=["组合项目", "常规筛查"])
+    state.merged_evidence.working_diagnosis = None
+    result = _run(
+        state, {"组合项目": "diagnostic", "常规筛查": "diagnostic"},
+        indications=[dict(gap_id="G1", item="关键病史", finding="接触情况", reason="已有相关记录")],
+    )
+    assert result.decision.final_stage == 1
+    assert [w.item for w in result.decision.recommended_workups] == ["关键病史"]
+    assert not result.audit.diagnostic_probes

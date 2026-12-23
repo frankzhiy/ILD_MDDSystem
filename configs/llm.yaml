@@ -4,30 +4,30 @@
 # 本地 ollama 预设默认直连 http://localhost:11434/v1（可选 OLLAMA_BASE_URL 覆盖）
 
 radiology:
-  profile: gpt-6.1-sol
+  profile: qwen4-max
   max_steps: 14
 
 pulmonology:
-  profile: gpt-6.1-sol
+  profile: qwen4-max
   max_steps: 10
 
 rheumatology:
-  profile: gpt-6.1-sol
+  profile: qwen4-max
   max_steps: 10
 
 pathology:
-  profile: gpt-6.1-sol
+  profile: qwen4-max
   max_steps: 10
 
 chair:
-  profile: gpt-6.1-sol
+  profile: qwen4-max
   reasoning_effort: medium
   max_tokens: 32768
   timeout: 180.0
   max_steps: 12
 
 independent:
-  profile: qwen4-max
+  profile: gpt-6.2-sol
 
 reporter:
   profile: gemini-4-neon

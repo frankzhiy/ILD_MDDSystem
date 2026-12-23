@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import json
 
 from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models import Model
 
 from configs.llm_config import LLMParams
 from llm.client import ProgressCallback, run_agent_sync
+from agents.specialist_runtime import fact_choices, reference_choices
 from schemas.case_views import RadiologyView, normalize_case_id
 from schemas.radiology_reading import (
     FindingStatus,
@@ -219,11 +221,13 @@ _ESOPH_STATUS = {
 
 _BACKFILL_SYSTEM_PROMPT = """将本次图像观察、三维测量和定向复核结果整理为医生可逐项核对的 HRCT 阅片记录。模式与鉴别顺序沿用影像科定稿。记录每项判断的实际来源，临床说明使用自然中文，编号单独溯源。
 
+先分清来源。原始图像观察和三维测量记录实际所见，病例讨论、复核答复和既往阅片表记录医师对资料的解释。复核可以修订判断，新增所见则需要对应的原始观察。核对文末的对照表，直接按同一行引用的原始记录判断每个事实有无出处。征象定义、空间关系、相对分布和时间变化各自需要对应记录。仅当关键细节被写成已观察到、而原始记录未如此描述时，列出差异并给出可信的所见。
+
 先核对所见的解剖范围与成像条件，再区分记录状态。明确观察到的征象记为有。相关区域能够可靠评价且明确未见时才记为明确无。能够评价但材料中没有肯定或否定描述时记为未见报告。采集、显示或证据本身不足以分辨目标征象时记为受限无法评估。只为受限的项目简述直接原因，局部限制仅作用于它所影响的判断。
 
 主要征象存在时再记录其细分特征，未描述的属性保留为未细化。主要征象未确立时留空下属属性。分布与吸气质量同样区分未明确和客观受限。血管径线与比值结合实际测量方法、扫描条件、患者特征和图像形态综合判断。不同测量口径明显不一致时，保留影响判读的差异。
 
-复核时按部位和征象对照既往记录。最新答复修正判断或明确指出无法可靠分辨时，同步更新该项状态、属性、局限和来源。未受影响的既有记录完整保留。"""
+复核时按部位和征象对照既往记录。当新增观察支持修正或明确指出无法可靠分辨时，同步更新该项状态、属性、局限和来源。未受影响的既有记录完整保留。"""
 
 def _format_recheck_qa_for_backfill(
     queries: Sequence[TargetedQuery],
@@ -412,6 +416,7 @@ def finalize_reading_record(
         cystic_emphysema=assessment.cystic_emphysema,
         other_findings=other,
         pattern_synthesis=assessment.pattern_synthesis,
+        clarifications=assessment.clarifications,
     )
 
 
@@ -435,9 +440,23 @@ def backfill_hrct_reading(
     if quant_record is not None:
         valid_ids.add(quant_record.obs_id)
 
+    # 全胸概览统一列示一次，短答随引用条目并列。
+    raw = {rec.obs_id: rec.text for rec in ct_trace if rec.kind != "overview"}
+    findings = {
+        str(i): {
+            "待核对的表述": f.statement,
+            "引用": f.supporting_fact_ids,
+            "引用的定向观察": {k: raw[k] for k in f.supporting_fact_ids if k in raw},
+        }
+        for i, f in enumerate(opinion.objective_findings, 1)
+    }
     agent: Agent[None, HRCTReadingAssessment] = Agent(
         model=model,
         output_type=HRCTReadingAssessment,
+        capabilities=[
+            fact_choices(valid_ids),
+            reference_choices("finding_number", choices=findings),
+        ],
         system_prompt=_BACKFILL_SYSTEM_PROMPT,
         retries=params.max_retries,
     )
@@ -466,7 +485,8 @@ def backfill_hrct_reading(
         parts.append(
             f"recheck_qa:\n{_format_recheck_qa_for_backfill(recheck_queries, recheck_responses)}"
         )
-    parts.append(f"radiology_opinion:\n{opinion.model_dump_json(indent=2)}")
+    parts.append(f"radiology_opinion:\n{opinion.model_dump_json(exclude={'objective_findings'})}")
+    parts.append("所见与原始记录对照表\n" + json.dumps(findings, ensure_ascii=False))
 
     run_result = run_agent_sync(
         agent,

@@ -175,7 +175,7 @@ def format_quant_markdown(
     e = record.esophagus
     discrepancy_note = vessel_discrepancy_warning(v)
     lines = [
-        f"- **定量测量来源**：TotalSegmentator 3D 分割 + 原图几何测量（原生薄层体素 `{record.spacing_mm[0]:.2f}×{record.spacing_mm[1]:.2f}×{record.spacing_mm[2]:.2f} mm`）",
+        f"- TotalSegmentator 三维分割及原图几何测量，原始序列体素间距为 `{record.spacing_mm[0]:.2f}×{record.spacing_mm[1]:.2f}×{record.spacing_mm[2]:.2f} mm`。",
         "",
         "### 1. 大血管径线与胸段食管口径",
         "| 测量项目 | 核心实测值 | 辅助参考 / 层面 |",

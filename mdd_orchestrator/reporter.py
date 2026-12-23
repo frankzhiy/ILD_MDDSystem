@@ -17,7 +17,7 @@ from agents.specialist_runtime import (
 )
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
-from mdd_orchestrator.html_renderer import render_mdd_html
+from mdd_orchestrator.html_renderer import render_clinical_html, render_mdd_html
 from mdd_orchestrator.treatment import treatment_lines
 from schemas.mdd_decision import MDDDecision, MDDTrace
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
@@ -37,7 +37,14 @@ _SPECIALTY_LABELS: dict[Specialty, str] = {
 class NarrativeDraft(BaseModel):
     assessment: str = Field(
         min_length=1,
-        description="会诊的综合判断。用一个短段落交代当前结论、关键依据和影响处理的分歧。",
+        description="用一句约40字的病历用语写出已确认的肺部病变、影像模式及首选病因。初步判断用临床倾向表达。依据仅选最有鉴别力的阳性所见，阴性结果由对应专科单列。",
+    )
+
+
+class DisputedNarrative(NarrativeDraft):
+    key_limitation: str | None = Field(
+        default=None,
+        description="仅补充一处会改变判断的实际发现和它提示的另一种可能，一句约30字。保留尚待确认的程度。无此发现时留空。检查安排由其他栏目呈现。",
     )
 
 
@@ -45,49 +52,46 @@ def generate_narrative_report(
     decision_core: MDDDecision,
     *,
     latest_opinions: dict[Specialty, SpecialistOpinion],
+    source_facts: dict[str, str] | None = None,
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> str:
-    """仅综合已定稿的临床判断。各专科署名意见、检查和用药沿用原文。"""
+    """只撰写会诊综合判断。署名意见、检查项目及治疗沿用原文。"""
     opinions = {
         _SPECIALTY_LABELS[k]: op.clinical_summary for k, op in latest_opinions.items()
     }
     phenotype = next(
         (c for c in decision_core.conclusions if c.priority == "phenotype"), None
     )
-    lead = f"现有证据支持{phenotype.diagnosis}。" if phenotype else ""
+    primary = [c for c in decision_core.conclusions if c.priority == "primary"]
+    directions = primary or [c for c in decision_core.conclusions if c.priority == "secondary"]
+    records = source_facts or {}
+    disputes = [c.topic for c in decision_core.unresolved_conflicts if c.is_core]
     payload = {
-        "已写入的首句": lead,
+        "已确认的肺部病变": phenotype.diagnosis if phenotype else None,
+        "混合模式组成": decision_core.pattern_components if decision_core.working_pattern == "混合型" else [],
         "影像模式": decision_core.working_pattern,
-        "病变依据": phenotype.rationale if phenotype else None,
-        "判定局限": phenotype.limiting_points if phenotype else [],
+        "病变依据": phenotype.rationale if phenotype and not primary else None,
         "病因判断": {
             1: "目前病因未定",
-            2: "初步判断，尚待核实",
+            2: "倾向该病因，尚未确诊",
             3: "明确诊断或高置信度工作诊断",
         }[decision_core.final_stage],
         "会诊结论": [
-            c.model_dump(
-                include={
-                    "diagnosis",
-                    "priority",
-                    "support_strength",
-                    "rationale",
-                    "limiting_points",
-                }
-            )
-            for c in decision_core.conclusions
-            if c.priority != "phenotype"
+            {
+                "首选诊断" if primary else "待鉴别的病因": c.diagnosis,
+                "依据": c.rationale,
+                "相关病历原文": [records[fid] for fid in c.supporting_fact_ids if fid in records],
+            }
+            for c in directions
         ],
-        "未解决的分歧": [
-            c.summary for c in decision_core.unresolved_conflicts if c.is_core
-        ],
+        "未解决的分歧": disputes,
     }
     with managed_specialist_model("reporter", model, config) as (resolved, params):
         agent = Agent(
             model=resolved,
-            output_type=NarrativeDraft,
+            output_type=DisputedNarrative if disputes else NarrativeDraft,
             system_prompt=_PROMPT_PATH.read_text(encoding="utf-8"),
             retries=params.max_retries,
         )
@@ -102,24 +106,41 @@ def generate_narrative_report(
             label="reporter",
         ).output
 
+    assessment = draft.assessment.strip()
+    if isinstance(draft, DisputedNarrative) and draft.key_limitation:
+        assessment += draft.key_limitation.strip()
     sections = [
         "# 间质性肺疾病多学科会诊纪要",
         f"**病例编号**：{decision_core.case_id}",
-        lead + draft.assessment.strip(),
+        assessment,
     ]
-    workups = decision_core.recommended_workups
-    if workups:
-        actions = [f"- **{w.item}**　{w.purpose} {w.feasibility_note}" for w in workups]
-        sections.append("## 后续安排\n\n" + "\n".join(actions))
+    sections.append(
+        "## 各科意见\n\n"
+        + "\n\n".join(f"**{name}**　{op}" for name, op in opinions.items())
+    )
+    if decision_core.recommended_workups:
+        groups: dict[str, list[str]] = {}
+        for workup in sorted(decision_core.recommended_workups, key=lambda w: not w.urgent):
+            if workup.urgent:
+                label = "优先处理"
+            elif workup.category == "safety_baseline":
+                label = "处置与用药安全"
+            elif workup.category == "auxiliary_followup":
+                label = "复评与随访"
+            else:
+                label = {"essential": "病因核查", "targeted": "定向复核", "optional": "酌情检查"}[workup.priority]
+            groups.setdefault(label, []).append(workup.item)
+        actions = [
+            f"**{label}**　{items[0]}" if len(items) == 1
+            else f"**{label}**\n\n" + "\n".join(f"- {item}" for item in items)
+            for label, items in groups.items()
+        ]
+        sections.append("## 后续安排\n\n" + "\n\n".join(actions))
     if decision_core.treatment_guidance:
         sections.append(
             "## 治疗与随访\n\n"
             + "\n\n".join(treatment_lines(decision_core.treatment_guidance))
         )
-    sections.append(
-        "## 各科意见\n\n"
-        + "\n\n".join(f"**{name}**　{op}" for name, op in opinions.items())
-    )
     return "\n\n".join(sections)
 
 
@@ -149,7 +170,7 @@ def save_mdd_outputs(
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     if run_dir.exists():
         raise FileExistsError(run_dir)
-    # 四份产物完整写入后才发布目录，配对续跑可直接识别已经完成的组。
+    # 产物完整写入后才发布目录，配对续跑可直接识别已经完成的组。
     with TemporaryDirectory(dir=run_dir.parent) as tmp:
         stage = Path(tmp) / stem
         stage.mkdir()
@@ -170,5 +191,6 @@ def save_mdd_outputs(
             render_mdd_html(trace),
             encoding="utf-8",
         )
+        (stage / "clinical.html").write_text(render_clinical_html(trace), encoding="utf-8")
         stage.rename(run_dir)
     return run_dir

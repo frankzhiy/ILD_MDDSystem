@@ -716,6 +716,16 @@ def parse_ild_record(case_input: CaseInput) -> StructuredCaseRecord:
     if pathology_facts and pathology_facts[0].polarity == "pending":
         builder.add("B", "组织活检结果待回报", "pending", "biopsy.biopsy_result")
         pathology_facts = []
+    elif pathology_facts:
+        # 原始表单只有活检自由文本。仅肺或纵隔取材进入独立病理阅片。
+        biopsy = pathology_facts[0]
+        if not re.search(
+            r"肺(?:组织|泡|间质|实质|活检|叶|段|穿刺|切除)|[左右]肺|纵隔|经支气管|"
+            r"\b(?:TBLC|TBLB|EBUS|SLB|lung|mediastin\w*)\b",
+            biopsy.content, re.IGNORECASE,
+        ):
+            builder.facts.append(biopsy)
+            pathology_facts = []
     pending_paths = {f.source_field for f in builder.facts if f.polarity == "pending"}
     missing_list = [x for x in missing_list if x not in pending_paths]
     missing_fields = _format_missing_fields(missing_list, inactive)

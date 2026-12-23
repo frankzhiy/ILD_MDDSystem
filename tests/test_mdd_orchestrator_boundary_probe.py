@@ -69,7 +69,7 @@ def test_states_differ_semantic_equivalence_check() -> None:
                 parts=[
                     ToolCallPart(
                         tool_name="final_result",
-                        args={"equivalent": is_equiv, "reason": "判定"},
+                        args={"candidate_1": is_equiv},
                     )
                 ]
             )
@@ -224,3 +224,21 @@ def test_run_boundary_probes_batch_isolates_model_per_worker_when_model_is_none(
     assert all(model_arg is None for model_arg, _, _, _ in events)
     assert len({created_id for _, created_id, _, _ in events}) == 3
     assert all(enter_tid == exit_tid for _, _, enter_tid, exit_tid in events)
+
+
+def test_equivalent_names_compared_once_per_batch():
+    def respond(messages, info):
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        assert set(props) == {"candidate_1", "candidate_2"}
+        assert all(field["type"] == "boolean" for field in props.values())
+        return ModelResponse(parts=[ToolCallPart("final_result", {"candidate_1": True, "candidate_2": False})])
+
+    with capture_llm_usage() as calls:
+        changes = boundary_probe.compare_states(
+            DiagnosticAxisState(primary_etiology="甲"),
+            [DiagnosticAxisState(primary_etiology=x) for x in ("乙", "丙", "乙", "", "甲")],
+            model=FunctionModel(respond),
+            config=LLMParams(model="test-model", max_steps=2),
+        )
+    assert changes == [[], ["primary_etiology"], [], ["primary_etiology"], []]
+    assert len(calls) == 1

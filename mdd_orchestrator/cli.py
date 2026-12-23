@@ -262,6 +262,14 @@ def _checkpoint_root(
     return (output_dir or _REPO_ROOT / "outputs/mdd") / ".pending" / digest.hexdigest()
 
 
+def _latest_pending(root: Path) -> Path | None:
+    return max(
+        (d for d in root.glob("*") if d.is_dir()),
+        key=lambda d: d.stat().st_mtime_ns,
+        default=None,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Run deterministic ILD-MDD team orchestration and generate HTML/JSON/Markdown outputs."
@@ -303,7 +311,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--interactive", action="store_true", help="Launch interactive experiment menu.")
     restart = parser.add_mutually_exclusive_group()
     restart.add_argument("--resume", action="store_true", help="续跑相同输入与实验条件下最近的未完成任务。")
-    restart.add_argument("--fresh", action="store_true", help="全新运行，不使用未完成任务的断点。")
+    restart.add_argument("--fresh", action="store_true", help="全新运行，从原片重算视觉观察和定量，不使用历史断点。")
     args = parser.parse_args(argv)
 
     load_dotenv(_REPO_ROOT / ".env", override=False)
@@ -354,15 +362,7 @@ def main(argv: list[str] | None = None) -> None:
         max_rounds,
         max_ct_probes,
     )
-    pending = max(
-        (
-            d
-            for d in root.glob("*")
-            if d.is_dir() and (any(d.glob("*.json")) or (d / "paired").exists())
-        ),
-        key=lambda d: d.stat().st_mtime_ns,
-        default=None,
-    )
+    pending = _latest_pending(root)
     if args.resume and not pending:
         parser.error(
             "没有匹配当前病例、影像和实验配置的断点。可去掉 --resume 全新运行。"
@@ -374,6 +374,19 @@ def main(argv: list[str] | None = None) -> None:
         and _prompt_yes_no(f"发现病例 {case_id} 的 {mode} 未完成任务，是否继续？")
     )
     directory = pending if resume and pending else root / uuid4().hex
+    imaging = root.parent.parent.resolve() / ".imaging" / directory.name
+    image_options = {}
+    if dicom_path and (args.fresh or imaging.is_dir()):
+        from configs.ct_quant_config import load_ct_quant_config
+        from configs.ct_reader_config import load_ct_reader_config
+
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        imaging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        image_options = {
+            "ct_config": load_ct_reader_config(cache_dir=imaging / "reader"),
+            "ct_quant_config": load_ct_quant_config(cache_dir=imaging / "quant"),
+        }
+        print("影像使用本次任务的独立目录。" if resume else "本次从原片开始，不使用历史影像缓存。")
     started = time.perf_counter()
     new_requests = 0
     try:
@@ -415,6 +428,7 @@ def main(argv: list[str] | None = None) -> None:
                         output_dir=args.output_dir,
                         save_outputs=True,
                         on_progress=print,
+                        **image_options,
                     )
                 new_requests += trace.metrics.new_llm_requests
                 _show_result(
@@ -430,7 +444,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
     except (Exception, KeyboardInterrupt):
         count = len(list(directory.glob("*.json")))
-        if count or mode == "paired":
+        if count or mode == "paired" or imaging.is_dir():
             print(
                 f"已保留 {count} 项成功调用。重新选择相同病例和模式后回车续跑，命令行可加 --resume。"
             )
@@ -450,8 +464,14 @@ def _show_result(
     restored = sum(call.restored for call in trace.metrics.llm_calls)
     if restored:
         print(f"本次续跑使用了 {restored} 项已完成调用。")
+    print(f"本次新增 {trace.metrics.new_llm_requests} 次模型请求。")
     if trace.pair_id:
-        print(f"组内共享 {sum(bool(c.shared_from) for c in trace.metrics.llm_calls)} 项调用，本次新增 {trace.metrics.new_llm_requests} 次模型请求。")
+        print(f"组内共享 {sum(bool(c.shared_from) for c in trace.metrics.llm_calls)} 项调用。")
+    if trace.raw_ct_observations:
+        hits = sum(obs.cached for obs in trace.raw_ct_observations)
+        print(f"视觉观察 {len(trace.raw_ct_observations)} 条，其中读取缓存 {hits} 条。")
+    if trace.ct_quant:
+        print("定量测量来自缓存。" if trace.ct_quant.cached else "定量测量来自原片计算。")
     if decision.working_pattern:
         print(f"影像模式: {decision.working_pattern}")
     if decision.conclusions:
@@ -480,6 +500,7 @@ def _show_result(
         if not html_path.is_file():
             html_path = saved_dir / "report.html"
         print("\n生成产物:")
+        print(f"  - 临床盲评页 (HTML):   {saved_dir / 'clinical.html'}")
         print(f"  - 离线交互报告 (HTML): {html_path}")
         print(f"  - 结构化决策 (JSON):  {saved_dir / f'{stem}_decision.json'}")
         print(f"  - 临床会诊纪要 (MD):   {saved_dir / f'{stem}.md'}")

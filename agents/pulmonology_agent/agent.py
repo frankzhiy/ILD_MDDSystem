@@ -17,6 +17,8 @@ from agents.specialist_runtime import (
     SpecialistRecheckRunResult,
     SpecialistRunResult,
     collect_opinion_fact_ids,
+    fact_choices,
+    guideline_choices,
     execute_guideline_search,
     infer_population_group,
     managed_specialist_model,
@@ -121,11 +123,11 @@ def _build_agent(
         model=model,
         deps_type=SpecialistRagDeps,
         output_type=SpecialistOpinion,
+        capabilities=[fact_choices(valid_fact_ids), guideline_choices()],
         system_prompt=build_system_prompt("initial"),
         retries=retries,
     )
     _register_rag_tool(agent)
-    fact_id_pool = list(valid_fact_ids)
 
     @agent.output_validator
     def _validate_outputs(
@@ -135,7 +137,7 @@ def _build_agent(
         validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
         validate_fact_ids(
             collect_opinion_fact_ids(validated),
-            fact_id_pool,
+            valid_fact_ids,
             context_label="呼吸科视图",
         )
         return validated

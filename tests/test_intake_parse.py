@@ -116,3 +116,10 @@ def test_resolve_case_id_priority_and_ignores_patient_name() -> None:
     assert resolve_case_id(payload_no_reg) == "ILD-DB8C04317912"
     fallback_id = resolve_case_id({"data": {"registration": {"patient_name": "张三"}}})
     assert fallback_id.startswith("ILD-") and "张三" not in fallback_id
+
+
+def test_non_thoracic_biopsy_preserved_without_lung_pathology():
+    payload = make_ild_record_json(biopsy_done=True, biopsy_result="唾液腺活检可见淋巴细胞浸润")
+    record = parse_ild_record(CaseInput(case_id="case_X", record_json=payload))
+    assert record.pathology_facts == []
+    assert [f.fact_id for f in record.clinical_facts if "唾液腺" in f.content] == ["B1"]

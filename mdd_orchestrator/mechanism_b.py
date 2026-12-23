@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import json
 from pathlib import Path
 
@@ -10,8 +12,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models import Model
 
-from agents.radiology_agent.reading_sheet import format_reading_for_prompt
-from agents.specialist_runtime import managed_specialist_model, validate_fact_ids
+from agents.specialist_runtime import managed_specialist_model, reference_choices, validate_fact_ids
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
 from mdd_orchestrator.boundary_probe import (
@@ -21,7 +22,7 @@ from mdd_orchestrator.boundary_probe import (
     observation_index,
     run_boundary_probes_batch,
     normalize_etiology_label,
-    states_differ,
+    compare_states,
     without_observations,
 )
 from mdd_orchestrator.chair import (
@@ -29,6 +30,9 @@ from mdd_orchestrator.chair import (
     _raise_collected_retries,
     collect_board_fact_ids,
     normalize_non_radiology_query,
+    recheck_choices,
+    recheck_materials,
+    specialty_choices,
     validate_active_specialties,
 )
 from schemas.mdd_state import (
@@ -44,6 +48,7 @@ from schemas.mdd_state import (
     TargetedQuery,
 )
 from schemas.radiology_reading import HRCTReadingRecord
+from schemas.specialist_opinion import SpecialistOpinion, Specialty
 
 _PROMPT_PATH = Path(__file__).parent / "prompts/mechanism_b_plan.md"
 
@@ -53,7 +58,7 @@ class CandidatePivotDraft(BaseModel):
     same_observation_ids: list[str] = Field(
         default_factory=list, description="同一观察的其它转述编号，独立证据不得列入。"
     )
-    claim: str = Field(description="这项观察实际支持的判断及其原有把握。")
+    claim: str = Field(description="提取被临床结论采用的具体说法，保留影响判断的性质、部位、时间和确定程度。")
 
 
 class ReliabilityReview(BaseModel):
@@ -155,6 +160,14 @@ def _review_claims(
         agent = Agent(
             model=resolved,
             output_type=ReliabilityReview,
+            capabilities=[
+                reference_choices("evidence_id", choices=[p.evidence.evidence_id for p in pivots]),
+                reference_choices("basis_ids", "evidence_ids", choices=index),
+                reference_choices("context_fact_ids", choices=clinical_ids),
+                reference_choices("affected_summaries", choices=state.active_specialties),
+                recheck_choices(state),
+                specialty_choices(state),
+            ],
             system_prompt=_PROMPT_PATH.with_name("mechanism_b_review.md").read_text(),
             retries=params.max_retries,
         )
@@ -209,34 +222,53 @@ def plan_mechanism_b_falsification(
     clinical_ids = collect_board_fact_ids(state) & state.source_facts.keys()
     payload = {
         "base_anchors": state.base_anchors.model_dump(exclude_none=True),
-        "observations": [item.model_dump() for item in index.values()],
+        "observations": [item.model_dump(exclude={"supporting_fact_ids"}) for item in index.values()],
         "opinions": {
-            spec: op.model_dump(
-                include={
-                    "clinical_summary",
-                    "objective_findings",
-                    "differential_diagnoses",
-                },
-                exclude_defaults=True,
-            )
+            spec: {
+                "clinical_summary": op.clinical_summary,
+                "differential_diagnoses": [
+                    d.model_dump(include={"diagnosis", "support_strength", "rationale", "against_or_limiting_points"})
+                    for d in op.differential_diagnoses
+                ],
+            }
             for spec, op in state.latest_opinions.items()
         },
         "active_specialties": state.active_specialties,
         "max_pivots": max_pivots,
         "has_hrct": state.has_hrct,
+        "recheck_materials": recheck_materials(state),
         "board_clinical_fact_ids": sorted(clinical_ids),
         "previous_answers": [
-            r.model_dump(exclude_defaults=True)
+            r.model_dump(exclude={"query_id", "supporting_fact_ids"}, exclude_defaults=True)
             for rnd in state.arbitration_rounds
             for r in rnd.responses
         ],
     }
+    clarifications = {}
     if reading is not None:
-        payload["hrct_reading_record"] = format_reading_for_prompt(reading)
+        if reading.clarifications:
+            by_number = {
+                str(i): (f.statement, tuple(sorted(set(f.supporting_fact_ids))))
+                for i, f in enumerate(state.latest_opinions["radiology"].objective_findings, 1)
+            }
+            by_source = {by_number[n.finding_number]: n for n in reading.clarifications}
+            clarifications = {
+                key: by_source[origin]
+                for key, obs in index.items()
+                if "radiology" in obs.sources and (origin := (obs.statement, tuple(obs.supporting_fact_ids))) in by_source
+            }
+        if clarifications:
+            payload["影像科逐项核对所见"] = {
+                key: {"实见": note.observed, "未获证实的细节": note.unspecified}
+                for key, note in clarifications.items()
+            }
+        payload["阅片中尚未明确的征象属性"] = reading.unreported_attributes
+        payload["hrct_reading_record"] = reading.pattern_synthesis.model_dump(exclude={"supporting_fact_ids"}, exclude_defaults=True)
     with managed_specialist_model("chair", model, config) as (resolved, params):
         agent = Agent(
             model=resolved,
             output_type=MechanismBPlanDraft,
+            capabilities=[reference_choices("evidence_id", "same_observation_ids", choices=index)],
             system_prompt=_PROMPT_PATH.read_text(),
             retries=params.max_retries,
         )
@@ -260,9 +292,7 @@ def plan_mechanism_b_falsification(
         draft = run_agent_sync(
             agent,
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            model_settings=params.model_copy(
-                update={"reasoning_effort": "low"}
-            ).model_settings(),
+            model_settings=params.model_settings(),
             usage_limits=UsageLimits(request_limit=max(2, params.max_retries + 2)),
             on_progress=on_progress,
             label="chair:mechanism_b:plan",
@@ -285,16 +315,11 @@ def plan_mechanism_b_falsification(
     )
     pivots = []
     eligible = []
-    for item, after in zip(draft.candidates, others, strict=True):
-        axes = states_differ(
-            baseline,
-            after,
-            check_pattern=state.has_hrct,
-            semantic_check=True,
-            model=independent_model,
-            config=independent_config,
-            on_progress=on_progress,
-        )
+    comparisons = compare_states(
+        baseline, others, check_pattern=state.has_hrct,
+        model=independent_model, config=independent_config, on_progress=on_progress,
+    )
+    for item, after, axes in zip(draft.candidates, others, comparisons, strict=True):
         pivot = ContrastivePivotRecord(
             evidence=index[item.evidence_id],
             removed_ids=[item.evidence_id, *item.same_observation_ids],
@@ -334,6 +359,9 @@ def plan_mechanism_b_falsification(
             # 同源记录足以纠正误引，不能自证这项观察已被推翻。
             a = a.model_copy(update={"action": "uncertain", "query": None})
         pivot.assessment = a
+        # 临床判断可以保留，但实际观察的范围始终以影像科核对结果为准。
+        if note := clarifications.get(pivot.evidence.evidence_id):
+            pivot.verified_observation = note.observed
         if a.action != "retain":
             pivot.concerns.append(a.finding)
         if a.action == "uncertain" and a.query and (pivot.flipped or a.affects_primary):
@@ -431,6 +459,60 @@ def finalize_mechanism_b_falsification(
         responses=list(responses),
         probes_used=plan.probes_used,
     )
+
+
+class SignedOpinion(BaseModel):
+    clinical_summary: str = Field(
+        min_length=1, description="一句约四十字的本科意见。保留仍成立的病因倾向和要点，篇幅以原句为限。"
+    )
+
+
+def revise_affected_summaries(
+    opinions: dict[Specialty, SpecialistOpinion],
+    result: FalsificationResult,
+    *,
+    models: Mapping[str, Model],
+    configs: Mapping[str, LLMConfig | LLMParams],
+    on_progress: ProgressCallback | None = None,
+) -> dict[Specialty, SpecialistOpinion]:
+    """只由原专科修订实际受影响的署名意见。原始证据与讨论记录保持不变。"""
+    changes: dict[Specialty, list[str]] = {}
+    for pivot in result.pivots:
+        review = pivot.assessment
+        if not review or review.action not in ("limit", "correct", "withdraw"):
+            continue
+        for role in opinions:
+            if role in review.affected_summaries:
+                changes.setdefault(role, []).append(review.finding)
+    if not changes:
+        return opinions
+
+    def sign(role: Specialty) -> SpecialistOpinion:
+        original = opinions[role]
+        with managed_specialist_model(role, models.get(role), configs.get(role)) as (model, params):
+            agent = Agent(
+                model=model, output_type=SignedOpinion, retries=params.max_retries,
+                system_prompt=(
+                    "你是原署名医师。在原句上做最小删改，供接诊医生直接阅读。"
+                    "对照核实记录，删去超出证据的修饰语，必要时换成一句中能容纳的客观所见。"
+                    "其余发现、诊断倾向和当前要处理的问题照原意保留。只有直接受到反证的判断才改。"
+                    "校对经过、额外数据和局限说明留在复核记录中。原句已准确时照录。"
+                ),
+            )
+            signed = run_agent_sync(
+                agent,
+                json.dumps({"专科": role, "原意见": original.clinical_summary, "已核实的事实": changes[role]}, ensure_ascii=False),
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=params.max_retries + 1),
+                label=f"{role}:clinical_summary", on_progress=on_progress,
+            ).output
+        return original.model_copy(update={"clinical_summary": signed.clinical_summary})
+
+    with ThreadPoolExecutor(max_workers=len(changes)) as pool:
+        jobs = {role: pool.submit(copy_context().run, sign, role) for role in changes}
+        revised = {role: job.result() for role, job in jobs.items()}
+    result.previous_summaries = {role: opinions[role].clinical_summary for role in revised}
+    return {**opinions, **revised}
 
 
 def review_conflicts(result: FalsificationResult) -> list[ConflictRecord]:

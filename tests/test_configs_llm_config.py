@@ -74,21 +74,21 @@ def test_env_credentials_plus_yaml_params(
         assert "api_key" not in role_cfg.safe_metadata()
 
     chair_params = load_llm_params("chair")
-    assert load_llm_params("independent").model != chair_params.model
+    assert load_llm_params("independent").model == "gpt-6.2-sol"
     assert chair_params.provider == "apiyi"
-    assert chair_params.model == "gpt-6.1-sol"
+    assert chair_params.model == "qwen4-max"
     assert chair_params.reasoning_effort == "medium"
-    assert chair_params.temperature is None
-    assert chair_params.top_p is None
+    assert chair_params.temperature == 0.6
+    assert chair_params.top_p == 0.95
     assert chair_params.max_tokens == 32768
     assert chair_params.timeout == 180.0
     assert chair_params.max_steps == 12
     for specialist_role in ("radiology", "pulmonology", "rheumatology", "pathology"):
         sp_params = load_llm_params(specialist_role)
         assert sp_params.provider == "apiyi"
-        assert sp_params.model == "gpt-6.1-sol"
+        assert sp_params.model == "qwen4-max"
         assert sp_params.reasoning_effort == "low"
-        assert sp_params.temperature is None
+        assert sp_params.temperature == 0.6
         assert sp_params.max_steps == (14 if specialist_role == "radiology" else 10)
     reporter_params = load_llm_params("reporter")
     assert reporter_params.provider == "apiyi"

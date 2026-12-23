@@ -5,6 +5,7 @@ from tools.ct_metadata import (
     format_scan_metadata,
     format_scan_metadata_for_agent,
     record_visual_geometry,
+    visual_review_scope,
 )
 from tools.ct_reader.cache import CTObservationRecord
 
@@ -65,6 +66,14 @@ def test_geometry_separates_source_and_model_spacing() -> None:
     )
     agent_text = format_scan_metadata_for_agent(series, None)
     assert "GE BrightSpeed" in agent_text
+    assert "初阅与复核仅可查看同一套图像" in agent_text
+    assert "未载入既往图像" in agent_text
+    second = series.parameters.model_copy(update={"number": "404", "acquisition": "呼气"})
+    with_expiration = series.model_copy(update={"alternatives": [second]})
+    scope = visual_review_scope(with_expiration)
+    assert "序列 301" in scope and "404" not in scope and "呼气" not in scope
+    assert "1.2.3" not in scope and "ANON" not in scope and "/anon" not in scope
+    assert "404" in format_scan_metadata_for_agent(with_expiration, None)
     assert "层厚 1.25 mm" in agent_text
     assert "重采样" not in agent_text
     assert "192×192×192" not in agent_text

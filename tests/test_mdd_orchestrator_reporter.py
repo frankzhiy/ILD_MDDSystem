@@ -32,6 +32,7 @@ def _stub_reporter_model(text: str) -> FunctionModel:
         request = str(messages)
         for hidden in ("final_stage", "initial_summary", "arbitration", "chk-", "stage_rationale", "ablation_mode", "CT1"):
             assert hidden not in request
+        assert "feasibility_note" not in request and "recommended_workups" not in request
         return ModelResponse(parts=[ToolCallPart("final_result", {"assessment": text})])
 
     return FunctionModel(respond)
@@ -109,7 +110,26 @@ def _decision_core(*, include_guidelines: bool = True) -> MDDDecision:
     )
 
 
-def test_report_preserves_all_actual_final_opinions_and_actions() -> None:
+def test_reporter_receives_only_records_cited_by_the_leading_diagnosis():
+    def respond(messages, info):
+        request = str(messages)
+        assert "原始抗原暴露记录" in request
+        assert "无关病史" not in request
+        assert "P1" not in request
+        assert "待核实事项" not in request and "支气管肺泡灌洗液细胞分类" not in request
+        assert "key_limitation" not in info.output_tools[0].parameters_json_schema["properties"]
+        return ModelResponse(parts=[ToolCallPart("final_result", {"assessment": "考虑过敏性肺炎。"})])
+
+    generate_narrative_report(
+        _decision_core(),
+        latest_opinions={},
+        source_facts={"P1": "原始抗原暴露记录", "P2": "无关病史"},
+        model=FunctionModel(respond),
+        config=LLMParams(max_steps=4),
+    )
+
+
+def test_report_preserves_final_opinions_and_separates_plan_from_audit() -> None:
     decision = _decision_core()
     opinions = {
         spec: SpecialistOpinion(case_id="03", specialty=spec, clinical_summary=summary)
@@ -122,10 +142,24 @@ def test_report_preserves_all_actual_final_opinions_and_actions() -> None:
         model=_stub_reporter_model("目前倾向纤维化性过敏性肺炎。"), config=LLMParams(max_steps=4))
     for label, opinion in zip(["呼吸科", "影像科", "病理科"], opinions.values(), strict=True):
         assert md.count(f"**{label}**　{opinion.clinical_summary}") == 1
-    for w in decision.recommended_workups:
-        assert w.item in md and w.feasibility_note in md
+    assert md.index("## 各科意见") < md.index("## 后续安排")
+    assert all(md.count(w.item) == 1 for w in decision.recommended_workups)
+    assert all(w.expected_impact not in md for w in decision.recommended_workups)
     for token in ("风湿免疫科", "Stage", "消融", "指南", "chk-", "CT1", "评估过程"):
         assert token not in md
+
+
+def test_urgent_diagnostic_check_is_listed_once_and_first():
+    decision = _decision_core()
+    decision.recommended_workups[0].urgent = True
+    decision.recommended_workups.reverse()
+    md = generate_narrative_report(
+        decision, latest_opinions={}, model=_stub_reporter_model("上中肺马赛克衰减。"),
+        config=LLMParams(max_steps=4),
+    )
+    assert md.index("**优先处理**") < md.index("**处置与用药安全**")
+    assert md.count("支气管肺泡灌洗液细胞分类") == 1
+    assert "**病因核查**" not in md
 
 
 def test_generate_narrative_report_stage1_empty_conclusions_and_no_guidelines() -> None:
@@ -258,6 +292,13 @@ def test_save_mdd_outputs_uses_real_case_id_end_to_end(tmp_path: Path) -> None:
     decision_text = (out_dir / f"{stem}_decision.json").read_text(encoding="utf-8")
     trace_text = (out_dir / f"{stem}_trace.json").read_text(encoding="utf-8")
 
+    clinical = (out_dir / "clinical.html").read_text(encoding="utf-8")
+    assert "摘要。" in clinical and "10128866" not in clinical
+    assert "检查与复核明细" in clinical
+    for workup in trace.decision.recommended_workups:
+        assert workup.item in clinical and workup.feasibility_note in clinical
+        assert workup.purpose not in clinical
+    assert all(t not in clinical for t in ("<script", "Stage", "run99", "A+B", "科研审计"))
     assert "<title>ILD-MDD 会诊产物报告 · 10128866</title>" in html_text
     assert "<strong>病例编号：</strong>10128866" in html_text
     assert "研究标识：" not in html_text

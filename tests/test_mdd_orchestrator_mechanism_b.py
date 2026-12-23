@@ -13,6 +13,7 @@ from mdd_orchestrator.mechanism_b import (
     finalize_mechanism_b_falsification,
     plan_mechanism_b_falsification,
     review_conflicts,
+    revise_affected_summaries,
 )
 from schemas.mdd_state import MergedEvidenceSummary, QueryResponse, SharedMDDState
 from schemas.specialist_opinion import (
@@ -80,6 +81,10 @@ def test_mask_same_observation_and_use_only_real_response(status, independent, s
         props = info.output_tools[0].parameters_json_schema["properties"]
         if "candidates" in props:
             assert len(data["observations"]) == 3
+            assert all("supporting_fact_ids" not in e for e in data["observations"])
+            schema = info.output_tools[0].parameters_json_schema
+            keys = schema["$defs"]["CandidatePivotDraft"]["properties"]["evidence_id"]
+            assert set(keys["enum"]) == {e["evidence_id"] for e in data["observations"]}
             item = next(i for i in data["observations"] if i["evidence_id"] == "L1")
             assert item["sources"] == ["pulmonology", "rheumatology"]
             candidate = {
@@ -112,8 +117,8 @@ def test_mask_same_observation_and_use_only_real_response(status, independent, s
                     }
                 ]
             }
-        elif "equivalent" in props:
-            out = {"equivalent": False}
+        elif "candidate_1" in props:
+            out = dict.fromkeys(props, False)
         else:
             snapshots.append(data)
             out = {
@@ -231,6 +236,7 @@ def test_reliability_intervention_requires_actual_evidence(action, basis, confli
                         "basis_ids": basis,
                         "finding": "核实的局限",
                         "affected_claim": "原判断的适用范围",
+                        "affected_summaries": ["pulmonology"],
                         "affects_primary": True,
                     }
                 ]
@@ -261,4 +267,69 @@ def test_reliability_intervention_requires_actual_evidence(action, basis, confli
     if action in ("limit", "correct"):
         assert "原始记录" in str(payload["observations"])
         assert "核实的局限" in str(payload["revisions"])
+        assert "核实的局限" not in observation_index(state)["X"].statement
+        assert not any("evidence_id" in e for e in payload["observations"])
         assert "原有解释" not in str(payload)
+
+    def sign(messages, info):
+        request = str(messages)
+        assert "原有解释" in request and "核实的局限" in request
+        assert "假想病因" not in request and "原判断的适用范围" not in request
+        return ModelResponse(parts=[ToolCallPart("final_result", {"clinical_summary": "修订后的本科意见"})])
+
+    revised = revise_affected_summaries(
+        state.latest_opinions, result, models={"pulmonology": FunctionModel(sign)}, configs={},
+    )
+    if result.pivots[0].assessment.action in ("limit", "correct", "withdraw"):
+        assert result.previous_summaries == {"pulmonology": "原有解释"}
+        assert revised["pulmonology"].clinical_summary == "修订后的本科意见"
+        assert state.latest_opinions["pulmonology"].clinical_summary == "原有解释"
+        assert revised["pulmonology"].objective_findings == state.latest_opinions["pulmonology"].objective_findings
+    else:
+        assert revised is state.latest_opinions and not result.previous_summaries
+
+
+@pytest.mark.parametrize("action", ["correct", "retain"])
+def test_verified_imaging_detail_replaces_the_old_observation_only_after_review(action):
+    from types import SimpleNamespace
+    from schemas.radiology_reading import HRCTPatternSynthesis, ObservationClarification
+
+    original = ObjectiveFinding(dimension="分布", finding="双肺，累及特定区域", supporting_fact_ids=["CT2"])
+    state = SharedMDDState(
+        case_id="03", active_specialties=["radiology"], has_hrct=True,
+        latest_opinions={"radiology": SpecialistOpinion(
+            case_id="03", specialty="radiology", clinical_summary="影像科意见。", objective_findings=[original],
+        )},
+    )
+    reading = SimpleNamespace(
+        pattern_synthesis=HRCTPatternSynthesis(primary_pattern="无法归类"), unreported_attributes={},
+        clarifications=[ObservationClarification(finding_number="1", observed="双肺可见", unspecified="区域关系")],
+    )
+    key, = observation_index(state)
+
+    def respond(messages, info):
+        data = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        if "candidates" in props:
+            assert data["影像科逐项核对所见"][key]["实见"] == "双肺可见"
+            out = {"candidates": [{"evidence_id": key, "claim": "原记载范围"}]}
+        elif "assessments" in props:
+            out = {"assessments": [{
+                "evidence_id": key, "basis_ids": [key], "action": action,
+                "finding": "局部范围未明确", "affected_claim": "不能据此推断病因", "affects_primary": True,
+            }]}
+        else:
+            assert "影像科逐项核对所见" not in data
+            out = {"primary_etiology": "", "anchor_stable": False}
+        return ModelResponse(parts=[ToolCallPart("final_result", out)])
+
+    plan = plan_mechanism_b_falsification(
+        state, reading=reading, model=FunctionModel(respond), independent_model=FunctionModel(respond),
+    )
+    assert "特定区域" in observation_index(state)[key].statement
+    state.falsification_result = finalize_mechanism_b_falsification(plan, responses=[], dispatched=[])
+    assert observation_index(state)[key].statement == "双肺可见"
+    assert observation_index(state)[key].supporting_fact_ids == ["CT2"]
+    assert "特定区域" in state.falsification_result.pivots[0].evidence.statement
+    original.finding = "补阅后的新记录"
+    assert "补阅后的新记录" in observation_index(state)[key].statement

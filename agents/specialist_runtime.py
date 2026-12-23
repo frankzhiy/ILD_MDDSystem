@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 import json
 import re
 from typing import Protocol
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai.capabilities import PrepareOutputTools
 from pydantic_ai.models import Model
 
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
@@ -225,6 +227,45 @@ def validate_guideline_citation_items(
     ]
 
 
+def reference_choices(*fields: str, choices) -> PrepareOutputTools:
+    """在生成前把本次可选的引用写进输出工具。复核工具可在调用中增加观察。"""
+    async def prepare(ctx, tools):
+        available = choices(ctx.deps) if callable(choices) else choices
+        ids = list(available) if isinstance(available, dict) else sorted(available)
+        prepared = []
+        for tool in tools:
+            schema = deepcopy(tool.parameters_json_schema)
+            for node in [schema, *schema.get("$defs", {}).values()]:
+                properties = node.get("properties", {})
+                for key in fields:
+                    if key not in properties:
+                        continue
+                    prop = properties[key]
+                    if ids:
+                        prop.get("items", prop)["enum"] = ids
+                    elif "items" in prop:
+                        prop["description"] = "本次无可引用记录，留空列表。"
+            prepared.append(replace(tool, parameters_json_schema=schema))
+        return prepared
+
+    return PrepareOutputTools(prepare, id="refs_" + "_".join(fields))
+
+
+def fact_choices(choices) -> PrepareOutputTools:
+    return reference_choices("supporting_fact_ids", "opposing_fact_ids", choices=choices)
+
+
+def guideline_choices(prior: SpecialistOpinion | None = None) -> PrepareOutputTools:
+    """本次检索可见的指南编号，复核时沿用原意见已经引用的片段。"""
+    visible = set()
+    if prior:
+        visible.update(c.chunk_id for c in prior.cited_guidelines)
+        visible.update(cid for f in prior.objective_findings for cid in f.cited_chunk_ids)
+    return reference_choices(
+        "chunk_id", "cited_chunk_ids", choices=lambda deps: visible | deps.seen_chunk_ids
+    )
+
+
 def collect_opinion_fact_ids(opinion: SpecialistOpinion) -> list[str]:
     """提取专科意见中客观发现与候选鉴别诊断引用的全部事实编号。"""
     return [
@@ -395,6 +436,9 @@ def run_clinical_recheck_session(
             model=resolved_model,
             deps_type=SpecialistRagDeps,
             output_type=RecheckDraft,
+            capabilities=[guideline_choices(prior_opinion)] + (
+                [fact_choices(valid_fact_ids)] if valid_fact_ids is not None else []
+            ),
             system_prompt=system_prompt,
             retries=params.max_retries,
         )

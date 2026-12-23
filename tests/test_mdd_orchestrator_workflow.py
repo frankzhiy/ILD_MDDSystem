@@ -838,7 +838,7 @@ def _ablation_models():
                                         "gap_id": "G1",
                                         "item": "抗Scl-70抗体",
                                         "bucket": "diagnostic",
-                                        "source_items": ["抗Scl-70抗体"],
+                                        "source_items": ["m1"],
                                         "rationale": "核心鉴别",
                                         "finding": "抗Scl-70抗体", "result": "阳性", "feasibility": "可行",
                                     }
@@ -847,6 +847,10 @@ def _ablation_models():
                         )
                     ]
                 )
+            if "indications" in schema_props:
+                return ModelResponse(parts=[ToolCallPart("final_result", {"indications": [{
+                    "gap_id": "G1", "item": "抗Scl-70抗体", "finding": "抗Scl-70抗体", "reason": "病因鉴别",
+                }]})])
             # Shared boundary probe
             if "imaging_pattern" in schema_props and "primary_etiology" in schema_props:
                 data = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
@@ -1019,7 +1023,8 @@ def test_workflow_supports_all_four_ablation_modes_decoupled(mode: AblationMode,
 def test_workflow_propagates_tool_errors_without_swallowing() -> None:
     with pytest.raises(RuntimeError, match="RAGFlow down"):
         run_mdd_workflow(
-            case_views=_make_views(has_hrct=False),
+            case_views=_make_views(has_hrct=True),
+            ct_session=_StubCTSession(),
             ablation_mode="A",
             save_outputs=False,
             retriever=_StubRetriever(error=RuntimeError("RAGFlow down")),
@@ -1378,8 +1383,8 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
             assert {
                 "established_phenotype",
                 "working_pattern",
-                "working_diagnosis",
             } <= set(schema["required"])
+            assert "working_diagnosis" in props and "working_diagnosis" not in schema["required"]
             out = {
                 "established_phenotype": {
                     "diagnosis": "纤维化性间质性肺疾病",
@@ -1389,7 +1394,7 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
                     "supporting_specialties": ["radiology"],
                 },
                 "working_pattern": "可能UIP型",
-                "working_diagnosis": None,
+                "etiology_limitation": "尚未找到能区分主要病因的资料。",
                 "true_gaps": [
                     {"item": name, "reason_needed": "影响鉴别。"}
                     for name in ("核实既往暴露", "当前不可行的检查")
@@ -1405,7 +1410,7 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
                 "items": [
                     dict(
                         item=name,
-                        source_items=[name],
+                        source_items=[key for key, gap in payload["raw_gaps"].items() if gap["item"] == name],
                         bucket=bucket,
                         gap_id="temp",
                         rationale="鉴别病因。",
@@ -1439,8 +1444,8 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
         elif "assessment" in props:
             assert "各科意见" not in payload and "初评结论" not in str(payload)
             assert payload["影像模式"] == "可能UIP型" and payload["会诊结论"] == []
-            assert "纤维化性间质性肺疾病" in payload["已写入的首句"]
-            out = {"assessment": "病因尚待明确。"}
+            assert "纤维化性间质性肺疾病" in payload["已确认的肺部病变"]
+            out = {"assessment": "纤维化性间质性肺疾病，呈可能UIP型，病因待查。"}
         else:
             pytest.fail(f"未预期的模型任务 {list(props)}")
         return ModelResponse(parts=[ToolCallPart("final_result", out)])
@@ -1471,11 +1476,11 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
     assert decision.conclusions[0].supporting_fact_ids == ["CT1"]
     assert [w.item for w in decision.recommended_workups] == ["核实既往暴露"]
     md = next(folder.glob("*.md")).read_text()
-    assert "现有证据支持纤维化性间质性肺疾病。病因尚待明确。" in md
+    assert md.count("纤维化性间质性肺疾病，呈可能UIP型，病因待查。") == 1
     assert "当前不可行的检查" not in md and "Stage" not in md
     for op in trace.latest_opinions.values():
         assert md.count(op.clinical_summary) == 1
-    assert "已确认的肺部病变" in next(folder.glob("*.html")).read_text()
+    assert "已确认的肺部病变" in (folder / f"{folder.name}.html").read_text()
 
 
 def test_corrected_evidence_is_reassessed_before_c_and_never_restored_in_terminal_decision():
@@ -1530,9 +1535,9 @@ def test_corrected_evidence_is_reassessed_before_c_and_never_restored_in_termina
                         )
                     ]
                 )
-        if "equivalent" in props:
+        if "candidate_1" in props:
             return ModelResponse(
-                parts=[ToolCallPart("final_result", {"equivalent": False})]
+                parts=[ToolCallPart("final_result", dict.fromkeys(props, False))]
             )
         return independent(messages, info)
 
@@ -1548,7 +1553,7 @@ def test_corrected_evidence_is_reassessed_before_c_and_never_restored_in_termina
         )
         if "resolved_false_gaps" in props:
             assert "抗合成酶综合征" not in str(payload)
-            assert [e["evidence_id"] for e in payload["observations"]] == ["R2"]
+            assert [e["supporting_fact_ids"] for e in payload["observations"]] == [["R2"]]
             return ModelResponse(
                 parts=[
                     ToolCallPart(

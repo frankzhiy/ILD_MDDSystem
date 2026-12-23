@@ -89,7 +89,8 @@ def _render_falsification_audit(trace: MDDTrace) -> str:
         return ""
     pivot_rows = "".join(
         f"<tr><td>{_esc(', '.join(p.removed_ids))}</td>"
-        f"<td>{_esc(p.evidence.statement)}</td>"
+        f"<td>{_esc(p.evidence.statement)}"
+        f"{'<br>核实所见　' + _esc(p.verified_observation) if p.verified_observation else ''}</td>"
         f"<td>{'是 (' + ', '.join(p.flipped_axes) + ')' if p.flipped else '否'}</td>"
         f"<td>{_esc(p.claim)}<br>{_esc('、'.join(p.concerns))}</td>"
         f"<td>{_esc(p.assessment.affected_claim if p.assessment else '—')}<br>"
@@ -114,6 +115,18 @@ def _render_gating_audit(trace: MDDTrace) -> str:
     review = ga.review
     supporting = "、".join(review.discriminating_ids) if review else ""
     opposing = "、".join([*review.opposing_ids, *review.competing_ids]) if review else ""
+    pattern = ga.pattern_review
+    review_text = {
+        "resolved": "可由已有资料解释", "unresolved": "仍有实质影响", "refuted": "原方向已被推翻",
+    }.get(review.challenge if review else None, "—")
+    resolutions = "".join(
+        f"<p>分歧复核　{_esc(r.conflict_id)}　{_esc(r.resolution_note)}"
+        f"（{_esc('、'.join(r.evidence_ids))}）</p>"
+        for r in ga.resolutions
+    )
+    indications = "".join(
+        f"<p>{_esc(i.gap_id)}　{_esc(i.item)}　{_esc(i.reason)}</p>" for i in ga.indications or []
+    )
     gap_rows = "".join(
         f"<tr><td>{_esc(g.gap_id)}</td><td>{_esc(g.item)}</td><td>{_esc(g.bucket)}</td>"
         f"<td>{_esc(g.worst_case_hypothesis or '-')}</td><td>{_esc(g.rationale)}</td></tr>"
@@ -140,11 +153,16 @@ def _render_gating_audit(trace: MDDTrace) -> str:
         f"{'（复用同一份完整观察）' if ga.reused_baseline else ''}<br>"
         f"审查后病因判断　{_esc(review.diagnosis if review else '未定')}<br>"
         f"有鉴别价值的观察　{_esc(supporting or '—')}　反证或竞争依据　{_esc(opposing or '—')}</p>"
-        f"<p><strong>锁定依据：</strong>{_esc(ga.locking_rationale)}</p>"
+        f"<p>反证或竞争解释的影响　{review_text}</p>{resolutions}"
+        + (f"<p>影像复议　{_esc(pattern.pattern)}　{_esc(pattern.rationale)}"
+           f"（{_esc('、'.join(pattern.imaging_ids))}）</p>" if pattern else "")
+        + f"<p><strong>锁定依据：</strong>{_esc(ga.locking_rationale)}</p>"
         f"<p><strong>决定性缺口：</strong>{_esc(mfs)} | <strong>联合最坏兜底：</strong>"
         f"{'已测·翻转' if ga.joint_worst_case_flipped else ('已测·不变' if ga.joint_worst_case_checked else '未触发')}</p>"
         "<table><thead><tr><th>编号</th><th>缺口项</th><th>分桶</th><th>最坏假设</th><th>依据</th></tr></thead>"
         f"<tbody>{gap_rows or '<tr><td colspan=\"5\" class=\"muted\">无全局缺口</td></tr>'}</tbody></table>"
+        + (f"<p><strong>独立核对检查指征</strong></p>{indications or '未选出具有病因鉴别指征的项目'}"
+           if ga.indications is not None else "")
         + (
             "<table><thead><tr><th>编号</th><th>诊断缺口</th><th>结果</th><th>主病因变化</th></tr></thead>"
             f"<tbody>{probe_rows}</tbody></table>"
@@ -455,6 +473,8 @@ def _render_workup_card(
 ) -> str:
     p_label, p_cls = _WORKUP_PRIORITY_LABELS.get(item.priority, (item.priority, "pill-gray"))
     c_label, c_cls = _WORKUP_CATEGORY_LABELS.get(item.category, (item.category, "pill-gray"))
+    if item.urgent:
+        p_label = "优先处理 · " + p_label
     feasibility_html = (
         f'<p><strong>可行性与安全评估：</strong>{_esc(item.feasibility_note)}</p>'
         if item.feasibility_note
@@ -710,7 +730,7 @@ def _render_lobe_hist_svg(quant: CTQuantRecord) -> str:
 
 
 def _render_ct_quant_section(trace: MDDTrace) -> str:
-    """在临床盲评与科研审计视图下均默认可见的三维定量影像分析独立区块。"""
+    """科研审计视图中的三维定量和质控记录。"""
     quant = trace.ct_quant
     if quant is None:
         return ""
@@ -804,6 +824,38 @@ def _render_ct_quant_section(trace: MDDTrace) -> str:
     )
 
 
+def _clinical_body(trace: MDDTrace) -> str:
+    header = f"# 间质性肺疾病多学科会诊纪要\n\n**病例编号**：{trace.case_id}"
+    body = _markdown_to_html(trace.decision.narrative_report_md.removeprefix(header))
+    workups = trace.decision.recommended_workups
+    if not workups:
+        return body
+    # 正文便于交班。检查名称、可行时机及安全条件始终可以按定稿查阅。
+    items = "".join(
+        f"<li><strong>{_esc(w.item)}</strong>　{_esc(w.feasibility_note)}</li>"
+        for w in workups
+    )
+    return body + f"<details><summary>检查与复核明细（{len(workups)} 项）</summary><ul>{items}</ul></details>"
+
+
+def render_clinical_html(trace: MDDTrace) -> str:
+    """单独交付临床正文与检查安排，省去研究元数据和审计脚本。"""
+    return f"""<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>间质性肺疾病多学科会诊纪要</title>
+<style>
+body {{ margin: 2.5rem auto; max-width: 44rem; padding: 0 5%; color: #172e34;
+        font: 17px/1.8 system-ui, "PingFang SC", sans-serif; overflow-wrap: anywhere; }}
+h1 {{ font-size: 1.4rem; border-bottom: 2px solid #22605e; padding-bottom: .6rem; }}
+h2 {{ font-size: 1.12rem; color: #184d4c; margin: 1.35rem 0 .3rem; break-after: avoid; }}
+summary {{ color: #184d4c; cursor: pointer; margin-top: 1.2rem; }}
+p, li {{ margin: .5rem 0; break-inside: avoid; }} ul {{ padding-left: 1.3em; }}
+@media print {{ body {{ margin: 0 auto; font-size: 11pt; padding: 0; }} }}
+</style>
+<main><h1>间质性肺疾病多学科会诊纪要</h1>{_clinical_body(trace)}</main></html>"""
+
+
 def render_mdd_html(trace: MDDTrace) -> str:
     """将完整 MDDTrace 渲染为单文件离线交互式 HTML 报告。"""
     decision = trace.decision
@@ -817,7 +869,10 @@ def render_mdd_html(trace: MDDTrace) -> str:
         else ""
     )
     if decision.working_pattern:
-        primary_summary_html += f"<p><strong>影像模式：</strong>{_esc(decision.working_pattern)}</p>"
+        pattern = decision.working_pattern
+        if pattern == "混合型" and decision.pattern_components:
+            pattern = " + ".join(decision.pattern_components)
+        primary_summary_html += f"<p><strong>影像模式：</strong>{_esc(pattern)}</p>"
     chunk_lookup = _build_chunk_lookup(trace)
     fact_lookup = _build_fact_lookup(trace)
 
@@ -829,7 +884,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
     workups_html = _render_workups_by_category(decision.recommended_workups, chunk_lookup)
     treatment_html = _render_treatment_guidance(decision.treatment_guidance, chunk_lookup)
 
-    narrative_html = _markdown_to_html(decision.narrative_report_md.removeprefix(f"# 间质性肺疾病多学科会诊纪要\n\n**病例编号**：{decision.case_id}"))
+    narrative_html = _clinical_body(trace)
 
     # Specialist tabs
     tab_buttons: list[str] = []
@@ -1308,7 +1363,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
       <div class="meta-row">
         <span><strong>病例编号：</strong>{_esc(trace.case_id)}</span>
         <span><strong>参会专科：</strong>{_esc("、".join(_SPECIALTY_LABELS.get(s, s) for s in metrics.active_specialties))}</span>
-        <span><strong>胸部 HRCT：</strong>{"已提供" if metrics.has_hrct else "缺失"}</span>
+        <span><strong>本次胸部 CT：</strong>{"已阅" if metrics.has_hrct else "未提供"}</span>
         <span class="audit-only"><strong>消融模式：</strong><span class="code-pill">{_esc(trace.ablation_mode)}</span></span>
         <span class="audit-only"><strong>运行编号：</strong><span class="code-pill">{_esc(trace.run_id)}</span></span>
         <span class="audit-only"><strong>时间戳：</strong>{_esc(trace.timestamp)}</span>

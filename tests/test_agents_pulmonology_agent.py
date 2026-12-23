@@ -244,6 +244,9 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
                     )
                 ]
             )
+        defs = info.output_tools[0].parameters_json_schema["$defs"]
+        assert defs["GuidelineCitation"]["properties"]["chunk_id"]["enum"] == ["chk-hp-01"]
+        assert defs["ObjectiveFinding"]["properties"]["cited_chunk_ids"]["items"]["enum"] == ["chk-hp-01"]
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -656,3 +659,25 @@ def test_specialist_agent_respects_configured_max_retries() -> None:
     )
     assert attempts == 3
     assert res.opinion.objective_findings[0].supporting_fact_ids == ["S1"]
+
+
+def test_initial_review_offers_only_fact_ids_visible_to_specialty() -> None:
+    view = _sample_pulmonology_view()
+    allowed = sorted(f.fact_id for f in view.clinical_facts)
+
+    def respond(messages, info):
+        defs = info.output_tools[0].parameters_json_schema["$defs"]
+        for kind, field in [
+            ("ObjectiveFinding", "supporting_fact_ids"),
+            ("DifferentialCandidate", "supporting_fact_ids"),
+            ("DifferentialCandidate", "opposing_fact_ids"),
+        ]:
+            assert defs[kind]["properties"][field]["items"]["enum"] == allowed
+        return ModelResponse(parts=[
+            ToolCallPart("final_result", _opinion_payload(include_citation=False))
+        ])
+
+    run_pulmonology_review(
+        "case", view, model=FunctionModel(respond), config=LLMParams(max_steps=1),
+        retriever=_StubRetriever(),
+    )

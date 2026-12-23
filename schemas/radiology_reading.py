@@ -835,6 +835,14 @@ class HRCTPatternSynthesis(BaseModel):
         return []
 
 
+class ObservationClarification(BaseModel):
+    """影像科核对所见后，可直接引用的事实与尚未显示的细节。"""
+
+    finding_number: str = Field(description="对照表中需收窄的所见编号。")
+    unspecified: str = Field(min_length=1, description="原句当作实见、原始观察却未说明的关键细节。")
+    observed: str = Field(min_length=1, description="原始观察直接记载的事实，简短中文，省去编号及解释。保留有依据的部位与特征。")
+
+
 class HRCTReadingAssessment(BaseModel):
     """影像科后置回填的完整结构化阅片表单内容（仅客观映射实际已观测与已判定内容）。"""
 
@@ -852,6 +860,25 @@ class HRCTReadingAssessment(BaseModel):
     cystic_emphysema: CysticEmphysemaFindings
     other_findings: OtherThoracicFindings
     pattern_synthesis: HRCTPatternSynthesis
+    clarifications: list[ObservationClarification] = Field(
+        default_factory=list, description="仅列原意见中将推断写成实见的观察。区分征象本身与其位置、相互关系、累及范围和时间变化。"
+    )
+
+    @property
+    def unreported_attributes(self) -> dict[str, list[str]]:
+        """只列已观察征象中未明确的属性。保留原始阅片记录的可见范围。"""
+        groups = (self.fibrosis, self.infiltrative_active, self.small_airway, self.cystic_emphysema, self.other_findings)
+        findings = {"distribution": self.distribution.model_dump()}
+        for group in groups:
+            findings.update(group.model_dump())
+        result = {}
+        for name, finding in findings.items():
+            if finding.get("status", "present") != "present":
+                continue
+            missing = [k for k, v in finding.items() if v in ("not_specified", "unassessable")]
+            if missing:
+                result[name] = missing
+        return result
 
     @model_validator(mode="after")
     def _validate_inspiratory_quality(self) -> HRCTReadingAssessment:

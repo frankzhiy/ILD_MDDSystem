@@ -44,6 +44,7 @@ from mdd_orchestrator.mechanism_b import (
     finalize_mechanism_b_falsification,
     plan_mechanism_b_falsification,
     review_conflicts,
+    revise_affected_summaries,
 )
 from mdd_orchestrator.mechanism_c import run_mechanism_c_gating
 from mdd_orchestrator.reporter import generate_narrative_report, save_mdd_outputs
@@ -62,6 +63,7 @@ from schemas.mdd_state import (
 from schemas.radiology_reading import HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
 from tools.ct_input import open_ct_session
+from tools.ct_metadata import visual_review_scope
 from tools.ct_quant import CTQuantRecord, run_ct_quant
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
@@ -188,6 +190,7 @@ def _assemble_decision(shared: SharedMDDState) -> MDDDecision:
     conclusions: list[DiagnosticConclusion | EstablishedPhenotype] = list(gating.conclusions)
     if merged.established_phenotype:
         conclusions.append(merged.established_phenotype)
+    pattern = shared.gating_audit.pattern_review if shared.gating_audit else None
     return MDDDecision(
         case_id=shared.case_id,
         ablation_mode=shared.ablation_mode,
@@ -195,7 +198,8 @@ def _assemble_decision(shared: SharedMDDState) -> MDDDecision:
         stage_rationale=gating.stage_rationale,
         stage_cited_guidelines=gating.stage_cited_guidelines,
         conclusions=conclusions,
-        working_pattern=merged.working_pattern,
+        working_pattern=pattern.pattern if pattern else merged.working_pattern,
+        pattern_components=pattern.components if pattern else merged.pattern_components,
         recommended_workups=gating.recommended_workups,
         treatment_guidance=gating.treatment_guidance,
         unresolved_conflicts=[c for c in shared.conflicts if not c.resolved],
@@ -414,11 +418,11 @@ def run_mdd_workflow(
                     )
                     if f.polarity != "pending"
                 },
-                pending_fact_ids=sorted({
-                    f.fact_id for f in (*views.pulmonology_view.clinical_facts,
-                                        *views.rheumatology_view.clinical_facts)
+                pending_facts={
+                    f.fact_id: f.content
+                    for f in (*views.pulmonology_view.clinical_facts, *views.rheumatology_view.clinical_facts)
                     if f.polarity == "pending"
-                }),
+                },
                 active_specialties=active_specs,
                 has_hrct=has_hrct,
             )
@@ -540,6 +544,7 @@ def run_mdd_workflow(
             updated_shared = shared.model_copy(
                 update={
                     "ct_quant": ct_quant,
+                    "visual_review_scope": visual_review_scope(ct_series) if ct_series else None,
                     "initial_opinions": initial_opinions,
                     "latest_opinions": dict(initial_opinions),
                 }
@@ -856,8 +861,13 @@ def run_mdd_workflow(
                 falsification_result = finalize_mechanism_b_falsification(
                     b_plan, responses=b_responses, dispatched=b_dispatched,
                 )
+                signed = revise_affected_summaries(
+                    latest_opinions, falsification_result,
+                    models=models_map, configs=configs_map, on_progress=on_progress,
+                )
                 updated_shared = updated_shared.model_copy(
                     update={
+                        "latest_opinions": signed,
                         "falsification_result": falsification_result,
                         "conflicts": [*conflicts, *review_conflicts(falsification_result)],
                     }
@@ -942,6 +952,8 @@ def run_mdd_workflow(
                     )
                 merge_res = run_evidence_merge(
                     shared,
+                    pattern=radiology_reading_latest.pattern_synthesis
+                    if radiology_reading_latest and not radiology_reading_dirty else None,
                     model=models_map.get("chair"),
                     config=configs_map.get("chair"),
                     on_progress=on_progress,
@@ -949,6 +961,8 @@ def run_mdd_workflow(
                 if need_reading_backfill:
                     radiology_reading_latest = backfill_fut.result()
                     radiology_reading_dirty = False
+                    # 无 B 分支的阅片表与合并并行生成，汇合后沿用同一份影像科定稿。
+                    merge_res.merged.align_pattern(radiology_reading_latest.pattern_synthesis)
                 assessment = blind.result() if blind else None
             updated_shared = shared.model_copy(
                 update={
@@ -1004,6 +1018,7 @@ def run_mdd_workflow(
                     update={
                         "gating_decision": c_res.decision,
                         "gating_audit": c_res.audit,
+                        "conflicts": c_res.conflicts,
                     }
                 )
             else:
@@ -1043,6 +1058,7 @@ def run_mdd_workflow(
             narrative_md = generate_narrative_report(
                 decision_core,
                 latest_opinions=shared.latest_opinions,
+                source_facts=shared.source_facts,
                 model=models_map.get("reporter"),
                 config=configs_map.get("reporter"),
                 on_progress=on_progress,

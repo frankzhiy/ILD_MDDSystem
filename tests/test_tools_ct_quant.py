@@ -234,6 +234,9 @@ def test_run_ct_quant_cache_hit_and_subprocess_failure_propagation(
     assert "31.8 mm" in prompt_txt
     assert "极高衰减区(>-200HU) 1.25%" in prompt_txt
     assert "hu_hist_pct" not in prompt_txt
+    thick = rec1.model_copy(update={"spacing_mm": (0.8, 0.8, 5.0)})
+    thick_md = format_quant_markdown(thick)
+    assert "0.80×0.80×5.00 mm" in thick_md and "薄层" not in thick_md
     md_txt = format_quant_markdown(rec1, qc_image_relpaths={"vessels": "qc_vessels.png", "lobes": "qc_lobes.png"})
     assert "PA/Ao" in md_txt
     assert "qc_lobes.png" in md_txt

@@ -16,6 +16,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from configs.llm_config import LLMParams
 from mdd_orchestrator.chair import (
+    recheck_materials,
     run_baseline_gating,
     run_chair_arbitration,
     run_evidence_merge,
@@ -139,6 +140,9 @@ def test_arbitration_blocks_inactive_pathology_and_missing_hrct_radiology() -> N
         nonlocal attempts
         attempts += 1
         if attempts == 1:
+            schema = info.output_tools[0].parameters_json_schema
+            target = schema["$defs"]["TargetedQuery"]["properties"]["target_specialty"]
+            assert set(target["enum"]) == {"pulmonology", "rheumatology"}
             # 试图派发给未参会的病理科
             return ModelResponse(
                 parts=[
@@ -921,7 +925,7 @@ def test_chair_receives_ct_quant_summary_and_allows_q1_fact_id() -> None:
 def test_unsupported_stage3_is_retried_without_forcing_a_final_stage(blocker: str) -> None:
     state = _sample_state(with_fact_ids=blocker != "empty")
     if blocker == "pending":
-        state.pending_fact_ids = ["P1"]
+        state.pending_facts = {"P1": "已送检待回报"}
     if blocker == "core":
         state.conflicts = [
             ConflictRecord(conflict_id="C", is_core=True, topic="病因", summary="未决", resolved=False)
@@ -1226,7 +1230,7 @@ def test_evidence_merge_aligns_is_pending_flag_without_retry() -> None:
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
-        del messages, info
+        assert "pending_gaps" not in info.output_tools[0].parameters_json_schema["properties"]
         attempts += 1
         return ModelResponse(
             parts=[
@@ -1236,14 +1240,6 @@ def test_evidence_merge_aligns_is_pending_flag_without_retry() -> None:
                         "established_phenotype": None,
                         "working_pattern": None,
                         "working_diagnosis": None,
-                        "pending_gaps": [
-                            {
-                                "item": "痰病原学培养",
-                                "source_specialties": ["pulmonology"],
-                                "is_pending": False,
-                                "reason_needed": "待回报",
-                            }
-                        ],
                         "true_gaps": [
                             {
                                 "item": "鸟类暴露史",
@@ -1258,11 +1254,12 @@ def test_evidence_merge_aligns_is_pending_flag_without_retry() -> None:
         )
 
     res = run_evidence_merge(
-        _sample_state(has_hrct=True),
+        _sample_state(has_hrct=True).model_copy(update={"pending_facts": {"P1": "痰病原学培养"}}),
         model=FunctionModel(respond),
         config=LLMParams(max_steps=3),
     )
     assert attempts == 1
+    assert res.merged.pending_gaps[0].item == "痰病原学培养"
     assert res.merged.pending_gaps[0].is_pending is True
     assert res.merged.true_gaps[0].is_pending is False
 
@@ -1336,3 +1333,94 @@ def test_stage3_auto_appends_valid_tx_chunk_and_still_rejects_bad_or_non_tx_chun
     assert res.decision.treatment_guidance is not None
     assert [c.chunk_id for c in res.decision.treatment_guidance.cited_guidelines] == ["chk-tx-ok"]
     assert res.decision.treatment_guidance.cited_guidelines[0].document_name == "001_ATS_ERS_ILD_2022.pdf"
+
+
+def test_stage_one_ranks_hypotheses_without_promoting_a_diagnosis():
+    state = _sample_state(has_hrct=False, with_fact_ids=True)
+    state.merged_evidence = MergedEvidenceSummary()
+    calls = []
+
+    def respond(messages, info):
+        calls.append(info)
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "final_stage": 1,
+            "stage_rationale": "尚不能区分病因。",
+            "conclusions": [{
+                "diagnosis": "首选待排方向", "priority": "primary",
+                "support_strength": "weak", "supporting_fact_ids": ["P1"],
+                "supporting_specialties": ["pulmonology"], "rationale": "弥散受损。",
+            }],
+            "recommended_workups": [{
+                "item": "胸部 CT", "priority": "essential", "purpose": "确认肺部病变。",
+                "expected_impact": "区分不同模式。", "feasibility_note": "评估耐受情况。",
+            }],
+        })])
+
+    decision = run_baseline_gating(
+        state, age="60岁", model=FunctionModel(respond),
+        config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()),
+    ).decision
+    assert len(calls) == 1
+    assert decision.final_stage == 1 and decision.conclusions[0].priority == "secondary"
+    assert decision.conclusions[0].supporting_fact_ids == ["P1"]
+
+
+def test_absent_scan_has_no_imaging_classification_or_components():
+    def respond(messages, info):
+        schema = info.output_tools[0].parameters_json_schema
+        gap = schema["$defs"]["GlobalEvidenceGap"]["properties"]
+        assert "pathology" not in gap["source_specialties"]["items"]["enum"]
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "established_phenotype": None, "working_diagnosis": None,
+            "working_pattern": "无法归类", "pattern_components": ["OP型", "NSIP型"],
+        })])
+
+    merged = run_evidence_merge(
+        _sample_state(has_hrct=False), model=FunctionModel(respond), config=LLMParams(max_steps=3),
+    ).merged
+    assert merged.working_pattern is None
+    assert merged.pattern_components == []
+
+
+def test_recheck_materials_describe_only_accessible_records():
+    state = _sample_state(has_hrct=False, with_fact_ids=True)
+    assert set(recheck_materials(state)) == {"pulmonology", "rheumatology"}
+    state.active_specialties.append("pathology")
+    state.has_hrct = True
+    state.visual_review_scope = "本次仅可查看吸气相。"
+    materials = recheck_materials(state)
+    assert "书面病理报告" in materials["pathology"]
+    assert materials["radiology"] == state.visual_review_scope
+
+
+def test_merge_preserves_supported_pattern_when_no_etiology_was_proposed():
+    def respond(messages, info):
+        schema = info.output_tools[0].parameters_json_schema
+        assert "working_diagnosis" not in schema["required"]
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "established_phenotype": None, "working_pattern": "OP型",
+            "etiology_limitation": "尚无足以区分不同病因的证据。",
+        })])
+
+    result = run_evidence_merge(
+        _sample_state(has_hrct=True), model=FunctionModel(respond), config=LLMParams(max_retries=0, max_steps=2),
+    ).merged
+    assert result.working_diagnosis is None
+    assert result.working_pattern == "OP型" and result.etiology_limitation
+
+
+def test_merge_inherits_all_components_of_the_radiology_mixed_pattern():
+    from schemas.radiology_reading import HRCTPatternSynthesis
+
+    def respond(messages, info):
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "established_phenotype": None, "working_pattern": "混合型",
+            "pattern_components": ["UIP型"],
+        })])
+
+    reading = HRCTPatternSynthesis(primary_pattern="混合型", primary_mixed_components=["UIP型", "BIP型"])
+    result = run_evidence_merge(
+        _sample_state(has_hrct=True), pattern=reading, model=FunctionModel(respond),
+        config=LLMParams(max_retries=0, max_steps=2),
+    ).merged
+    assert result.pattern_components == ["UIP型", "BIP型"]

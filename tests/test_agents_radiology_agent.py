@@ -620,51 +620,14 @@ def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
     assert result.reading_record is not None
 
 
-def test_missing_hrct_runs_without_inspect_ct_and_rejects_ct_ids() -> None:
-    seen_tools: list[str] = []
-    attempts = 0
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
-        attempts += 1
-        seen_tools[:] = [t.name for t in info.function_tools]
-        if attempts == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args=_opinion_payload(
-                            fact_ids=["CT1"],
-                            include_citation=False,
-                            include_differentials=False,
-                        ),
-                    )
-                ]
-            )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="final_result",
-                    args=_opinion_payload(
-                        fact_ids=[],
-                        include_citation=False,
-                        include_differentials=False,
-                    ) | {"objective_findings": [], "clinical_summary": "缺少本次胸部影像，尚无法判断形态。"},
-                )
-            ]
-        )
-
-    retriever = _StubRetriever(_make_retrieval_result())
+def test_missing_hrct_has_no_image_facts_or_model_calls() -> None:
     result = run_radiology_review(
         "case_03",
         RadiologyView(base_anchors=BaseAnchors(age="67岁", sex="男"), hrct_dicom_path=None),
-        model=FunctionModel(respond),
+        model=FunctionModel(lambda *_: pytest.fail("无图时没有可供影像科阅片的资料")),
         config=LLMParams(max_steps=4),
-        retriever=retriever,
     )
-    assert attempts == 2
-    assert "inspect_ct" not in seen_tools
-    assert "search_guidelines" in seen_tools
+    assert result.opinion.evidence_gaps[0].item == "本次胸部 CT"
     assert result.ct_trace == []
     assert result.series is None
     assert not result.opinion.objective_findings

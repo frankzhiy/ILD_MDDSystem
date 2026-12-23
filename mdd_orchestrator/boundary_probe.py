@@ -10,18 +10,19 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import create_model
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.specialist_runtime import (
     collect_opinion_fact_ids,
     managed_specialist_model,
+    reference_choices,
     validate_fact_ids,
 )
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
-from schemas.mdd_state import DiagnosticAxisState, SharedMDDState, ObservedEvidenceItem
+from schemas.mdd_state import DiagnosticAxisState, SharedMDDState, ObservedEvidenceItem, PerturbedAxis
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "boundary_probe.md"
 
@@ -42,16 +43,12 @@ _GENERIC_ETIOLOGY_SUFFIXES: tuple[str, ...] = (
     "伴ild",
 )
 
-_EQUIVALENCE_SYSTEM_PROMPT = "判断两个名称是否指向同一主要病因。忽略语言、简称和表型修饰的差别，保留实质病因差异。"
-
-
-class EtiologyEquivalenceVerdict(BaseModel):
-    """两个慢性/主要 ILD 诊断名称是否指代同一临床疾病实体。"""
-
-    equivalent: bool = Field(
-        description="两个临床诊断名称是否指代同一慢性/主要 ILD 疾病实体。"
-    )
-    reason: str = Field(default="", description="一句简明理由。")
+_EQUIVALENCE_SYSTEM_PROMPT = (
+    "逐一对照各候选和参照所指的首选基础病因。先提取主要疾病名称，再看附加说明。"
+    "同一病因返回 true，病因改变返回 false。括号中待核实或尚未证实的诊断不替代主要疾病。"
+    "双方仍明确指向同一种疾病时，语言、简称、亚型详略、受累表现和确信程度的变化均视为同一病因。"
+    "仅共享一类疾病、改为其他疾病或只剩肺部表现时，保留病因差异。"
+)
 
 
 def _compact_token(text: str) -> str:
@@ -84,35 +81,22 @@ def _probe_params(params: LLMParams) -> LLMParams:
     return params.model_copy(update={"reasoning_effort": "low"})
 
 
-def are_etiologies_equivalent(
-    label_a: str,
-    label_b: str,
-    *,
-    model: Model | None = None,
-    config: LLMConfig | LLMParams | None = None,
-    on_progress: ProgressCallback | None = None,
-) -> bool:
-    """判断两个慢性/主要 ILD 诊断名称是否等价；仅字面不同且均非空时调用轻量无状态判定。"""
-    norm_a = normalize_etiology_label(label_a)
-    norm_b = normalize_etiology_label(label_b)
-    if norm_a == norm_b:
-        return True
-    if not norm_a or not norm_b:
-        return False
-
+def _equivalent_names(reference, names, *, model, config, on_progress) -> set[str]:
+    # 同一批的每个候选只需一次是非判断，疾病原名留在程序端。
+    candidates = {f"candidate_{i}": name for i, name in enumerate(names, 1)}
+    comparison = create_model("EtiologyComparison", **{key: (bool, ...) for key in candidates})
     payload = json.dumps(
-        {"label_a": label_a.strip(), "label_b": label_b.strip()},
-        ensure_ascii=False,
-        separators=(",", ":"),
+        {"reference": reference, "candidates": candidates},
+        ensure_ascii=False, separators=(",", ":"),
     )
     with managed_specialist_model("independent", model, config) as (
         resolved_model,
         params,
     ):
         probe_params = _probe_params(params)
-        agent: Agent[None, EtiologyEquivalenceVerdict] = Agent(
+        agent = Agent(
             model=resolved_model,
-            output_type=EtiologyEquivalenceVerdict,
+            output_type=comparison,
             system_prompt=_EQUIVALENCE_SYSTEM_PROMPT,
             retries=probe_params.max_retries,
         )
@@ -126,45 +110,46 @@ def are_etiologies_equivalent(
             on_progress=on_progress,
             label="independent:equivalence",
         )
-    return run_result.output.equivalent
+    return {candidates[key] for key, same in run_result.output.model_dump().items() if same}
 
 
-def states_differ(
+def compare_states(
     baseline: DiagnosticAxisState,
-    perturbed: DiagnosticAxisState,
+    perturbed: Sequence[DiagnosticAxisState],
     *,
     check_pattern: bool = True,
     check_etiology: bool = True,
-    semantic_check: bool = False,
+    semantic_check: bool = True,
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
     on_progress: ProgressCallback | None = None,
-) -> list[FlippedAxis]:
-    """比较基线与扰动后核心诊断轴状态，返回发生翻转的轴名列表。"""
-    flipped: list[FlippedAxis] = []
-    if check_pattern and (
-        normalize_pattern_label(baseline.imaging_pattern)
-        != normalize_pattern_label(perturbed.imaging_pattern)
-    ):
-        flipped.append("imaging_pattern")
-    if check_etiology:
-        norm_base = normalize_etiology_label(baseline.primary_etiology)
-        norm_pert = normalize_etiology_label(perturbed.primary_etiology)
-        if norm_base != norm_pert:
-            if semantic_check and norm_base and norm_pert:
-                if not are_etiologies_equivalent(
-                    baseline.primary_etiology,
-                    perturbed.primary_etiology,
-                    model=model,
-                    config=config,
-                    on_progress=on_progress,
-                ):
-                    flipped.append("primary_etiology")
-            else:
-                flipped.append("primary_etiology")
-    if baseline.anchor_stable and not perturbed.anchor_stable:
-        flipped.append("anchor_stable")
-    return flipped
+) -> list[list[FlippedAxis]]:
+    """每批共用参照病因。先按名称去重，仅将字面无法判定的名称交给独立评估。"""
+    base = normalize_etiology_label(baseline.primary_etiology)
+    candidates = {normalize_etiology_label(s.primary_etiology): s.primary_etiology for s in perturbed}
+    equivalent = {base}
+    names = [v for k, v in candidates.items() if k and k != base]
+    if check_etiology and semantic_check and base and names:
+        matches = _equivalent_names(
+            baseline.primary_etiology, names, model=model, config=config, on_progress=on_progress,
+        )
+        equivalent.update(k for k, v in candidates.items() if v in matches)
+
+    comparisons = []
+    for state in perturbed:
+        flipped: list[FlippedAxis] = []
+        if check_pattern and normalize_pattern_label(baseline.imaging_pattern) != normalize_pattern_label(state.imaging_pattern):
+            flipped.append("imaging_pattern")
+        if check_etiology and normalize_etiology_label(state.primary_etiology) not in equivalent:
+            flipped.append("primary_etiology")
+        if baseline.anchor_stable and not state.anchor_stable:
+            flipped.append("anchor_stable")
+        comparisons.append(flipped)
+    return comparisons
+
+
+def states_differ(baseline, perturbed, *, semantic_check=False, **kwargs) -> list[FlippedAxis]:
+    return compare_states(baseline, [perturbed], semantic_check=semantic_check, **kwargs)[0]
 
 
 def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
@@ -190,11 +175,11 @@ def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
             ids = sorted(set(item.supporting_fact_ids))
             if (
                 not ids
-                or set(ids).intersection(state.pending_fact_ids)
+                or set(ids).intersection(state.pending_facts)
                 or set(ids) <= state.source_facts.keys()
             ):
                 continue
-            key = f"{item.dimension}　{item.finding}".strip()
+            key = item.statement
             matches = next(
                 (
                     e
@@ -238,15 +223,11 @@ def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
             )
             for item in retellings:
                 index.pop(item.evidence_id, None)
-            a = pivot.assessment
-            if a and a.action == "limit":
-                first.statement += f"（{a.finding}）"
-            if (
-                a
-                and a.action == "correct"
-                and first.evidence_id not in state.source_facts
+            # 限定理由留在复核记录里。只交接影像科核对过的所见，已重新阅片的条目沿用新记录。
+            if pivot.verified_observation and first is by_source.get(
+                (pivot.evidence.statement, tuple(pivot.evidence.supporting_fact_ids))
             ):
-                first.statement = a.finding
+                first.statement = pivot.verified_observation
     return index
 
 
@@ -287,21 +268,27 @@ def run_boundary_probe(
         resolved_model,
         params,
     ):
-        agent: Agent[None, DiagnosticAxisState] = Agent(
+        full = label == BASELINE_LABEL
+        agent = Agent(
             model=resolved_model,
-            output_type=DiagnosticAxisState,
+            output_type=DiagnosticAxisState if full else PerturbedAxis,
+            capabilities=[reference_choices(
+                "support_ids", "opposing_ids", "alternative_ids",
+                choices=evidence_snapshot["observations"],
+            )] if full else [],
             system_prompt=system_prompt,
             retries=params.max_retries,
         )
 
-        @agent.output_validator
-        def _bind(axis: DiagnosticAxisState) -> DiagnosticAxisState:
-            validate_fact_ids(
-                [*axis.support_ids, *axis.opposing_ids, *axis.alternative_ids],
-                set(evidence_snapshot["observations"]),
-                context_label="客观观察",
-            )
-            return axis
+        if full:
+            @agent.output_validator
+            def _bind(axis: DiagnosticAxisState) -> DiagnosticAxisState:
+                validate_fact_ids(
+                    [*axis.support_ids, *axis.opposing_ids, *axis.alternative_ids],
+                    set(evidence_snapshot["observations"]),
+                    context_label="客观观察",
+                )
+                return axis
 
         run_result = run_agent_sync(
             agent,
@@ -311,7 +298,7 @@ def run_boundary_probe(
             on_progress=on_progress,
             label=label,
         )
-    return run_result.output
+    return DiagnosticAxisState.model_validate(run_result.output.model_dump())
 
 
 def run_boundary_probes_batch(
