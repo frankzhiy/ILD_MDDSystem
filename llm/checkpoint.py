@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from schemas.mdd_decision import LLMCallMetrics
 from schemas.mdd_state import AblationMode
-from tools.ct_reader.cache import CTObservationRecord
+from schemas.ct_observation import VisualObservation
 from tools.ragflow.retrieve import RetrievalResult
 
 
@@ -24,18 +24,15 @@ class CompletedCall(BaseModel):
     output: dict[str, Any]
     metrics: LLMCallMetrics
     retrievals: list[RetrievalResult]
-    probes: list[CTObservationRecord]
+    probes: list[VisualObservation]
 
     def restore(self, output_type: type[BaseModel], deps: Any) -> BaseModel:
         result = output_type.model_validate(self.output)
         if self.retrievals:
             deps.retrieval_trace[:] = self.retrievals
-        # 会话按观察顺序分配 CT 编号。用原问题命中视觉缓存，接续后续追问的编号。
-        for probe in self.probes:
-            current = deps.ct_session.ask(probe.prompt)
-            if (current.obs_id, current.text) != (probe.obs_id, probe.text):
-                raise ValueError("影像复核记录与原断点不一致，请全新运行。")
-            deps.ct_trace.append(current)
+        # 已通过输入和契约指纹核对。仅恢复已保存的回答，不能在恢复时重新推理。
+        if self.probes:
+            deps.restore_observations(self.probes)
         return result
 
 

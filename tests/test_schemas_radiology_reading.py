@@ -15,6 +15,7 @@ from agents.radiology_agent.reading_sheet import (
     format_reading_markdown,
 )
 from schemas.case_views import BaseAnchors, RadiologyView
+from schemas.ct_observation import VisualObservation
 from schemas.radiology_reading import (
     HRCTPattern,
     HRCTReadingAssessment,
@@ -120,7 +121,7 @@ def _assessment_payload(
                 "status": "unassessable",
                 "expiratory_confirmed": None,
                 "severity": None,
-                "unassessable_reason": "未提供呼气相序列，无法直接确认空气潴留。",
+                "unassessable_reason": "现有观察无法直接确认空气潴留。",
                 "supporting_fact_ids": [],
             },
             "three_density_sign": {
@@ -327,7 +328,8 @@ def test_assessment_validates_four_state_reasons_subfields_other_and_14_patterns
     assert parsed_sec.pattern_synthesis.secondary_mixed_components == []
 
 
-def test_build_scan_info_finalize_quant_and_render_sheet() -> None:
+@pytest.fixture
+def dicom_series() -> DicomSeriesInfo:
     insp_params = SeriesParameters(
         uid="1.2.3",
         number="2",
@@ -361,8 +363,12 @@ def test_build_scan_info_finalize_quant_and_render_sheet() -> None:
         parameters=insp_params,
         alternatives=[],
     )
-    view = RadiologyView(base_anchors=BaseAnchors(age="65岁", sex="男"))
+    return series
 
+
+def test_build_scan_info_finalize_quant_and_render_sheet(dicom_series) -> None:
+    series = dicom_series
+    view = RadiologyView(base_anchors=BaseAnchors(age="65岁", sex="男"))
     scan_info = build_scan_info("case_03", view, series)
     assert scan_info.expiratory_phase == "not_annotated"
     assert scan_info.prone_scan == "not_annotated"
@@ -395,8 +401,8 @@ def test_build_scan_info_finalize_quant_and_render_sheet() -> None:
     assert "间质性肺疾病高分辨率 CT 影像结构化报告" in md
     assert "128排（准直 128×0.625 mm）" in md
     assert "[ ] 明确无  [ ] 未见报告  [ ] 有  [ ] 受限无法评估" in md or "[x] 受限无法评估" in md
-    assert "[ ] 已提供  [x] 未提供" in md
-    assert "（受限原因：未提供呼气相序列，无法直接确认空气潴留。）" in md
+    assert md.count("未明确标注，无法确认是否提供") == 4
+    assert "（受限原因：现有观察无法直接确认空气潴留。）" in md
     assert "诊断信心" not in md
     assert "[依据:" not in md
     # 主项为 present 且子项为 None 时自动勾选 [x] 未细化
@@ -408,8 +414,37 @@ def test_build_scan_info_finalize_quant_and_render_sheet() -> None:
     prompt_text = format_reading_for_prompt(record)
     assert "UIP型：胸膜下" not in prompt_text
     assert "主肺动脉直径增宽: 受限无法评估" in prompt_text
-    assert "（受限原因：未提供呼气相序列，无法直接确认空气潴留。）" in prompt_text
+    assert "（受限原因：现有观察无法直接确认空气潴留。）" in prompt_text
     assert "[依据:" in prompt_text
+
+
+@pytest.mark.parametrize(("label", "ref", "expected"), [
+    ("吸气、仰卧", "CT1", "not_specified"),
+    ("呼气、俯卧", "CT2", "not_specified"),
+    ("呼气、俯卧", "CT1", "yes"),
+    ("疑似呼气（物理判定）", "CT1", "not_specified"),
+])
+def test_phase_confirmation_requires_a_matching_observation(dicom_series, label, ref, expected):
+    params = dicom_series.parameters.model_copy(update={"acquisition": label})
+    series = dicom_series.model_copy(update={"parameters": params})
+    view = RadiologyView(base_anchors=BaseAnchors(age="65岁", sex="男"))
+    data = _assessment_payload()
+    data["small_airway"]["air_trapping"].update(
+        status="present", expiratory_confirmed="yes", supporting_fact_ids=[ref],
+    )
+    record = finalize_reading_record(
+        HRCTReadingAssessment.model_validate(data), case_id="case_03", view=view, series=series,
+        quant_record=None, ct_trace=[VisualObservation(obs_id="CT1", kind="overview",
+            prompt="overview", text="Air trapping.", series_ref=params.reference)],
+    )
+    assert record.small_airway.air_trapping.expiratory_confirmed == expected
+    if label == "吸气、仰卧":
+        md = format_reading_markdown(record)
+        assert "**呼气相**：本次未提供" in md and "**俯卧位扫描**：本次未提供" in md
+        assert "呼气相: 本次未提供" in format_reading_for_prompt(record)
+    elif label == "呼气、俯卧":
+        assert record.inspiratory_quality == "unassessable"
+        assert record.inspiratory_quality_note == "本次未提供吸气相序列。"
 
 
 def test_unknown_attributes_include_only_unspecified_details_of_present_findings():

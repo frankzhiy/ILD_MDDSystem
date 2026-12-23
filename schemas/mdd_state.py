@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from schemas.case_views import BaseAnchors, CaseId
-from schemas.radiology_reading import HRCTPattern, HRCTPatternSynthesis
+from schemas.radiology_reading import CTView, HRCTPattern, HRCTPatternSynthesis
 from schemas.specialist_opinion import (
     GuidelineCitation,
     OpinionUpdate,
@@ -37,6 +37,15 @@ class TargetedQuery(BaseModel):
         description="核查意图：consult（常规跨科信息咨询）或 verify_conflict（跨科判断存在冲突需复核）。",
     )
     question: NonBlank = Field(description="用一句话询问本科凭现有材料能回答、能改变判断的一件事。保持中立。")
+    required_ct_view: CTView | None = Field(
+        default=None, description="仅在当前主问题必须调阅特定呼吸相或体位时指定。其他问题留空。另需指定图像的目标各自派发。"
+    )
+    additional_questions: list[NonBlank] = Field(
+        default_factory=list, description="同一背景下还有独立核查目标时每项单列，派发前各自编号。"
+    )
+    reassess_by: list[Literal["pulmonology", "rheumatology"]] = Field(
+        default_factory=list, description="仅在影像或书面病理核查将改变某科既有判断依据时，指明需要据答复复议的临床专科。"
+    )
     objective_context: str = Field(default="", description="客观背景。影像复核时由程序按事实编号填入。")
     context_fact_ids: list[NonBlank] = Field(
         default_factory=list,
@@ -54,6 +63,36 @@ class TargetedQuery(BaseModel):
         default_factory=list,
         description="提出或触发该核查请求的来源专科列表。",
     )
+
+
+    def individual_queries(self) -> list[TargetedQuery]:
+        return [
+            self.model_copy(update={
+                "query_id": self.query_id if i == 0 else f"{self.query_id}.{i + 1}",
+                "question": question, "additional_questions": [],
+                "required_ct_view": self.required_ct_view if i == 0 else None,
+            })
+            for i, question in enumerate([self.question, *self.additional_questions])
+        ]
+
+    def identity(self) -> tuple:
+        """同一材料上重复同一核查不产生新信息。影像背景由事实编号确定。"""
+        return (
+            self.target_specialty, self.question.strip().rstrip("。?？"),
+            tuple(sorted(set(self.context_fact_ids))), self.quantitative_only, self.required_ct_view,
+            self.clinical_hypothesis, "" if self.target_specialty == "radiology" else self.objective_context.strip(),
+        )
+
+    def can_reuse(self, previous: TargetedQuery, response: QueryResponse) -> bool:
+        """冲突复核需要更强的取证，普通咨询受限时不得阻止重新核实。"""
+        if self.identity() != previous.identity():
+            return False
+        if self.intent == "verify_conflict" and previous.intent == "consult":
+            return (
+                (self.target_specialty != "radiology" or self.quantitative_only)
+                and response.status in ("confirmed", "excluded") and bool(response.supporting_fact_ids)
+            )
+        return True
 
 
 class QueryResponse(BaseModel):
@@ -100,6 +139,7 @@ class ConflictRecord(BaseModel):
     conflict_id: NonBlank = Field(description="首次出现时分配唯一编号，后续原样沿用。")
     is_core: bool = Field(description="该分歧是否影响主诊断成立，后续原样沿用。")
     topic: NonBlank = Field(description="稳定的分歧焦点主题，后续原样沿用。")
+    current_impact: str = Field(default="", description="根据本轮实证说明分歧目前影响的判断，保留原核心属性。")
     involved_specialties: list[Specialty] = Field(
         default_factory=list,
         description="涉及该分歧的专科列表。",
@@ -163,6 +203,11 @@ class SupportedAlternative(BaseModel):
     evidence_ids: list[NonBlank] = Field(min_length=1, description="明确支持该替代解释且与待核实观察独立的既有观察编号。")
 
 
+class AffectedDiagnosis(BaseModel):
+    specialty: Specialty
+    diagnosis: NonBlank = Field(description="直接依赖受修订主张的原专科候选名称。")
+
+
 class EvidenceReview(BaseModel):
     """对一个实际观察及其临床用途的核实结果。"""
 
@@ -174,6 +219,12 @@ class EvidenceReview(BaseModel):
     finding: NonBlank = Field(description="核对各科实际用语。需要校对署名时指出原句中超出证据的具体字词，再给出已确认的事实。时间变化须有相应时点的可比依据。只写事实及其局限。")
     affected_claim: NonBlank = Field(description="指出证据实际支持到哪一层。若多科将尚未确定的属性当作事实，收窄依赖这一属性的判断，保留有依据的部分。")
     affects_primary: bool = Field(description="是否实质影响主病因成立。")
+    affected_answer_ids: list[NonBlank] = Field(
+        default_factory=list, description="仅列被本次核实明确纠正的既有答复编号。"
+    )
+    affected_diagnoses: list[AffectedDiagnosis] = Field(
+        default_factory=list, description="仅列理由确实依赖被纠正主张的原候选诊断名称。共享来源的其他候选保留。"
+    )
     affected_summaries: list[Specialty] = Field(
         default_factory=list,
         description="只列署名短句本身确实使用了错误或过度确定的说法、需要本人改写的专科。仅详细鉴别受影响时留空。",
@@ -197,6 +248,7 @@ class ContrastivePivotRecord(BaseModel):
     assessment: EvidenceReview | None = None
     suggested_alternative: SupportedAlternative | None = None
     query_id: str | None = None
+    dispatch_reason: str = ""
     review: Literal["not_requested", "confirmed", "excluded", "not_recorded", "limited_by_exam"] = "not_requested"
 
     exclusion_ids: list[str] = Field(default_factory=list)
@@ -233,6 +285,14 @@ class FalsificationResult(BaseModel):
 GapBucket = Literal["diagnostic", "treatment_safety", "auxiliary", "infeasible"]
 
 
+HypotheticalResult = Literal["阳性", "阴性", "升高", "降低", "正常", "存在", "缺如", "不确定", "进展", "稳定"]
+
+
+def workup_name(item: str, *, is_pending: bool) -> str:
+    """将 T0 在途状态映射为统一的追踪动作。"""
+    return f"追踪已送检结果：{item}" if is_pending else item
+
+
 class PartitionedGapItem(BaseModel):
     """机制 C 诊断与安全解耦分桶后的单条缺口条目。"""
 
@@ -250,7 +310,8 @@ class PartitionedGapItem(BaseModel):
     )
     rationale: str = Field(description="以当前发现为起点，简述它使哪项判断存疑，再说明本项核查能回答什么。")
     finding: str | None = Field(default=None, description="诊断项目选取一个可单独报告的指标、征象或接触事实。组合检查取其中最有鉴别价值的一项，其他成分仍未知。")
-    result: Literal["阳性", "阴性", "升高", "降低", "正常", "存在", "缺如", "不确定", "进展", "稳定"] | None = Field(
+    cited_guidelines: list[GuidelineCitation] = Field(default_factory=list, description="直接支持该项检查指征的实际检索片段。")
+    result: HypotheticalResult | None = Field(
         default=None, description="仅针对所选单项，给出与现有观察相容且最不利的合理结果。"
     )
     feasibility: NonBlank = Field(description="这项检查何时可做？只写建议的时机和改变执行方式的具体条件。单纯问诊或查阅资料只写时机。只有病历有明确记录才可写成已安排或已送检。")
@@ -266,6 +327,8 @@ class PartitionedGapItem(BaseModel):
 
 
 class DiagnosticIndication(BaseModel):
+    result: HypotheticalResult | None = Field(default=None, description="缩小检查范围时，为具体观察对象重新给出最不利的合理结果。")
+    feasibility: NonBlank | None = Field(default=None, description="缩小检查范围时，同时说明该单项的可行性及时机。")
     gap_id: NonBlank
     reason: NonBlank = Field(description="已有哪一处具体线索或必备的诊断条件使这项核查不可省略。")
     item: NonBlank = Field(description="医生可以直接执行的最小核查项目，写简短名称。")
@@ -297,6 +360,8 @@ class HypothesisReview(BaseModel):
     discriminating_ids: list[NonBlank] = Field(description="上述依据中具有鉴别价值的编号。")
     opposing_ids: list[NonBlank] = Field(description="实际反驳这一方向的观察编号。")
     competing_ids: list[NonBlank] = Field(description="支持最有力的其他解释的客观观察编号。")
+    cited_guidelines: list[GuidelineCitation] = Field(default_factory=list, description="逐条核对适用范围后，列出直接支持本次判断的真实片段及依据。")
+    guideline_review: str = Field(default="", description="有既有依据或本次查证时，说明沿用、替换或舍弃的理由。")
     challenge: Literal["resolved", "unresolved", "refuted"] | None = Field(
         default=None, description="反证及竞争依据对主判断的实际影响。可由病程或并存过程解释、仍足以动摇判断、已推翻。存在反证或竞争依据时填写。"
     )
@@ -666,7 +731,9 @@ class SharedMDDState(BaseModel):
     current_round: int = Field(default=0, ge=0)
     active_specialties: list[Specialty] = Field(default_factory=list)
     has_hrct: bool = False
+    verified_imaging: dict[tuple[str, tuple[str, ...]], str] = Field(default_factory=dict, exclude=True)
     visual_review_scope: str | None = Field(default=None, exclude=True)
+    ct_availability: str | None = Field(default=None, exclude=True)
     ct_quant: CTQuantRecord | None = None
     initial_opinions: dict[Specialty, SpecialistOpinion] = Field(default_factory=dict)
     latest_opinions: dict[Specialty, SpecialistOpinion] = Field(default_factory=dict)

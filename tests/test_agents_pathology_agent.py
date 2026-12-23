@@ -152,6 +152,7 @@ def _opinion_payload(
                 "item": "抗酸染色及六胺银特殊染色回报结果",
                 "reason_needed": "协助排除特殊病原感染引起的机化或间质炎症反应。",
                 "is_pending": True,
+                "pending_fact_id": "H2",
             }
         ],
         "cross_specialty_queries": [
@@ -419,7 +420,7 @@ def test_max_steps_limit_raises_usage_limit_exceeded() -> None:
 def test_infer_population_group_and_forwards_pediatric_guard() -> None:
     assert infer_population_group("67 岁") == "adult"
     assert infer_population_group("18岁") == "adult"
-    assert infer_population_group(None) == "adult"
+    assert infer_population_group(None) is None
     assert infer_population_group("12岁") == "pediatric"
     assert infer_population_group("8个月") == "pediatric"
 
@@ -729,3 +730,32 @@ def test_pathology_rejects_fabricated_fact_id_and_mismatched_doc_name() -> None:
     assert fact_attempts == 2
     assert res_doc.opinion.cited_guidelines[0].chunk_id == "chk-path-01"
     assert res_fact.opinion.objective_findings[0].supporting_fact_ids == ["H1"]
+
+
+def test_pathology_requires_pending_source_even_for_free_text():
+    view = _sample_pathology_view()
+    view.pathology_facts = view.pathology_facts[:1]
+    count = 0
+
+    def respond(messages, info):
+        nonlocal count
+        count += 1
+        update = _opinion_payload(include_citation=False) if count == 1 else {}
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "responses": [{
+                "query_id": "Q1", "target_specialty": "pathology", "status": "not_recorded",
+                "answer": "已安排追加染色。" if count == 2 else "书面报告未载追加染色。",
+                "supporting_fact_ids": ["H1"],
+            }], "updated_opinion": update,
+        })])
+
+    result = run_pathology_recheck(
+        "03", view,
+        prior_opinion=SpecialistOpinion(case_id="03", specialty="pathology", clinical_summary="仅有书面报告。"),
+        queries=[TargetedQuery(query_id="Q1", target_specialty="pathology", question="报告是否记录追加染色？")],
+        model=FunctionModel(respond), config=LLMParams(max_steps=4, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert count == 3
+    assert result.result.responses[0].answer == "书面报告未载追加染色。"
+    assert not result.result.updated_opinion.evidence_gaps

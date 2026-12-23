@@ -350,3 +350,25 @@ def test_unrelated_api_error_does_not_replay():
     with pytest.raises(ModelAPIError, match="blocked"):
         run_agent_sync(Agent(FunctionModel(stream_function=stream_fn)), "go")
     assert calls == 1
+
+
+def test_resume_requires_identical_usage_limits(tmp_path) -> None:
+    from pydantic_ai import UsageLimits
+    from pydantic_ai.messages import ToolCallPart
+    from llm.checkpoint import checkpoint_calls
+
+    class Result(BaseModel):
+        value: int
+
+    calls = []
+
+    def respond(messages, info):
+        calls.append(1)
+        return ModelResponse(parts=[ToolCallPart("final_result", {"value": len(calls)})])
+
+    agent = Agent(model=FunctionModel(respond), output_type=Result)
+    for limit, expected in [(2, 1), (2, 1), (3, 2)]:
+        with checkpoint_calls(tmp_path):
+            result = run_agent_sync(agent, "go", usage_limits=UsageLimits(request_limit=limit))
+        assert result.output.value == expected
+    assert len(calls) == 2

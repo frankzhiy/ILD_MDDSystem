@@ -23,11 +23,10 @@ from mdd_orchestrator.chair import (
 )
 from schemas.mdd_state import ConflictRecord, MergedEvidenceSummary, SharedMDDState
 from schemas.specialist_opinion import DifferentialCandidate, ObjectiveFinding, SpecialistOpinion
+from tests.factories import make_guideline_result as _make_retrieval_result
 from tools.ragflow.retrieve import (
-    DocumentMeta,
     RetrievalFilter,
     RetrievalResult,
-    RetrievedChunk,
 )
 
 
@@ -39,36 +38,6 @@ class _StubRetriever:
     def retrieve(self, query: str, filt: RetrievalFilter | None = None) -> RetrievalResult:
         self.calls.append((query, filt))
         return self._result
-
-
-def _make_retrieval_result(chunk_id: str = "chk-chair-01") -> RetrievalResult:
-    meta = DocumentMeta(
-        document_id="doc-001",
-        document_name="001_ATS_ERS_ILD_2022.pdf",
-        doc_role="临床诊疗证据",
-        clinical_stages=("诊断与鉴别",),
-        disease_domains=("通用ILD",),
-        special_scenarios=("常规",),
-        population="成人",
-        region_scope="国际",
-        evidence_level="循证临床指南",
-        publication_year=2022,
-    )
-    chunk = RetrievedChunk(
-        chunk_id=chunk_id,
-        document_id="doc-001",
-        document_name="001_ATS_ERS_ILD_2022.pdf",
-        content="Multidisciplinary discussion improves diagnostic confidence in fibrotic ILD.",
-        similarity=0.88,
-        meta=meta,
-    )
-    return RetrievalResult(
-        query="MDD fibrotic ILD diagnostic criteria",
-        chunks=[chunk],
-        applied_stage="strict",
-        matched_document_count=1,
-        note=None,
-    )
 
 
 def _sample_state(*, has_hrct: bool = True, with_fact_ids: bool = False) -> SharedMDDState:
@@ -412,6 +381,7 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
 def test_baseline_gating_stage3_validates_treatment_guidance_citations(individualized: bool) -> None:
     state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
         update={
+            "source_facts": {"P1": "DLCO 明显减低"},
             "merged_evidence": MergedEvidenceSummary(
                 confirmed_key_findings=["典型 UIP 影像", "自身抗体阴性", "无活动性感染"]
             )
@@ -807,14 +777,15 @@ def test_arbitration_cannot_drop_replace_or_downgrade_conflict(
     change: dict | None,
     expect_retry: bool,
 ) -> None:
-    old = dict(conflict_id="stable", topic="病因", is_core=True, summary="意见未一致", resolved=False)
+    old = dict(conflict_id="stable", topic="病因", is_core=True, summary="意见未一致", resolved=False,
+               current_impact="直接影响首选判断。")
     state = _sample_state().model_copy(update={"conflicts": [ConflictRecord(**old)]})
     attempts = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
         attempts += 1
-        conflicts = [old | change] if change else []
+        conflicts = [old | change | {"current_impact": ""}] if change else []
         if attempts == 2:
             conflicts = [old]
         return ModelResponse(parts=[ToolCallPart("final_result", dict(conflicts=conflicts))])
@@ -1424,3 +1395,113 @@ def test_merge_inherits_all_components_of_the_radiology_mixed_pattern():
         config=LLMParams(max_retries=0, max_steps=2),
     ).merged
     assert result.pattern_components == ["UIP型", "BIP型"]
+
+
+@pytest.mark.parametrize("scenario", ["upgrade", "transfer", "merge", "repeated"])
+def test_arbitration_distinguishes_new_tasks_from_duplicate_calls(scenario):
+    from schemas.mdd_state import ArbitrationRoundRecord, QueryResponse, TargetedQuery
+
+    state = _sample_state()
+    query = TargetedQuery(query_id="old", target_specialty="radiology", question="有无小叶中心结节？")
+    old = QueryResponse(query_id="old", target_specialty="radiology", answer="既有观察无法确定。",
+                        status="limited_by_exam")
+    if scenario == "transfer":
+        old = old.model_copy(update={"status": "confirmed", "answer": "已证实小叶中心结节。",
+                                     "supporting_fact_ids": ["CT1"]})
+    if scenario != "merge":
+        state.current_round = 1
+        state.arbitration_rounds = [
+            ArbitrationRoundRecord(round_index=1, dispatched_queries=[query], responses=[old])
+        ]
+    current = query.model_copy(update={
+        "query_id": "new", "intent": "verify_conflict" if scenario == "upgrade" else "consult",
+        "reassess_by": ["pulmonology"],
+    })
+    requests = [current.model_dump()]
+    if scenario == "merge":
+        requests.append(dict(requests[0], query_id="alternative", reassess_by=["rheumatology"],
+                             intent="verify_conflict"))
+
+    def respond(messages, info):
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "dispatched_queries": requests, "conflicts": [
+                dict(conflict_id="C", is_core=False, topic="结节", summary="未核实", resolved=False)
+            ],
+        })])
+
+    res = run_chair_arbitration(state, age="65岁", model=FunctionModel(respond),
+                                config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()))
+    sent = res.plan.dispatched_queries
+    if scenario == "repeated":
+        assert not sent
+    elif scenario == "transfer":
+        assert len(sent) == 1 and sent[0].target_specialty == "pulmonology"
+        assert "CT1" in sent[0].objective_context and "已证实" in sent[0].objective_context
+    else:
+        assert len(sent) == 1 and sent[0].intent == "verify_conflict"
+        assert sent[0].reassess_by == (["pulmonology", "rheumatology"] if scenario == "merge" else ["pulmonology"])
+
+
+def test_pending_workup_is_tracked_once_by_baseline():
+    from schemas.mdd_state import GlobalEvidenceGap
+    state = _sample_state()
+    state.pending_facts = {"L1": "痰培养"}
+    state.merged_evidence = MergedEvidenceSummary(
+        pending_gaps=[GlobalEvidenceGap(item="痰培养", is_pending=True, reason_needed="已有送检记录")]
+    )
+
+    def respond(messages, info):
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(
+            final_stage=1, stage_rationale="等待结果", recommended_workups=[dict(
+                item="痰培养", priority="essential", purpose="查明病原", expected_impact="明确后续处理",
+                feasibility_note="核对已送检报告",
+            )],
+        ))])
+
+    result = run_baseline_gating(state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+                                 retriever=_StubRetriever(_make_retrieval_result()))
+    assert [w.item for w in result.decision.recommended_workups] == ["追踪已送检结果：痰培养"]
+
+
+@pytest.mark.parametrize("constraint", ["safety", "age", "population"])
+def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
+    from mdd_orchestrator.chair import GatingConstraints, synthesize_gating_decision
+    from schemas.mdd_state import DiagnosticConclusion
+    state = _sample_state(with_fact_ids=True)
+    state.base_anchors.age = {"safety": "65岁", "age": None, "population": "8岁"}[constraint]
+    state.source_facts = {"P1": "已记录的临床检查"}
+    state.merged_evidence = MergedEvidenceSummary(working_diagnosis=DiagnosticConclusion(
+        diagnosis="合成诊断", priority="primary", support_strength="strong", rationale="模拟依据",
+        supporting_fact_ids=["P1"], supporting_specialties=["pulmonology"],
+    ))
+    tx = _make_retrieval_result("tx")
+    tx.chunks[0].meta = tx.chunks[0].meta.model_copy(update={"clinical_stages": ("治疗与干预",), "population": "成人"})
+    constraints = GatingConstraints(locked_stage=3, locking_rationale="依据充分",
+                                    safety_handoff_gaps=["安全前提"] if constraint == "safety" else [])
+    calls = []
+
+    def respond(messages, info):
+        calls.append(1)
+        treatment = dict(
+            core_strategy="模拟处理", pre_treatment_safety="评估安全性",
+            supportive_and_comorbidity_care="支持措施", monitoring_and_followup="定期评估",
+        )
+        if len(calls) == 1:
+            treatment["medications"] = [dict(
+                drug="模拟药", scope="individualized", dose="模拟剂量", route="模拟途径", frequency="模拟频次",
+                duration="复评", adjustment="暂缓", rationale="模拟理由", chunk_id="tx",
+                safety_assessment="自称已核查", supporting_fact_ids=["P1"],
+            )]
+        else:
+            treatment["medications"] = []
+            treatment["withholding_reason"] = "安全依据不足，复核后再评估。"
+        return ModelResponse(parts=[ToolCallPart("final_result", {"treatment_guidance": treatment})])
+
+    result = synthesize_gating_decision(
+        state, model=FunctionModel(respond), config=LLMParams(max_steps=4),
+        prior_retrieval_traces=[tx], retriever=_StubRetriever(tx), gating_constraints=constraints,
+    )
+    assert len(calls) == 2
+    assert result.decision.final_stage == 3 and not result.decision.treatment_guidance.medications
+    if constraint == "safety":
+        assert "安全前提" in result.decision.treatment_guidance.pre_treatment_safety

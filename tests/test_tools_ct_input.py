@@ -275,6 +275,28 @@ def test_excludes_non_chest_and_derivative_while_protecting_mislabelled_chest(tm
     assert report.quant_series is not None and report.quant_series.parameters.number == "5"
 
 
+@pytest.mark.parametrize(("description", "position", "expected"), [
+    ("Lung-IN 1.00", "HFS", "吸气、仰卧"),
+    ("EXP_AXIAL", "FFP", "呼气、俯卧"),
+    ("EXP_PRONE", "HFS", "呼气、体位标注冲突"),
+    ("INSP EXP", "FFS", "仰卧"),
+    ("LUNG", "HFDL", "侧卧"),
+])
+def test_scan_position_and_phase_are_independent(tmp_path, description, position, expected):
+    for i in range(3):
+        path = tmp_path / f"{i}.dcm"
+        _write_synthetic_slice(
+            path, sop_uid=f"1.2.3.4.{i}", series_uid="1.2.3.4", series_number=4,
+            description=description, z_mm=i * 80.0,
+        )
+        ds = dcmread(path)
+        ds.PatientPosition = position
+        ds.save_as(path)
+    report = inspect_dicom_directory(tmp_path)
+    assert report.error is None
+    assert report.visual_series.parameters.acquisition == expected
+
+
 def test_phase_labels_and_cross_acquisition_physics_expiration(tmp_path: Path) -> None:
     # 标签识别：Lung-IN / Lung-EX（呼气相故意多一帧）
     dir_labeled = tmp_path / "labeled"
@@ -453,3 +475,53 @@ def test_multiple_studies_head_filtered_passes_but_two_chest_studies_error(tmp_p
         single_study_series(dir_two)
     rep_two = inspect_dicom_directory(dir_two)
     assert rep_two.error is not None and "请人工确认" in rep_two.error
+
+
+def test_switch_series_opens_only_requested_volume_and_keeps_observation_identity(tmp_path, monkeypatch):
+    from agents.radiology_agent.observations import observe
+    from tools.ct_reader.cache import CTObservationRecord
+    from tools.ct_metadata import format_observations
+
+    for n in (4, 5, 6):
+        for z in range(3):
+            _write_synthetic_slice(
+                tmp_path / f"{n}-{z}.dcm", sop_uid=f"1.2.3.{n}.{z}", series_uid=f"1.2.3.{n}",
+                series_number=n, z_mm=z * 80.0, description="EXP_AXIAL" if n == 6 else "CHEST",
+            )
+    events = []
+
+    class Reader:
+        def __init__(self, *, series_stack, **kwargs):
+            self.ref = series_stack.info.parameters.reference
+            events.append(("open", self.ref))
+
+        def ask(self, question):
+            answer = "No" if self.ref == first else "Both"
+            if question == "unclear":
+                answer = "I cannot answer this non-imaging request."
+            return CTObservationRecord(
+                obs_id="CT1", prompt=question, text=answer, kind="probe", cached=True, elapsed_s=0,
+            )
+
+        def close(self):
+            events.append(("close", self.ref))
+
+    monkeypatch.setattr("tools.ct_input.CTReadSession", Reader)
+    with open_ct_session(tmp_path) as session:
+        first, second = [s.reference for s in session.series_info.alternatives]
+        session.select_primary(first)
+        assert not events
+        history = [observe(session, [], "location?")]
+        history.append(observe(session, history, "location?", series_ref=second))
+        assert [r.text for r in history] == ["No", "Both"]
+        assert all(r.usable and r.cached for r in history)
+        assert [r.obs_id for r in history] == ["CT1", "CT2"]
+        assert observe(session, history, "location?", series_ref=first) == history[0]
+        assert events == [("open", first), ("close", first), ("open", second)]
+        history.append(observe(session, history, "extent?", series_ref=first))
+        block = format_observations(history)
+        assert all(s in block for s in [first, second, "location?", "extent?", "CT3"])
+        assert not observe(session, history, "unclear").usable
+        with pytest.raises(ValueError):
+            session.reader("unknown")
+    assert events[-3:] == [("close", second), ("open", first), ("close", first)]

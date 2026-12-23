@@ -21,6 +21,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.radiology_agent.agent import (
+    CTDetail,
     CTFinding,
     CTRegion,
     probe_question,
@@ -29,7 +30,9 @@ from agents.radiology_agent.agent import (
     _RADIOLOGY_ALLOWED_DOMAINS,
     run_radiology_review,
 )
+from agents.radiology_agent.observations import observe
 from agents.radiology_agent.reading_sheet import (
+    build_scan_info,
     format_reading_for_prompt,
     format_reading_markdown,
 )
@@ -45,8 +48,8 @@ from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import LLMParams, load_llm_config
 from llm.client import run_agent_sync
 from schemas.case_views import BaseAnchors, RadiologyView
-from tools.ct_input import DicomSeriesInfo, research_series, research_stack, scan_unique_series, select_visual_series
-from tools.ct_metadata import format_scan_metadata, format_scan_metadata_for_agent
+from tools.ct_input import CTStudySession, DicomSeriesInfo, research_series, scan_unique_series, select_visual_series
+from tools.ct_metadata import format_observations, format_scan_metadata, format_scan_metadata_for_agent
 from tools.ct_quant import (
     CTQuantRecord,
     format_quant_for_prompt,
@@ -76,6 +79,8 @@ _SUPPORT_LABELS = {
     "weak": "弱支持",
 }
 _FOLLOWUP_SYSTEM_PROMPT = """你正在协助临床医生现场审阅并讨论一名患者的胸部 CT 影像评估结果。
+
+先核对本次目录和实际观察。所需图像在目录中时可按代号调阅。确认缺失时说明本次未提供，继续回答其余能核查的内容。标注不明、疑似和已提供未阅要分别说明。
 
 工作原则：
 1. 必须全程使用清晰、专业的临床中文回答医生的提问，不得在回答正文夹杂大段英文观察原文。
@@ -112,7 +117,7 @@ class SuggestedFollowups(BaseModel):
 class DemoFollowupDeps(SpecialistRagDeps):
     """演示追问代理的依赖容器。"""
 
-    ct_session: CTReadSession | None = None
+    ct_session: CTStudySession | CTReadSession | None = None
     ct_trace: list[CTObservationRecord] = field(default_factory=list)
     quant_record: CTQuantRecord | None = None
     max_ct_probes_per_turn: int = 5
@@ -301,10 +306,14 @@ def _build_followup_agent(model: Model, *, retries: int) -> Agent[DemoFollowupDe
         retries=retries,
     )
 
-    @agent.tool
-    def inspect_ct(ctx: RunContext[DemoFollowupDeps], region: CTRegion, finding: CTFinding) -> str:
-        """选择解剖区域和一个客观征象进行复核。"""
-        clean_question = probe_question(region, finding)
+    @agent.tool(sequential=True)
+    def inspect_ct(
+        ctx: RunContext[DemoFollowupDeps], region: CTRegion, finding: CTFinding,
+        contrast_finding: CTFinding | None = None, detail: CTDetail | None = None,
+        series_ref: str | None = None,
+    ) -> str:
+        """选择本次目录中的序列、区域及客观征象。省略序列时查看主序列。"""
+        clean_question = probe_question(region, finding, contrast_finding, detail)
         if ctx.deps.turn_ct_probe_count >= ctx.deps.max_ct_probes_per_turn:
             raise ModelRetry(
                 f"已达到本轮现场追问三维复核上限（{ctx.deps.max_ct_probes_per_turn} 次），"
@@ -312,10 +321,11 @@ def _build_followup_agent(model: Model, *, retries: int) -> Agent[DemoFollowupDe
             )
         assert ctx.deps.ct_session is not None
         print("  [复核 3D CT] 正在复核三维影像细节……", flush=True)
-        record = ctx.deps.ct_session.ask(clean_question)
+        record = observe(ctx.deps.ct_session, ctx.deps.ct_trace, clean_question, series_ref=series_ref)
         ctx.deps.turn_ct_probe_count += 1
-        ctx.deps.ct_trace.append(record)
-        return f"[{record.obs_id}]\n{record.text}"
+        if all(existing.obs_id != record.obs_id for existing in ctx.deps.ct_trace):
+            ctx.deps.ct_trace.append(record)
+        return format_observations([record])
 
     @agent.tool
     def search_guidelines(
@@ -363,7 +373,7 @@ def _generate_suggested_followups(
         else "无完整结构化阅片记录"
     )
     prompt = (
-        f"序列参数：\n{format_scan_metadata_for_agent(result.series, result.ct_quant)}\n\n"
+        f"序列参数：\n{format_scan_metadata_for_agent(result.series, result.ct_quant, result.ct_trace)}\n\n"
         f"三维 CT 定量测量清单（已测出项请勿再作为疑点推荐）：\n{quant_block}\n\n"
         f"影像科完整结构化阅片记录（已明确有/无项勿重复空泛追问，可聚焦未提及或待细化征象）：\n{reading_block}\n\n"
         f"影像科初评结构化结论：\n{result.opinion.model_dump_json(indent=2)}\n\n"
@@ -475,9 +485,9 @@ def main() -> None:
     selected_stack = select_visual_series(study.series)
     selected_quant_stack = select_quant_series(study.series)
     if selected_stack.paths == selected_quant_stack.paths:
-        print(f"\n已自动优选序列（视觉与定量共用）：{_format_series_line(selected_stack.info)}")
+        print(f"\n视觉推荐序列（与定量相同）：{_format_series_line(selected_stack.info)}")
     else:
-        print(f"\n已自动优选视觉序列：{_format_series_line(selected_stack.info)}")
+        print(f"\n视觉推荐序列：{_format_series_line(selected_stack.info)}")
         print(f"已自动优选定量序列：{_format_series_line(selected_quant_stack.info)}")
 
     anchors = _prompt_optional_anchors()
@@ -514,8 +524,8 @@ def main() -> None:
         print(f"  [Q1] {'已复用缓存' if quant_record.cached else '已重新计算'}", flush=True)
 
         with (
-            CTReadSession(
-                series_stack=research_stack(selected_stack),
+            CTStudySession(
+                study.series,
                 config=ct_cfg,
                 use_cache=True,
             ) as ct_session,
@@ -538,7 +548,7 @@ def main() -> None:
                 probes = result.ct_trace[1:]
                 cached_probes = sum(1 for rec in probes if rec.cached)
                 print(
-                    f"  [CT2-CT{len(result.ct_trace)}] Pass 1 多维度预读 {len(probes)} 项（复用缓存 {cached_probes} 项）",
+                    f"  [CT2-CT{len(result.ct_trace)}] Pass 1 定向观察 {len(probes)} 项（复用缓存 {cached_probes} 项）",
                     flush=True,
                 )
 
@@ -606,9 +616,7 @@ def main() -> None:
                 if contains_identity(question):
                     print("问题包含影像登记标识，请去除后重新提问。")
                     continue
-                obs_block = "\n\n".join(
-                    f"[{obs.obs_id}]\n{obs.text}" for obs in deps.ct_trace
-                )
+                obs_block = format_observations(deps.ct_trace)
                 quant_block = (
                     format_quant_for_prompt(deps.quant_record)
                     if deps.quant_record is not None
@@ -628,7 +636,7 @@ def main() -> None:
                 )
                 followup_prompt = (
                     f"患者基础信息：{anchors.model_dump_json()}\n"
-                    f"序列参数：\n{format_scan_metadata_for_agent(result.series, result.ct_quant)}\n\n"
+                    f"序列参数：\n{format_scan_metadata_for_agent(result.series, result.ct_quant, result.ct_trace)}\n\n"
                     f"三维 CT 定量测量清单：\n{quant_block}\n\n"
                     f"影像科完整 HRCT 结构化阅片记录：\n{reading_block}\n\n"
                     f"影像科初评结构化结论：\n{result.opinion.model_dump_json(indent=2)}\n\n"
@@ -650,8 +658,14 @@ def main() -> None:
                 answer = response.output.strip()
                 qa_turns.append((question, answer))
                 all_retrieval_trace.extend(deps.retrieval_trace[trace_start:])
+                reading = result.reading_record
+                if reading is not None:
+                    reading = reading.model_copy(update={
+                        "scan_info": build_scan_info(case_id, view, result.series, deps.ct_trace),
+                    })
                 result = result.model_copy(
                     update={
+                        "reading_record": reading,
                         "ct_trace": list(deps.ct_trace),
                         "retrieval_trace": list(all_retrieval_trace),
                     }

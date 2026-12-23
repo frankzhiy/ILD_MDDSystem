@@ -23,6 +23,7 @@ from schemas.specialist_opinion import (
     ObjectiveFinding,
     SpecialistOpinion,
 )
+from tests.factories import make_guideline_result
 from tools.ragflow.retrieve import RetrievalFilter, RetrievalResult
 
 
@@ -139,9 +140,17 @@ def test_determine_locked_stage_rules() -> None:
 
 def _run(
     state, buckets, *, changes=lambda items: False, mismatch=False, missing_once=False, challenge=None, pattern_review=None,
-    resolutions=(), conflict_check=None, indications=None,
+    resolutions=(), conflict_check=None, indications=None, verify_guideline=False,
 ):
     partition_calls = 0
+    prior = make_guideline_result("old")
+    new = make_guideline_result("new")
+
+    class ReviewRetriever:
+        def retrieve(self, query, filt):
+            assert not filt.allow_treatment_stages and filt.population_group == "adult"
+            assert len(filt.allowed_domains) == 11
+            return new
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal partition_calls
@@ -155,6 +164,11 @@ def _run(
             )
         )
         if "items" in props:
+            if verify_guideline and "new" not in str([p.content for m in messages for p in m.parts if p.part_kind == "tool-return"]):
+                assert payload["guidelines"] == {"old": prior.chunks[0].content}
+                return ModelResponse(parts=[ToolCallPart("search_guidelines", {
+                    "query": "跨学科诊断依据", "disease_domains": ["通用ILD"],
+                })])
             partition_calls += 1
             items = []
             for key, entry in payload["raw_gaps"].items():
@@ -190,6 +204,11 @@ def _run(
                 else None,
                 "items": items[1:] if missing_once and partition_calls == 1 else items,
             }
+            if verify_guideline:
+                out["review"]["diagnosis"] = "抗合成酶综合征相关ILD"
+                out["review"]["guideline_review"] = "重新核对诊断适用范围，原文仅用于检查指征。"
+                out["review"]["cited_guidelines"] = [dict(chunk_id="new", key_point="诊断依据")]
+                out["items"][0]["cited_guidelines"] = [dict(chunk_id="old", key_point="核查指征")]
         elif "indications" in props:
             assert set(payload) == {"base_anchors", "observations", "has_hrct", "candidates"}
             assert all(set(c) == {"item", "finding"} for c in payload["candidates"].values())
@@ -212,6 +231,7 @@ def _run(
                 else None,
                 "primary_etiology": "其他病因" if mismatch else "抗合成酶综合征相关ILD",
                 "anchor_stable": not changes({o["finding"] for o in extra}),
+                **({"support_ids": ["P1"]} if verify_guideline and not extra else {}),
             }
         elif "candidate_1" in props:
             out = dict.fromkeys(props, False)
@@ -228,7 +248,10 @@ def _run(
         elif "conflict_gap_ids" in props:
             options = payload["gating_constraints"]["conflict_options"]
             assert set(options) == set(props["conflict_gap_ids"]["items"]["enum"])
-            out = {"conflict_gap_ids": [conflict_check] if conflict_check else []}
+            out = {
+                "conflict_gap_ids": [conflict_check] if conflict_check else [],
+                "selection_reason": "调阅原报告可核实转述。" if conflict_check else "候选不能直接核实当前分歧。",
+            }
         elif "basic_gap_ids" in props:
             options = payload["gating_constraints"]["basic_options"]
             out = {"basic_gap_ids": list(options)[:1]}
@@ -238,11 +261,12 @@ def _run(
         return ModelResponse(parts=[ToolCallPart("final_result", out)])
 
     result = run_mechanism_c_gating(
-        state,
+        state, age="65岁" if verify_guideline else None,
         model=FunctionModel(respond),
         independent_model=FunctionModel(respond),
         config=LLMParams(max_steps=5),
-        retriever=_StubRetriever(),
+        retriever=ReviewRetriever() if verify_guideline else _StubRetriever(),
+        prior_retrieval_traces=[prior] if verify_guideline else [],
     )
     assert partition_calls == (2 if missing_once else 1)
     return result
@@ -606,8 +630,10 @@ def test_core_dispute_preserves_direct_review_separately_from_flipping_tests():
     result = _run(
         state, dict.fromkeys(["调阅原报告", "独立检查", "无关检查"], "diagnostic"),
         changes=lambda items: "独立检查" in items, conflict_check="G1",
+        indications=[dict(gap_id="G2", item="独立检查", finding="独立检查", reason="有独立线索")],
     )
     assert result.audit.locked_stage == 2
+    assert "调阅原报告可核实转述" in result.decision.stage_rationale
     assert result.audit.minimal_flipping_set == ["独立检查"]
     assert [(w.item, w.priority) for w in result.decision.recommended_workups] == [
         ("独立检查", "essential"), ("调阅原报告", "targeted"),
@@ -616,18 +642,19 @@ def test_core_dispute_preserves_direct_review_separately_from_flipping_tests():
 
 def test_indications_select_one_observation_without_losing_urgent_or_pending_status():
     state = _make_state_with_gaps(
-        true_gaps=["无临床线索的筛查", "急症排查"], pending_gaps=["组合检查"]
+        true_gaps=["无临床线索的筛查", "急症排查"], pending_gaps=["组合检查（定向检测含单项指标、其他项目）"]
     )
     result = _run(
-        state, {name: "diagnostic" for name in ("无临床线索的筛查", "急症排查", "组合检查")},
-        indications=[dict(gap_id="G3", reason="已有临床疑点", item="定向检测", finding="单项指标")],
+        state, {name: "diagnostic" for name in ("无临床线索的筛查", "急症排查", "组合检查（定向检测含单项指标、其他项目）")},
+        indications=[dict(gap_id="G3", reason="已有临床疑点", item="定向检测", finding="单项指标", result="升高", feasibility="核对单项报告")],
         changes=lambda items: items == {"单项指标"},
     )
     audit = result.audit
     assert [p.gap_id for p in audit.diagnostic_probes] == ["G3"]
-    assert audit.diagnostic_probes[0].worst_case_hypothesis == "单项指标：阳性"
+    assert audit.diagnostic_probes[0].worst_case_hypothesis == "单项指标：升高"
     assert audit.minimal_flipping_set == ["定向检测"]
-    assert audit.partitioned_gaps[2].source_items == ["组合检查"]
+    assert result.decision.recommended_workups[-1].feasibility_note == "核对单项报告"
+    assert audit.partitioned_gaps[2].source_items == ["组合检查（定向检测含单项指标、其他项目）"]
     assert [w.item for w in result.decision.recommended_workups] == ["急症排查", "追踪已送检结果：定向检测"]
 
 
@@ -644,8 +671,46 @@ def test_undetermined_etiology_limits_basic_choices_without_simulating_results()
     state.merged_evidence.working_diagnosis = None
     result = _run(
         state, {"组合项目": "diagnostic", "常规筛查": "diagnostic"},
-        indications=[dict(gap_id="G1", item="关键病史", finding="接触情况", reason="已有相关记录")],
+        indications=[dict(gap_id="G1", item="关键病史", finding="接触情况", result="存在", feasibility="本次询问", reason="已有相关记录")],
     )
     assert result.decision.final_stage == 1
     assert [w.item for w in result.decision.recommended_workups] == ["关键病史"]
     assert not result.audit.diagnostic_probes
+
+
+def test_chair_rechecks_cross_domain_guidelines_before_locking_and_rebinds_citations():
+    from schemas.specialist_opinion import GuidelineCitation
+
+    state = _make_state_with_gaps(true_gaps=["复核原记录"])
+    initial = state.merged_evidence.working_diagnosis
+    initial.diagnosis = "团队原候选"
+    initial.cited_guidelines = [GuidelineCitation(chunk_id="old", key_point="原有依据")]
+    result = _run(state, {"复核原记录": "diagnostic"}, changes=bool, verify_guideline=True)
+    assert result.decision.conclusions[0].diagnosis != initial.diagnosis
+    assert [c.chunk_id for c in result.decision.conclusions[0].cited_guidelines] == ["new"]
+    assert result.decision.recommended_workups[0].cited_guidelines[0].chunk_id == "old"
+    assert result.decision.recommended_workups[0].cited_guidelines[0].document_name
+    assert result.audit.review.guideline_review
+    assert len(result.retrieval_trace) == 1
+
+
+def test_pending_result_cannot_be_transferred_to_another_exam():
+    from mdd_orchestrator.mechanism_c import _review_indications
+    from schemas.mdd_state import PartitionedGapItem
+    candidate = PartitionedGapItem(
+        source_items=["病原学培养"], item="病原学培养", finding="培养结果", result="阳性",
+        feasibility="待回报", rationale="判断病因", bucket="diagnostic", gap_id="G1", is_pending=True,
+    )
+    calls = []
+
+    def respond(messages, info):
+        calls.append(1)
+        item = "自身抗体检测" if len(calls) == 1 else "病原学培养"
+        finding = "其他抗体" if len(calls) == 2 else item
+        return ModelResponse(parts=[ToolCallPart("final_result", {"indications": [
+            dict(gap_id="G1", item=item, finding=finding, reason="判断病因", result="阳性", feasibility="核查报告")
+        ]})])
+
+    decision = _review_indications({}, [candidate], model=FunctionModel(respond),
+                                   config=LLMParams(max_steps=4), on_progress=None)
+    assert len(calls) == 3 and decision[0].item == "病原学培养"

@@ -132,6 +132,22 @@ def test_anchor_free_snapshot_excludes_primary_diagnosis_labels() -> None:
     assert "双下肺网状影" in dumped
     assert "differential_diagnoses" not in dumped
 
+    from types import SimpleNamespace
+    from schemas.radiology_reading import ObservationClarification
+
+    state.ablation_mode = "A+C"
+    finding = state.latest_opinions["radiology"].objective_findings[0]
+    finding.finding += "，推断为未经验证的病因"
+    reading = SimpleNamespace(clarifications=[
+        ObservationClarification(finding_number="1", observed="双下肺网状影", unspecified="病因")
+    ])
+    state.verified_imaging = boundary_probe.verified_imaging(state, reading)
+    before = build_anchor_free_evidence_snapshot(state, boundary_probe.observation_index(state))
+    assert list(before["observations"].values()) == ["双下肺网状影"]
+    assert state.falsification_result is None
+    finding.finding = "重新阅片的独立所见"
+    assert "重新阅片的独立所见" in str(boundary_probe.observation_index(state))
+
 
 def test_run_boundary_probes_batch_captures_llm_usage() -> None:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

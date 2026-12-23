@@ -101,6 +101,7 @@ _MISSING_FIELD_LABELS: dict[str, str] = {
     "lab.ena": "ENA抗体谱（lab.ena）",
     "lab.anca": "ANCA抗体（lab.anca）",
     "lab.myositis": "肌炎抗体谱（lab.myositis）",
+    "biopsy.biopsy_result": "未提供可用的组织活检报告（biopsy.biopsy_result）",
     "biopsy.biopsy_done": "组织活检执行状态（biopsy.biopsy_done）",
 }
 
@@ -125,6 +126,11 @@ _BOOLEAN_FIELDS = {
 }
 
 
+_PENDING_RESULT = re.compile(
+    r"(?:待回报|待报告|待出|未回报|未出(?:具)?|待查结果|待回|回报中|处理中|pending|已送检)(?:结果|报告)?$", re.I,
+)
+
+
 def _text_polarity(text: str) -> Polarity:
     # 只识别整个字段明确表达的结果；混合描述保留原文。
     value = text.strip(" 。.，,；;").lower()
@@ -132,7 +138,10 @@ def _text_polarity(text: str) -> Polarity:
         return "negative"
     if value in {"阳性", "检出", "positive", "(+)", "+"}:
         return "positive"
-    if re.fullmatch(r"(?:已送检[，,、 ]*)?(?:活检|组织活检|病理|病原学)?(?:报告|结果)?(?:待回报|待报告|待出|未回报|未出|待查结果|待回|尚未回报|回报中|处理中|pending|已送检)", value):
+    clauses = [part.strip() for part in re.split(r"[，,；;。\n]", value) if part.strip()]
+    if clauses and all(_PENDING_RESULT.search(part) and not re.search(
+        r"是否|计划|建议|阳性|阴性|未检出|若|如已", part,
+    ) for part in clauses):
         return "pending"
     return "neutral"
 
@@ -228,10 +237,12 @@ class _FactBuilder:
     def add(
         self, prefix: str, content: str, polarity: Polarity, source_field: str,
         measurement: Measurement | None = None,
+        *, destination: list[ClinicalFact] | None = None,
     ) -> None:
         idx = self._counters.get(prefix, 0) + 1
         self._counters[prefix] = idx
-        self.facts.append(
+        target = self.facts if destination is None else destination
+        target.append(
             ClinicalFact(
                 fact_id=f"{prefix}{idx}",
                 content=content,
@@ -254,7 +265,9 @@ def _parse_demographics(data: dict[str, Any], units: dict[str, Any]) -> BaseAnch
     age: str | None = None
     if raw_age is not None and not isinstance(raw_age, bool) and str(raw_age).strip():
         age_unit = _format_unit(units, "demographics.age") or "岁"
-        age = _format_number(raw_age, age_unit)
+        age = str(raw_age).strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", age):
+            age = _format_number(raw_age, age_unit)
     return BaseAnchors(age=age, sex=sex)
 
 
@@ -637,30 +650,64 @@ def _parse_labs(
             builder.add("R", f"其他风湿免疫指标：{rheum_other}", _text_polarity(rheum_other), "lab.rheum_other")
 
 
-def _parse_pathology(
-    data: dict[str, Any],
-    inactive: set[str],
-) -> list[ClinicalFact]:
-    biopsy = data.get("biopsy") or {}
-    if not isinstance(biopsy, dict):
-        return []
-    if _is_inactive(inactive, "biopsy.biopsy_done"):
-        return []
+_THORACIC_SITE = re.compile(
+    r"肺(?:组织|泡|间质|实质|活检|叶|段|穿刺|切除)|[左右]肺|纵隔|经支气管|"
+    r"(?<![a-z])(?:TBLC|TBLB|EBUS|SLB|lung|mediastin[a-z]*)(?![a-z])", re.I,
+)
+_NO_REPORT = re.compile(
+    r"(?:未做|未查|未送检|未行活检|无报告|不详|未提供|未知|无结果|未取材|暂未行|暂缺|未获取|"
+    r"未收到|待定|未取得)(?:病理)?(?:结果|报告)?$"
+)
+_SAMPLE_ONLY = re.compile(
+    r"(?:活检|穿刺|取材|已送检|已回报|已完成|已做|已行|肺组织|[左右]肺(?:[上中下]叶)?|"
+    r"纵隔(?:淋巴结)?|TBLC|TBLB|EBUS|SLB)[:：]?$", re.I,
+)
+
+
+def _parse_pathology(builder: _FactBuilder, data: dict[str, Any]) -> list[ClinicalFact]:
+    """标记送检状态与已回报正文。体现在两个去向的事实共享同一编号空间。"""
+    biopsy = data.get("biopsy", {})
+    if biopsy.get("biopsy_done") is False:
+        builder.add("B", "记录未行组织活检", "negative", "biopsy.biopsy_done")
     if biopsy.get("biopsy_done") is not True:
         return []
-    if _is_inactive(inactive, "biopsy.biopsy_result"):
-        return []
     result = _nonempty_str(biopsy.get("biopsy_result"))
-    if not result or result.strip("。 .") in {"无", "未做", "未查", "未送检", "未行活检", "无报告", "不详", "未提供", "未知", "-", "无结果"}:
+    if not result:
         return []
-    return [
-        ClinicalFact(
-            fact_id="B1",
-            content=f"组织活检病理结果：{result}",
-            polarity=_text_polarity(result),
-            source_field="biopsy.biopsy_result",
+    path = "biopsy.biopsy_result"
+    # 只拆出括号里的状态，保留部位和所见本身的括注。
+    def split_status(match: re.Match[str]) -> str:
+        note = match[1].strip()
+        if _text_polarity(note) == "pending" or _NO_REPORT.search(note):
+            return f"，{note}，"
+        return match[0]
+
+    text = re.sub(r"[（(]([^（）()]+)[）)]", split_status, result)
+    parts = [part.strip() for part in re.split(r"[，,；;。\n]+", text) if part.strip()]
+    waiting = [part for part in parts if _text_polarity(part) == "pending"]
+    body = [part for part in parts if part not in waiting and not _NO_REPORT.search(part)
+            and part not in {"无", "-", "已回报", "已取材"}]
+    # 仅写部位、操作或送检过程，不构成可独立阅片的报告。
+    if all(_SAMPLE_ONLY.search(part) for part in body):
+        body = []
+    reports = []
+    if body:
+        # 取材部位可能仅出现在紧邻正文的送检说明里，不能因此把报告投向临床初评。
+        for part in parts[:parts.index(body[0])]:
+            if part in waiting and part.endswith("已送检") and _THORACIC_SITE.search(part):
+                waiting.remove(part)
+                body.insert(0, part.removesuffix("已送检"))
+        text = "，".join(body)
+        builder.add(
+            "B", f"组织活检病理结果：{text}", _text_polarity(text), path,
+            destination=reports if _THORACIC_SITE.search(text) else None,
         )
-    ]
+    # 单独的“已送检”可以描述已回报正文的取材经过。具名追加项目仍须追踪。
+    pending = [x for x in waiting if not body or x != "已送检"]
+    if pending:
+        details = "，".join(pending) if body else result
+        builder.add("B", f"组织活检待回报：{details}", "pending", path)
+    return reports
 
 
 def parse_ild_record(case_input: CaseInput) -> StructuredCaseRecord:
@@ -712,22 +759,24 @@ def parse_ild_record(case_input: CaseInput) -> StructuredCaseRecord:
     _parse_lung_function(builder, data, units, inactive)
     _parse_echo(builder, data, inactive)
     _parse_labs(builder, data, units, inactive)
-    pathology_facts = _parse_pathology(data, inactive)
-    if pathology_facts and pathology_facts[0].polarity == "pending":
-        builder.add("B", "组织活检结果待回报", "pending", "biopsy.biopsy_result")
-        pathology_facts = []
-    elif pathology_facts:
-        # 原始表单只有活检自由文本。仅肺或纵隔取材进入独立病理阅片。
-        biopsy = pathology_facts[0]
-        if not re.search(
-            r"肺(?:组织|泡|间质|实质|活检|叶|段|穿刺|切除)|[左右]肺|纵隔|经支气管|"
-            r"\b(?:TBLC|TBLB|EBUS|SLB|lung|mediastin\w*)\b",
-            biopsy.content, re.IGNORECASE,
-        ):
-            builder.facts.append(biopsy)
-            pathology_facts = []
-    pending_paths = {f.source_field for f in builder.facts if f.polarity == "pending"}
-    missing_list = [x for x in missing_list if x not in pending_paths]
+    pathology_facts = _parse_pathology(builder, data)
+    # 只核销已经进入视图的来源。组合肺功能仍按具体指标核对。
+    present = {f.source_field for f in (*builder.facts, *pathology_facts)}
+    for key in _LUNG_FUNCTION_MISSING_SUBKEYS:
+        value = data.get("lung_function", {}).get(key)
+        if _format_measurement(value, ""):
+            present.add(f"lung_function.{key}")
+    if base_anchors.age:
+        present.add("demographics.age")
+    if base_anchors.sex:
+        present.add("demographics.sex")
+    biopsy_done = data.get("biopsy", {}).get("biopsy_done")
+    if biopsy_done is True:
+        present.add("biopsy.biopsy_done")
+        missing_list = [*missing_list, "biopsy.biopsy_result"]
+    elif biopsy_done is False:
+        missing_list = [x for x in missing_list if x != "biopsy.biopsy_result"]
+    missing_list = [x for x in missing_list if x not in present]
     missing_fields = _format_missing_fields(missing_list, inactive)
 
     record = StructuredCaseRecord(

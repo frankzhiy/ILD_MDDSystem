@@ -26,6 +26,7 @@ from agents.rheumatology_agent import run_rheumatology_recheck, run_rheumatology
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRecheckRunResult,
+    infer_population_group,
     managed_specialist_model,
 )
 from configs.ct_quant_config import CTQuantConfig, load_ct_quant_config
@@ -34,8 +35,10 @@ from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_p
 from configs.ragflow_config import load_ragflow_params
 from intake.run import run_intake
 from llm.client import capture_llm_usage
+from mdd_orchestrator.boundary_probe import verified_imaging
 from mdd_orchestrator.boundary_probe import build_anchor_free_evidence_snapshot, observation_index, run_boundary_probe
 from mdd_orchestrator.chair import (
+    reassessment_queries,
     run_baseline_gating,
     run_chair_arbitration,
     run_evidence_merge,
@@ -62,8 +65,8 @@ from schemas.mdd_state import (
 )
 from schemas.radiology_reading import HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
-from tools.ct_input import open_ct_session
-from tools.ct_metadata import visual_review_scope
+from tools.ct_input import CTStudySession, open_ct_session
+from tools.ct_metadata import describe_ct_views, visual_review_scope
 from tools.ct_quant import CTQuantRecord, run_ct_quant
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
@@ -111,8 +114,16 @@ class PairedRun(ExitStack):
     def __init__(self, pair_id: str):
         super().__init__()
         self.pair_id = pair_id
-        self.ct_session: CTReadSession | None = None
+        self._inputs: tuple[Any, ...] | None = None
+        self.ct_session: CTReadSession | CTStudySession | None = None
         self.branches: dict[str, tuple[_GraphState, list[LLMCallMetrics]]] = {}
+
+    def check_inputs(self, *inputs: Any) -> None:
+        """同一配对只允许改变消融模式，失败后也不能换病例沿用已打开的影像。"""
+        if self._inputs is None:
+            self._inputs = deepcopy(inputs)
+        elif inputs != self._inputs:
+            raise ValueError("同一配对必须使用一致的病例、模型配置和预算")
 
     def run_id(self, mode: AblationMode) -> str:
         return uuid5(UUID(self.pair_id), mode).hex[:12]
@@ -159,7 +170,7 @@ def _collect_tool_metadata(
     has_hrct: bool,
     ct_config: CTReaderConfig | None,
     ct_session: CTReaderSession | None,
-    owned_ct_session: CTReadSession | None,
+    owned_ct_session: CTReadSession | CTStudySession | None,
     ct_quant_config: CTQuantConfig | None,
 ) -> dict[str, dict[str, Any]]:
     metadata: dict[str, dict[str, Any]] = {}
@@ -171,7 +182,7 @@ def _collect_tool_metadata(
     if has_hrct:
         if ct_config is not None:
             metadata["ct_reader"] = ct_config.safe_metadata()
-        elif isinstance(ct_session, CTReadSession):
+        elif isinstance(ct_session, (CTReadSession, CTStudySession)):
             metadata["ct_reader"] = ct_session.config.safe_metadata()
         elif owned_ct_session is not None:
             metadata["ct_reader"] = owned_ct_session.config.safe_metadata()
@@ -330,6 +341,7 @@ def run_mdd_workflow(
     case_views: CaseViews | None = None,
     ablation_mode: AblationMode = "A",
     paired: PairedRun | None = None,
+    run_uuid: UUID | None = None,
     max_rounds: int = 2,
     max_ct_probes: int | None = None,
     output_dir: Path | None = None,
@@ -362,6 +374,12 @@ def run_mdd_workflow(
         role_models=models_map,
         role_configs=configs_map,
     )
+
+    if paired:
+        paired.check_inputs(
+            case_input, case_views, max_rounds, max_ct_probes, ct_config, ct_quant_config,
+            ct_quant_record, id(ct_session), {r: llm_metadata[r] for r in _ALL_ROLES},
+        )
 
     run_start = time.perf_counter()
     rag_cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
@@ -457,25 +475,21 @@ def run_mdd_workflow(
                 f"[specialist_review] 各参会专科并行初评中（{', '.join(shared.active_specialties)}）……",
             )
 
+            # 在其他专科发起请求前检查影像输入并完成必需的定量。
+            active_ct = _ensure_ct_session(views)
+            active_quant = ct_quant_record
+            dicom_path = views.radiology_view.hrct_dicom_path
+            if active_quant is None and ct_session is None and dicom_path and dicom_path.strip():
+                _notify(on_progress, "正在进行 3D CT 定量分割与几何测量（Q1）……")
+                active_quant = run_ct_quant(dicom_path, config=ct_quant_config)
+
             # 并发启动前在主线程预热 RAGFlow 目录，避免多线程重复请求 catalog
-            if isinstance(active_retriever, RagFlowRetriever):
+            if isinstance(active_retriever, RagFlowRetriever) and infer_population_group(
+                shared.base_anchors.age
+            ) is not None:
                 active_retriever.load_catalog()
 
             def _run_radiology_initial() -> Any:
-                active_quant = ct_quant_record
-                dicom_path = views.radiology_view.hrct_dicom_path
-                if (
-                    active_quant is None
-                    and ct_session is None
-                    and dicom_path is not None
-                    and dicom_path.strip()
-                ):
-                    _notify(on_progress, "正在进行 3D CT 定量分割与几何测量（Q1）……")
-                    active_quant = run_ct_quant(
-                        dicom_path,
-                        config=ct_quant_config,
-                    )
-                active_ct = _ensure_ct_session(views)
                 return run_radiology_review(
                     views.case_id,
                     views.radiology_view,
@@ -484,6 +498,7 @@ def run_mdd_workflow(
                     retriever=active_retriever,
                     ct_session=active_ct,
                     quant_record=active_quant,
+                    max_ct_probes=max_ct_probes,
                     on_progress=on_progress,
                 )
 
@@ -544,7 +559,8 @@ def run_mdd_workflow(
             updated_shared = shared.model_copy(
                 update={
                     "ct_quant": ct_quant,
-                    "visual_review_scope": visual_review_scope(ct_series) if ct_series else None,
+                    "visual_review_scope": visual_review_scope(ct_series, raw_ct_obs) if ct_series else None,
+                    "ct_availability": describe_ct_views(ct_series, raw_ct_obs),
                     "initial_opinions": initial_opinions,
                     "latest_opinions": dict(initial_opinions),
                 }
@@ -620,46 +636,66 @@ def run_mdd_workflow(
             active_ct = _ensure_ct_session(views) if "radiology" in grouped else None
             prior_ct_snapshot = list(raw_ct_obs)
 
-            with ThreadPoolExecutor(max_workers=len(grouped)) as pool:
-                recheck_futures = {
-                    spec: pool.submit(
-                        copy_context().run,
-                        _run_recheck_for_specialty,
-                        spec,
-                        case_views=views,
-                        prior_opinion=latest_opinions[spec],
-                        prior_radiology_reading=(
-                            radiology_reading_latest if spec == "radiology" else None
-                        ),
-                        prior_ct_trace=prior_ct_snapshot,
-                        prior_retrieval_trace=retrieval_traces.get(spec, ()),
-                        queries=spec_queries,
-                        ct_series=ct_series,
-                        ct_quant=ct_quant,
-                        ct_session=active_ct,
-                        retriever=active_retriever,
-                        max_ct_probes=max_ct_probes,
-                        role_models=models_map,
-                        role_configs=configs_map,
-                        on_progress=on_progress,
-                    )
-                    for spec, spec_queries in grouped.items()
-                }
-                for spec, fut in recheck_futures.items():
-                    rec_res = fut.result()
-                    latest_opinions[spec] = rec_res.result.updated_opinion
-                    responses_out.extend(rec_res.result.responses)
-                    retrieval_traces.setdefault(spec, []).extend(rec_res.retrieval_trace)
-                    recheck_calls[spec] = recheck_calls.get(spec, 0) + 1
-                    if spec == "radiology":
-                        radiology_rechecked = True
-                        radiology_recheck_queries.extend(grouped[spec])
-                        radiology_recheck_responses.extend(rec_res.result.responses)
-                        new_ct_records = getattr(rec_res, "ct_trace", [])
-                        raw_ct_obs.extend(new_ct_records)
-                        pass2_probes += sum(
-                            1 for rec in new_ct_records if rec.kind == "probe"
+            def run_batch(batch: dict[Specialty, list[TargetedQuery]]) -> None:
+                nonlocal pass2_probes, radiology_rechecked
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    recheck_futures = {
+                        spec: pool.submit(
+                            copy_context().run,
+                            _run_recheck_for_specialty,
+                            spec,
+                            case_views=views,
+                            prior_opinion=latest_opinions[spec],
+                            prior_radiology_reading=(
+                                radiology_reading_latest if spec == "radiology" else None
+                            ),
+                            prior_ct_trace=prior_ct_snapshot,
+                            prior_retrieval_trace=retrieval_traces.get(spec, ()),
+                            queries=spec_queries,
+                            ct_series=ct_series,
+                            ct_quant=ct_quant,
+                            ct_session=active_ct,
+                            retriever=active_retriever,
+                            max_ct_probes=max_ct_probes,
+                            role_models=models_map,
+                            role_configs=configs_map,
+                            on_progress=on_progress,
                         )
+                        for spec, spec_queries in batch.items()
+                    }
+                    for spec, fut in recheck_futures.items():
+                        rec_res = fut.result()
+                        latest_opinions[spec] = rec_res.result.updated_opinion
+                        responses_out.extend(rec_res.result.responses)
+                        if spec == "radiology" and rec_res.catalog_only:
+                            continue
+                        retrieval_traces.setdefault(spec, []).extend(rec_res.retrieval_trace)
+                        recheck_calls[spec] = recheck_calls.get(spec, 0) + 1
+                        if spec == "radiology":
+                            radiology_rechecked = True
+                            radiology_recheck_queries.extend(batch[spec])
+                            radiology_recheck_responses.extend(rec_res.result.responses)
+                            new_ct_records = getattr(rec_res, "ct_trace", [])
+                            raw_ct_obs.extend(new_ct_records)
+                            pass2_probes += sum(
+                                1 for rec in new_ct_records if rec.kind == "probe"
+                            )
+
+            # 有依赖时先收取原始资料核查结果，再合并同科问题，每科每轮至多唤醒一次。
+            if any(q.reassess_by for q in dispatched):
+                sources = {s: grouped.pop(s) for s in ("radiology", "pathology") if s in grouped}
+                run_batch(sources)
+                answers = {r.query_id: r for r in responses_out}
+                ids = {q.query_id for q in dispatched}
+                for q in list(dispatched):
+                    if not q.reassess_by:
+                        continue
+                    reply = answers[q.query_id]
+                    for feedback in reassessment_queries(q, reply, ids):
+                        grouped[feedback.target_specialty].append(feedback)
+                        dispatched.append(feedback)
+            if grouped:
+                run_batch(grouped)
             return responses_out, pass2_probes, radiology_rechecked
 
         def _backfill_reading(
@@ -783,6 +819,8 @@ def run_mdd_workflow(
 
             updated_shared = shared.model_copy(
                 update={
+                    "visual_review_scope": visual_review_scope(ct_series, raw_ct_obs) if ct_series else None,
+                    "ct_availability": describe_ct_views(ct_series, raw_ct_obs),
                     "current_round": current_round,
                     "latest_opinions": latest_opinions,
                     "arbitration_rounds": arbitration_rounds,
@@ -848,11 +886,13 @@ def run_mdd_workflow(
                         )
                     )
                     if rad_rechecked:
-                        # 最终阅片记录与证据合并并行生成。
+                        # 独立评估和证据合并共用更新后的阅片表。
                         radiology_reading_dirty = True
 
                 updated_shared = updated_shared.model_copy(
                     update={
+                        "visual_review_scope": visual_review_scope(ct_series, raw_ct_obs) if ct_series else None,
+                        "ct_availability": describe_ct_views(ct_series, raw_ct_obs),
                         "current_round": current_round,
                         "latest_opinions": latest_opinions,
                         "arbitration_rounds": arbitration_rounds,
@@ -881,7 +921,7 @@ def run_mdd_workflow(
             )
             return {
                 "shared_state": updated_shared,
-                "last_round_dispatched": bool(dispatched),
+                "last_round_dispatched": recheck_calls != state.get("recheck_calls_by_specialty", {}),
                 "radiology_reading_latest": radiology_reading_latest,
                 "radiology_reading_dirty": radiology_reading_dirty,
                 "radiology_recheck_queries": radiology_recheck_queries,
@@ -927,7 +967,22 @@ def run_mdd_workflow(
             )
 
             _notify(on_progress, "[evidence_merge] 正在合并全局证据并核销假缺失……")
-            # 盲评和阅片回填均不依赖主持人的合并结果。
+            if need_reading_backfill:
+                radiology_reading_latest = _backfill_reading(
+                    views=views,
+                    ct_series=state.get("ct_series"),
+                    raw_ct_obs=raw_ct_obs,
+                    ct_quant=state.get("ct_quant"),
+                    opinion=shared.latest_opinions["radiology"],
+                    prior_reading=state.get("radiology_reading_initial"),
+                    recheck_queries=state.get("radiology_recheck_queries", ()),
+                    recheck_responses=state.get("radiology_recheck_responses", ()),
+                )
+                radiology_reading_dirty = False
+            shared = shared.model_copy(update={
+                "verified_imaging": verified_imaging(shared, radiology_reading_latest),
+            })
+            # 同步阅片后，独立评估与主持人合并仍可并行。
             with ThreadPoolExecutor(max_workers=2) as pool:
                 blind = None
                 if use_c and _reusable_assessment(shared) is None:
@@ -937,19 +992,6 @@ def run_mdd_workflow(
                         model=models_map.get("independent"), config=configs_map.get("independent"),
                         on_progress=on_progress,
                     )
-                if need_reading_backfill:
-                    backfill_fut = pool.submit(
-                        copy_context().run,
-                        _backfill_reading,
-                        views=views,
-                        ct_series=state.get("ct_series"),
-                        raw_ct_obs=raw_ct_obs,
-                        ct_quant=state.get("ct_quant"),
-                        opinion=shared.latest_opinions["radiology"],
-                        prior_reading=state.get("radiology_reading_initial"),
-                        recheck_queries=state.get("radiology_recheck_queries", ()),
-                        recheck_responses=state.get("radiology_recheck_responses", ()),
-                    )
                 merge_res = run_evidence_merge(
                     shared,
                     pattern=radiology_reading_latest.pattern_synthesis
@@ -958,11 +1000,6 @@ def run_mdd_workflow(
                     config=configs_map.get("chair"),
                     on_progress=on_progress,
                 )
-                if need_reading_backfill:
-                    radiology_reading_latest = backfill_fut.result()
-                    radiology_reading_dirty = False
-                    # 无 B 分支的阅片表与合并并行生成，汇合后沿用同一份影像科定稿。
-                    merge_res.merged.align_pattern(radiology_reading_latest.pattern_synthesis)
                 assessment = blind.result() if blind else None
             updated_shared = shared.model_copy(
                 update={
@@ -1107,7 +1144,7 @@ def run_mdd_workflow(
                 ct_quant_config=ct_quant_config,
             )
             trace = MDDTrace(
-                run_id=paired.run_id(ablation_mode) if paired else uuid4().hex[:12],
+                run_id=paired.run_id(ablation_mode) if paired else (run_uuid or uuid4()).hex[:12],
                 pair_id=paired.pair_id if paired else None,
                 timestamp=timestamp,
                 case_id=shared.case_id,

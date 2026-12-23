@@ -306,7 +306,7 @@ def _reading_payload(*, fact_ids: list[str] | None = None) -> dict[str, Any]:
                 "status": "unassessable",
                 "expiratory_confirmed": None,
                 "severity": None,
-                "unassessable_reason": "未提供呼气相序列，无法直接确认空气潴留。",
+                "unassessable_reason": "现有观察无法直接确认空气潴留。",
                 "supporting_fact_ids": [],
             },
             "three_density_sign": {
@@ -418,7 +418,7 @@ def test_radiologist_keeps_ordered_clinical_reading_framework(mode):
     assert positions == sorted(positions)
 
 
-def test_tool_schema_allows_all_eleven_domains_without_initial_ct_probes() -> None:
+def test_tool_schema_allows_all_eleven_domains_and_optional_initial_ct_probes() -> None:
     seen_tools: dict[str, dict[str, Any]] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -450,7 +450,7 @@ def test_tool_schema_allows_all_eleven_domains_without_initial_ct_probes() -> No
     assert isinstance(result.opinion, SpecialistOpinion)
     assert result.reading_record is not None
     assert result.reading_record.pattern_synthesis.primary_pattern == "可能UIP型"
-    assert "inspect_ct" not in seen_tools
+    assert "inspect_ct" in seen_tools
     assert "search_guidelines" in seen_tools
 
     rag_schema = seen_tools["search_guidelines"]
@@ -1289,7 +1289,7 @@ def test_demo_markdown_renders_quant_table_qc_images_and_followup_probe_cap(
     )
     assert "已完成5次上限内复核" in out.output
     assert deps.turn_ct_probe_count == 5
-    assert len(ct_session.asked_questions) == 5
+    assert len(ct_session.asked_questions) == 1  # 五次重复请求只观察一次
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
@@ -1450,7 +1450,7 @@ def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> 
                             }
                         ],
                         "updated_opinion": _opinion_payload(
-                            case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2"]
+                            case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2", "CT3", "CT4", "CT5"]
                         ),
                     },
                 )
@@ -1601,3 +1601,144 @@ def test_new_ct_probes_stop_on_first_native_failure():
             retriever=_StubRetriever(_make_retrieval_result()),
         )
     assert session.attempts == 1
+
+
+@pytest.fixture
+def study_with_alternatives(monkeypatch):
+    from tools.ct_input import DicomSeriesInfo, SeriesParameters
+    from tools.ct_reader.dicom import CTSeriesStack
+
+    def stack(number, acquisition):
+        meta = SeriesParameters(
+            uid=f"1.2.789.{number}", number=str(number), manufacturer="GE", model="device", plane="轴位",
+            frames=120, thickness_mm=1.0, pixel_spacing_mm=(0.7, 0.7), spacing_tag_mm=1.0,
+            spacing_mm=1.0, spacing_source="位置", kernel="LUNG", kernel_type="肺核",
+            window_center=-600, window_width=1500, acquisition=acquisition,
+        )
+        return CTSeriesStack(info=DicomSeriesInfo(**_StubCTSession().series_info.model_dump(), parameters=meta))
+
+    stacks = [stack(1, "吸气"), stack(2, "吸气"), stack(3, "呼气 俯卧")]
+    opened = []
+
+    class Reader(_StubCTSession):
+        def __init__(self, *, series_stack, **kwargs):
+            opened.append(series_stack.info.parameters.reference)
+            super().__init__(probe_texts=["No"])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("tools.ct_input.CTReadSession", Reader)
+    return stacks, opened
+
+
+@pytest.mark.parametrize("budget", [0, 1])
+def test_primary_selection_and_optional_probe_on_another_series(study_with_alternatives, budget, tmp_path):
+    from llm.checkpoint import checkpoint_calls
+    from agents.radiology_agent.reading_sheet import build_scan_info
+    from tools.ct_input import CTStudySession
+
+    stacks, opened = study_with_alternatives
+    recommended, chosen, extra = [s.info.parameters.reference for s in stacks]
+    view = RadiologyView(base_anchors=BaseAnchors(age="52岁", sex="女"), hrct_dicom_path="/fake")
+
+    def respond(messages, info):
+        prompt = _collect_user_prompt(messages)
+        assert all(k in prompt for k in (recommended, chosen, extra))
+        assert all(k not in prompt for k in ["1.2.789", "/secret/", "HIDDEN_PATIENT_NAME"])
+        if _is_backfill_schema(info):
+            assert "CT6" in prompt and "Q:" in prompt and "A: No" in prompt
+            return ModelResponse(parts=[ToolCallPart("final_result", _reading_payload())])
+        tools = [p.tool_name for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if not tools:
+            return ModelResponse(parts=[ToolCallPart("read_primary", {"series_ref": chosen})])
+        if "inspect_ct" not in tools:
+            return ModelResponse(parts=[ToolCallPart("inspect_ct", {
+                "series_ref": extra, "region": "both lungs", "finding": "cysts",
+                "contrast_finding": "consolidation", "detail": "spatial overlap and separation",
+            })])
+        return ModelResponse(parts=[ToolCallPart("final_result", _opinion_payload(include_citation=False))])
+
+    def run():
+        with checkpoint_calls(tmp_path), CTStudySession(stacks, config=None, use_cache=False) as session:
+            return run_radiology_review(
+                "03", view, model=FunctionModel(respond), config=LLMParams(max_steps=5),
+                retriever=_StubRetriever(_make_retrieval_result()), ct_session=session, max_ct_probes=budget,
+            )
+
+    result = run()
+    restored = run()
+    assert restored.ct_trace == result.ct_trace and restored.series == result.series
+    assert opened == [chosen] + ([extra] if budget else [])
+    assert result.series.parameters.reference == chosen
+    assert result.model_dump()["series"]["parameters"]["reference"] == chosen
+    assert [r.series_ref for r in result.ct_trace] == [chosen] * 6 + [extra] * budget
+    scan = result.reading_record.scan_info
+    assert scan.expiratory_phase == scan.prone_scan == ("reviewed" if budget else "annotated_present")
+    if budget:
+        last = result.ct_trace[-1]
+        assert all(word in last.prompt for word in ("cysts", "consolidation", "spatial overlap"))
+        limited = build_scan_info("03", view, result.series, [last.model_copy(update={"usable": False})])
+        assert limited.expiratory_phase == limited.prone_scan == "limited"
+
+
+@pytest.mark.parametrize("acquisition", ["呼气、俯卧", "时相未标注", "疑似呼气（物理判定）"])
+def test_requested_view_uses_the_candidate_and_verifies_evidence(study_with_alternatives, acquisition):
+    from schemas.ct_observation import VisualObservation
+    from tools.ct_input import CTStudySession
+
+    stacks, opened = study_with_alternatives
+    stacks[-1].info.parameters.acquisition = acquisition
+    primary = stacks[0].info.parameters.reference
+    candidate = stacks[-1].info.parameters.reference
+    prior = VisualObservation(obs_id="CT1", kind="overview", prompt="overview", text="No.",
+                              series_ref=primary)
+    attempts = 0
+
+    def respond(messages, info):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return ModelResponse(parts=[ToolCallPart("inspect_ct", {
+                "region": "both lungs", "finding": "reticulation",
+            })])
+        # 明确标注时模拟错引主序列。未标注时模拟把候选当成已确认的呼气相。
+        known = acquisition == "呼气、俯卧"
+        if attempts == 3 and not known:
+            answer = dict(status="limited_by_exam", answer="本次未明确标注呼气相，无法确认。")
+        else:
+            ref = "CT1" if attempts == 2 and known else "CT2"
+            answer = dict(status="excluded", answer="复核未见该征象。", supporting_fact_ids=[ref])
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "responses": [dict(query_id="EXP", target_specialty="radiology", **answer)],
+            "updated_opinion": {"objective_findings": [
+                dict(dimension="双肺", finding="未见网状影", supporting_fact_ids=["CT2"])
+            ] if known and attempts == 4 else []},
+        })])
+
+    with CTStudySession(stacks, config=None, use_cache=False) as session:
+        session.select_primary(primary)
+        result = run_radiology_recheck(
+            "03", RadiologyView(base_anchors=BaseAnchors()),
+            prior_opinion=SpecialistOpinion.model_validate(
+                _opinion_payload(case_id="03", fact_ids=["CT1"], include_citation=False)),
+            prior_ct_trace=[prior],
+            queries=[TargetedQuery(query_id="EXP", target_specialty="radiology",
+                                   question="请复核呼气相。", required_ct_view="呼气相")],
+            ct_session=session, model=FunctionModel(respond), max_ct_probes=1, run_backfill=False,
+            config=LLMParams(max_steps=4, max_retries=2),
+            retriever=_StubRetriever(_make_retrieval_result()),
+        )
+    # 错序列、只有答复缺少新增所见均退回。补正所见无需再次调用阅片器。
+    assert attempts == (4 if acquisition == "呼气、俯卧" else 3) and opened == [candidate]
+    assert result.ct_trace[0].series_ref == candidate
+    answer = result.result.responses[0]
+    if acquisition == "呼气、俯卧":
+        assert answer.status == "excluded" and answer.supporting_fact_ids == ["CT2"]
+        from mdd_orchestrator.boundary_probe import observation_index
+        from schemas.mdd_state import SharedMDDState
+        shared = SharedMDDState(case_id="03", latest_opinions={"radiology": result.result.updated_opinion})
+        assert any("未见网状影" in item.statement and item.supporting_fact_ids == ["CT2"]
+                   for item in observation_index(shared).values())
+    else:
+        assert answer.status == "limited_by_exam" and "未提供" not in answer.answer

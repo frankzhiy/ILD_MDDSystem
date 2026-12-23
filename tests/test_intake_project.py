@@ -67,3 +67,42 @@ def test_pending_pathology_stays_clinical_and_local_paths_never_export() -> None
     assert "/local/PRIVATE-PATH" not in dumped
     assert "白元占" not in dumped
     assert "registration" not in case.model_dump_json()
+
+
+@pytest.mark.parametrize(("text", "pending"), [
+    ("右肺活检，病理结果待回报", True), ("肺组织已送检，报告未出", True),
+    ("经支气管肺活检报告尚未回报", True), ("纵隔淋巴结活检未做", False),
+    ("右肺活检，未提供", False), (None, False), ("右肺，报告待回报", True),
+    ("右肺活检（病理待回报）", True), ("右肺，未提供报告", False), ("右肺活检，结果待定", False),
+    ("右肺下叶", False), ("右肺活检已做，结果暂缺", False),
+])
+def test_biopsy_site_does_not_imply_a_report(text, pending):
+    views = build_case_views(make_case_input(biopsy_done=True, biopsy_result=text))
+    assert views.pathology_view is None
+    for view in (views.pulmonology_view, views.rheumatology_view):
+        items = [f for f in view.clinical_facts if f.source_field == "biopsy.biopsy_result"]
+        assert [f.polarity for f in items] == (["pending"] if pending else [])
+
+
+@pytest.mark.parametrize("report_text", [
+    "右肺活检见纤维化，未见肉芽肿。特殊染色待回报。",
+    "右肺活检已送检，见纤维化，未见肉芽肿（特殊染色待回报）",
+    "TBLC见纤维化，未见肉芽肿，特殊染色已送检",
+])
+def test_report_and_pending_additional_stain_have_separate_sources(report_text):
+    from schemas.case_views import CaseViews
+    views = build_case_views(make_case_input(
+        biopsy_done=True, biopsy_result=report_text,
+    ))
+    report, = views.pathology_view.pathology_facts
+    assert "未见肉芽肿" in report.content and "特殊染色" not in report.content
+    waiting, = [f for f in views.pulmonology_view.clinical_facts if f.polarity == "pending"]
+    assert report.fact_id != waiting.fact_id and "特殊染色" in waiting.content
+    assert "肉芽肿" not in views.rheumatology_view.model_dump_json()
+    payload = views.model_dump()
+    payload["pathology_view"]["pathology_facts"].append(waiting.model_dump())
+    restored = CaseViews.model_validate(payload)
+    assert restored == views
+    payload["radiology_view"]["base_anchors"]["age"] = "7岁"
+    with pytest.raises(ValueError, match="人口学"):
+        CaseViews.model_validate(payload)

@@ -152,6 +152,21 @@ def states_differ(baseline, perturbed, *, semantic_check=False, **kwargs) -> lis
     return compare_states(baseline, [perturbed], semantic_check=semantic_check, **kwargs)[0]
 
 
+def verified_imaging(state: SharedMDDState, reading) -> dict:
+    """按所见原句及来源绑定本次回填。换片后相同序号不会覆盖新观察。"""
+    if reading is None or "radiology" not in state.latest_opinions:
+        return {}
+    findings = state.latest_opinions["radiology"].objective_findings
+    by_number = {
+        str(i): (f.statement, tuple(sorted(set(f.supporting_fact_ids))))
+        for i, f in enumerate(findings, 1)
+    }
+    return {
+        by_number[n.finding_number]: n.observed
+        for n in reading.clarifications
+    }
+
+
 def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
     """按原始事实去重。CT 观察可含多种征象，按观察对象区分，避免一次删除整段阅片。"""
     index: dict[str, ObservedEvidenceItem] = {}
@@ -228,6 +243,10 @@ def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
                 (pivot.evidence.statement, tuple(pivot.evidence.supporting_fact_ids))
             ):
                 first.statement = pivot.verified_observation
+    for item in index.values():
+        if "radiology" in item.sources:
+            origin = item.statement, tuple(item.supporting_fact_ids)
+            item.statement = state.verified_imaging.get(origin, item.statement)
     return index
 
 

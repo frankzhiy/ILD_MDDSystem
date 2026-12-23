@@ -21,7 +21,7 @@ from schemas.case_views import normalize_case_id
 from schemas.mdd_state import RecheckDraft, SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ragflow.retrieve import (
-    DiagnosticClinicalStage,
+    ClinicalStage,
     DiseaseDomain,
     PopulationGroup,
     RagFlowRetriever,
@@ -63,28 +63,31 @@ class SpecialistRagDeps:
     """挂载指南检索工具的专科单次运行依赖容器。"""
 
     retriever: GuidelineRetriever
-    population_group: PopulationGroup
+    population_group: PopulationGroup | None
     retrieval_trace: list[RetrievalResult] = field(default_factory=list)
     seen_chunk_ids: set[str] = field(default_factory=set)
 
 
-def infer_population_group(age: str | None) -> PopulationGroup:
-    """根据基础锚点年龄判定指南检索人群护栏（未满 18 岁转入儿科隔离）。"""
-    if not age or not age.strip():
-        return "adult"
-
-    text = age.strip()
-    year_match = _YEARS_RE.search(text)
-    if year_match:
-        return "pediatric" if float(year_match.group(1)) < 18.0 else "adult"
-
-    if _SUB_YEAR_RE.search(text):
-        return "pediatric"
-
-    if text.isdigit():
-        return "pediatric" if int(text) < 18 else "adult"
-
-    return "adult"
+def infer_population_group(age: str | None) -> PopulationGroup | None:
+    """只有年龄能确定检索人群时才开放对应文献。"""
+    text = (age or "").strip()
+    if match := _YEARS_RE.fullmatch(text):
+        years = float(match[1])
+    elif match := _SUB_YEAR_RE.fullmatch(text):
+        unit = text[match.end(1):].strip().lower()
+        if unit.startswith(("个", "月", "mo")):
+            years = float(match[1]) / 12
+        else:
+            days = float(match[1]) * (7 if unit.startswith(("周", "week")) else 1)
+            # 只有周龄或日龄时，接近 18 岁的边界需要出生日期才能判定。
+            if 18 * 365 <= days < 18 * 365 + 5:
+                return None
+            years = days / 365
+    elif text.isdecimal():
+        years = int(text)
+    else:
+        return None
+    return "pediatric" if years < 18 else "adult"
 
 
 def resolve_specialist_model(
@@ -160,13 +163,17 @@ def execute_guideline_search(
     disease_domains: Sequence[DiseaseDomain],
     allowed_domains: Sequence[DiseaseDomain],
     special_scenarios: Sequence[SpecialScenario] | None = None,
-    clinical_stages: Sequence[DiagnosticClinicalStage] | None = None,
+    clinical_stages: Sequence[ClinicalStage] | None = None,
+    allow_treatment: bool = False,
     empty_domains_hint: str,
 ) -> str:
     """带硬护栏与留痕记录的指南检索执行。"""
     if not disease_domains:
         raise ModelRetry(empty_domains_hint)
+    if deps.population_group is None:
+        return "年龄未提供或无法确认适用人群，本次未执行指南检索。请保留证据限制。"
     filt = RetrievalFilter(
+        allow_treatment_stages=allow_treatment,
         disease_domains=list(disease_domains),
         special_scenarios=list(special_scenarios) if special_scenarios is not None else None,
         clinical_stages=list(clinical_stages) if clinical_stages is not None else None,
@@ -322,6 +329,43 @@ def format_prior_opinion(opinion: SpecialistOpinion) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
+_PENDING_ASSERTION = re.compile(
+    r"(?<!未)(?<!是否)(?<!尚未)(?<!若)(?<!如)已(?:经)?(?:安排|送检|送出|申请|预约)"
+    r"|正在等待.{0,16}(?:结果|回报)|(?<!是否)(?<!若)(?<!无)待回报$"
+)
+
+
+def validate_pending_status(
+    opinion: SpecialistOpinion, pending: dict[str, str], responses=(),
+) -> None:
+    """在途状态只取自 T0，不能把检查建议或待回报编号当作实际结果。"""
+    if set(collect_opinion_fact_ids(opinion)).intersection(pending):
+        raise ModelRetry("待回报资料只能记录为在途，不能作为已回报所见或诊断依据。")
+
+    def check_claims(text: str, sources: Sequence[str]) -> None:
+        # 送检状态逐条核对，不能让一项在途检查为其他检查背书。
+        for clause in re.split(r"[，,。；;\n]", text):
+            clause = clause.strip()
+            if _PENDING_ASSERTION.search(clause) and not any(clause in source for source in sources):
+                raise ModelRetry("已安排或送检须沿用对应在途记录原文。其他检查只能列为建议。")
+
+    for text in (opinion.clinical_summary, *(f.statement for f in opinion.objective_findings),
+                 *(d.rationale for d in opinion.differential_diagnoses)):
+        check_claims(text, list(pending.values()))
+    for gap in opinion.evidence_gaps:
+        if gap.is_pending:
+            if gap.pending_fact_id not in pending:
+                raise ModelRetry("在途项目必须引用视图中真实待回报的编号。缺乏记录时只提出建议。")
+            gap.item = pending[gap.pending_fact_id]
+        elif gap.pending_fact_id or any(_PENDING_ASSERTION.search(s) for s in (gap.item, gap.reason_needed)):
+            raise ModelRetry("没有在途来源，不能写作已安排或已送检。")
+    for response in responses:
+        refs = set(response.supporting_fact_ids).intersection(pending)
+        if refs and response.status in ("confirmed", "excluded"):
+            raise ModelRetry("待回报资料不能确认或排除结果。")
+        check_claims(response.answer, [pending[fid] for fid in refs])
+
+
 def validate_recheck_output(
     draft: RecheckDraft,
     *,
@@ -350,6 +394,11 @@ def validate_recheck_output(
             f"存在未派发过的核查请求编号 {unexpected_ids}，请仅使用本次下发的请求编号。"
         )
 
+    for reply in result.responses:
+        if not reply.answer.strip():
+            raise ModelRetry("每项复核须说明实际答复或未能核实的原因。")
+        if reply.status in ("confirmed", "excluded") and not reply.supporting_fact_ids:
+            raise ModelRetry("确认与排除须引用本次实际资料。没有可用依据时请说明未记录或检查受限。")
     aligned_citations = validate_guideline_citation_items(
         result.updated_opinion.cited_guidelines,
         retrieval_traces,
@@ -400,6 +449,7 @@ def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
             "objective_context": query.objective_context,
             **({"clinical_hypothesis": query.clinical_hypothesis} if query.clinical_hypothesis else {}),
             **({"quantitative_only": True} if query.quantitative_only else {}),
+            **({"required_ct_view": query.required_ct_view} if query.required_ct_view else {}),
         }
         for query in queries
     ]
@@ -445,6 +495,12 @@ def run_clinical_recheck_session(
         register_tools(agent)
 
         fact_id_pool = list(valid_fact_ids) if valid_fact_ids is not None else None
+        view = json.loads(view_json)
+        pending = {
+            f["fact_id"]: f["content"]
+            for f in [*view.get("clinical_facts", []), *view.get("pathology_facts", [])]
+            if f["polarity"] == "pending"
+        }
 
         @agent.output_validator
         def _validate_outputs(
@@ -457,6 +513,7 @@ def run_clinical_recheck_session(
                 expected_queries=queries,
                 retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
             )
+            validate_pending_status(validated.updated_opinion, pending, validated.responses)
             if fact_id_pool is not None:
                 all_fact_ids = [
                     fid for resp in validated.responses for fid in resp.supporting_fact_ids

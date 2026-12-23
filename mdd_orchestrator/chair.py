@@ -20,7 +20,7 @@ from agents.specialist_runtime import (
     SpecialistRagDeps,
     collect_opinion_fact_ids,
     collect_valid_chunks_by_id,
-    format_retrieval_for_agent,
+    execute_guideline_search,
     infer_population_group,
     managed_specialist_model,
     resolve_effective_max_steps,
@@ -39,7 +39,9 @@ from schemas.mdd_state import (
     EstablishedPhenotype,
     EvidenceSynthesis,
     GlobalEvidenceGap,
+    QueryResponse,
     RecommendedWorkup,
+    workup_name,
     TreatmentGuidance,
     MergedEvidenceSummary,
     SharedMDDState,
@@ -55,6 +57,7 @@ from tools.ragflow.retrieve import (
     RagFlowRetriever,
     RetrievalFilter,
     RetrievalResult,
+    select_documents,
     SpecialScenario,
 )
 
@@ -163,6 +166,9 @@ class PreliminaryDecision(BaseModel):
 class DisputedDecision(PreliminaryDecision):
     """首选与竞争病因仍有争议时，保留最直接的核实途径。"""
 
+    selection_reason: str = Field(
+        min_length=1, description="说明选中项目如何直接核实分歧。未选时交代现有安排如何覆盖，或候选为何不能解决分歧。"
+    )
     conflict_gap_ids: list[str] = Field(
         default_factory=list,
         description="仅从可行候选中选取直接回答未解核心分歧的编号。每个分歧至多一项，现有安排已覆盖时留空。",
@@ -207,22 +213,11 @@ def _register_chair_rag_tool(
                 special_scenarios: 可选特殊情境过滤，非必要不叠加。
                 clinical_stages: 可选阶段过滤；进入 Stage 3 用药指导时可按需传 ["治疗与干预"]、["监测与随访"] 或 ["支持照护与转诊"]。
             """
-            if not disease_domains:
-                raise ModelRetry(
-                    "disease_domains 不能为空，请至少指定 1 个领域；"
-                    "检索通用规范、多学科定义或药学监护请传 ['通用ILD']。"
-                )
-            filt = RetrievalFilter(
-                disease_domains=list(disease_domains),
-                special_scenarios=list(special_scenarios) if special_scenarios is not None else None,
-                clinical_stages=list(clinical_stages) if clinical_stages is not None else None,
-                allow_treatment_stages=True,
-                population_group=ctx.deps.population_group,
-                allowed_domains=list(_ALL_DISEASE_DOMAINS),
+            return execute_guideline_search(
+                ctx.deps, query=query, disease_domains=disease_domains, allowed_domains=_ALL_DISEASE_DOMAINS,
+                special_scenarios=special_scenarios, clinical_stages=clinical_stages, allow_treatment=True,
+                empty_domains_hint="disease_domains 不能为空，请至少指定 1 个领域，通用规范可选通用ILD。",
             )
-            result = ctx.deps.retriever.retrieve(query, filt)
-            ctx.deps.retrieval_trace.append(result)
-            return format_retrieval_for_agent(result, ctx.deps.seen_chunk_ids)
 
     else:
 
@@ -242,22 +237,11 @@ def _register_chair_rag_tool(
                 special_scenarios: 可选特殊情境过滤，非必要不叠加。
                 clinical_stages: 可选诊断阶段过滤，非必要不叠加。
             """
-            if not disease_domains:
-                raise ModelRetry(
-                    "disease_domains 不能为空，请至少指定 1 个领域；"
-                    "检索通用规范与多学科定义请传 ['通用ILD']。"
-                )
-            filt = RetrievalFilter(
-                disease_domains=list(disease_domains),
-                special_scenarios=list(special_scenarios) if special_scenarios is not None else None,
-                clinical_stages=list(clinical_stages) if clinical_stages is not None else None,
-                allow_treatment_stages=False,
-                population_group=ctx.deps.population_group,
-                allowed_domains=list(_ALL_DISEASE_DOMAINS),
+            return execute_guideline_search(
+                ctx.deps, query=query, disease_domains=disease_domains, allowed_domains=_ALL_DISEASE_DOMAINS,
+                special_scenarios=special_scenarios, clinical_stages=clinical_stages, allow_treatment=False,
+                empty_domains_hint="disease_domains 不能为空，请至少指定 1 个领域，通用规范可选通用ILD。",
             )
-            result = ctx.deps.retriever.retrieve(query, filt)
-            ctx.deps.retrieval_trace.append(result)
-            return format_retrieval_for_agent(result, ctx.deps.seen_chunk_ids)
 
 
 def validate_active_specialties(
@@ -332,6 +316,7 @@ def normalize_non_radiology_query(query: TargetedQuery) -> TargetedQuery:
             "clinical_hypothesis": None,
             "context_fact_ids": [],
             "quantitative_only": False,
+            "required_ct_view": None,
         }
     )
 
@@ -376,7 +361,10 @@ def _align_and_validate_conflicts(
         old = prev_by_id.get(conflict.conflict_id)
         if old is not None:
             # 程序直接锁定既有分歧的 topic 与 is_core，避免因措辞微调打回整轮仲裁。
-            conflict = conflict.model_copy(update={"topic": old.topic, "is_core": old.is_core})
+            conflict = conflict.model_copy(update={
+                "topic": old.topic, "is_core": old.is_core,
+                "current_impact": conflict.current_impact or old.current_impact,
+            })
         by_id[conflict.conflict_id] = conflict
         aligned.append(conflict)
     for old in previous:
@@ -445,40 +433,61 @@ def _apply_review(state: SharedMDDState, payload: dict[str, Any]) -> None:
     if not revisions:
         return
     payload["revisions"] = revisions
+    current = observation_index(state)
     payload["observations"] = [
-        item.model_dump(exclude={"evidence_id"}) for item in observation_index(state).values()
+        item.model_dump(exclude={"evidence_id"}) for item in current.values()
     ]
-    # 旧摘要和答复可能仍在重复已经撤销的解释。保留同一份原始记录中的其它发现。
-    affected = {
-        fid
-        for e in result.observations
-        if e.evidence_id in affected_ids
-        for fid in e.supporting_fact_ids
+    # 同一原文或 CT 编号可支持多项独立判断。只有整条失效才按编号撤销。
+    retained = {fid for e in current.values() for fid in e.supporting_fact_ids}
+    invalid = set(fact_ids(result.withdrawn_ids)) - retained
+    changed = {
+        (e.statement, tuple(sorted(e.supporting_fact_ids)))
+        for e in result.observations if e.evidence_id in affected_ids
     }
-    for spec, op in payload["latest_opinions"].items():
-        if affected.isdisjoint(collect_opinion_fact_ids(state.latest_opinions[spec])):
+    summaries = set()
+    superseded = set()
+    dependencies: dict[tuple[str, str], set[str]] = {}
+    for pivot in result.pivots:
+        a = pivot.assessment
+        if not a or pivot.evidence.evidence_id not in affected_ids:
             continue
-        op.pop("clinical_summary", None)
-        op.pop("objective_findings", None)
+        summaries.update(a.affected_summaries)
+        superseded.update(a.affected_answer_ids)
+        for d in a.affected_diagnoses:
+            dependencies.setdefault((d.specialty, d.diagnosis), set()).update(fact_ids(pivot.removed_ids))
+    for spec, op in payload["latest_opinions"].items():
+        original = state.latest_opinions[spec]
+        if spec in summaries or not invalid.isdisjoint(collect_opinion_fact_ids(original)):
+            if spec not in result.previous_summaries or op.get("clinical_summary") == result.previous_summaries[spec]:
+                op.pop("clinical_summary", None)
+        if "objective_findings" in op:
+            op["objective_findings"] = [
+                item for item, finding in zip(op["objective_findings"], original.objective_findings, strict=True)
+                if invalid.isdisjoint(finding.supporting_fact_ids)
+                and (finding.statement, tuple(sorted(set(finding.supporting_fact_ids)))) not in changed
+            ]
         candidates = []
         for d in op.get("differential_diagnoses", []):
             refs = d.get("supporting_fact_ids", [])
-            if affected.isdisjoint(refs):
+            remaining = [fid for fid in refs if fid not in invalid]
+            if not remaining and refs:
+                continue
+            all_refs = [*refs, *d.get("opposing_fact_ids", [])]
+            if not invalid.isdisjoint(all_refs) or not dependencies.get((spec, d["diagnosis"]), set()).isdisjoint(all_refs):
+                candidates.append({"diagnosis": d["diagnosis"], "supporting_fact_ids": remaining})
+            else:
                 candidates.append(d)
-            elif remaining := [fid for fid in refs if fid not in affected]:
-                # 原有把握和理由可能依赖已撤销的部分，留给主持人据其余依据重估。
-                candidates.append(
-                    {"diagnosis": d["diagnosis"], "supporting_fact_ids": remaining}
-                )
         op["differential_diagnoses"] = candidates
     payload.pop("arbitration_rounds", None)
     payload.pop("recheck_responses", None)
     payload["verified_answers"] = [
-        r.model_dump(exclude={"query_id"}, exclude_defaults=True)
+        {"question": q.question, **r.model_dump(exclude_defaults=True)}
         for rnd in state.arbitration_rounds
-        for r in rnd.responses
-        if rnd.round_source == "mechanism_b"
-        or affected.isdisjoint(r.supporting_fact_ids)
+        for q in rnd.dispatched_queries
+        for r in rnd.responses if q.query_id == r.query_id
+        and (rnd.round_source == "mechanism_b" or (
+            r.query_id not in superseded and invalid.isdisjoint(r.supporting_fact_ids)
+        ))
     ]
 
 
@@ -528,6 +537,8 @@ def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
         "latest_opinions": compact_opinions,
         "merged_evidence": state.merged_evidence.model_dump(exclude_none=True),
     }
+    if state.ct_availability:
+        payload["ct_availability"] = state.ct_availability
     if state.pending_facts:
         payload["pending_facts"] = state.pending_facts
     if recheck_responses:
@@ -538,6 +549,29 @@ def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
         payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
     _apply_review(state, payload)
     return payload
+
+
+def reassessment_queries(
+    query: TargetedQuery, reply: QueryResponse, used: set[str],
+) -> list[TargetedQuery]:
+    """仅转交有实际依据的答复。已有核实结果可直接交给新增的依赖科室。"""
+    if reply.status not in ("confirmed", "excluded") or not reply.supporting_fact_ids:
+        return []
+    result = []
+    for spec in dict.fromkeys(query.reassess_by):
+        key = f"{query.query_id}.{spec}"
+        while key in used:
+            key += ".review"
+        used.add(key)
+        result.append(TargetedQuery(
+            query_id=key, target_specialty=spec, source_specialties=[query.target_specialty],
+            question="这项核实结果是否改变本科原判断？复议受影响的候选、理由、待核问题及署名。保留异议时说明依据。",
+            objective_context=json.dumps({
+                "来源问题": query.query_id, "核查内容": query.question, "结论": reply.status,
+                "答复": reply.answer, "依据": reply.supporting_fact_ids,
+            }, ensure_ascii=False),
+        ))
+    return result
 
 
 def run_chair_arbitration(
@@ -588,9 +622,21 @@ def run_chair_arbitration(
                 errors.append(
                     "当前已无剩余可派发复核轮次，请清空 dispatched_queries 并将未消解分歧保留在 conflicts 中。"
                 )
-            seen_ids = set(board_ids)
+            previous = [q for rnd in state.arbitration_rounds for q in rnd.dispatched_queries]
+            seen_ids = set(board_ids).union(q.query_id for q in previous)
+            answered = [
+                (q, r) for rnd in reversed(state.arbitration_rounds)
+                for q in rnd.dispatched_queries for r in rnd.responses
+                if q.query_id == r.query_id and q.target_specialty == r.target_specialty
+            ]
             cleaned_queries: list[TargetedQuery] = []
-            for idx, query in enumerate(plan.dispatched_queries, start=1):
+            targets = [q for request in plan.dispatched_queries for q in request.individual_queries()]
+            for idx, query in enumerate(targets, start=1):
+                if query.reassess_by and (
+                    query.target_specialty not in ("radiology", "pathology")
+                    or set(query.reassess_by) - active_set
+                ):
+                    errors.append("仅能把影像或病理的实际答复交给参会的相关临床专科复议。")
                 qid = _allocate_unique_id(query.query_id, seen_ids, prefix="Q", start_index=idx)
                 query = query.model_copy(update={"query_id": qid})
                 if query.target_specialty not in active_set:
@@ -628,7 +674,22 @@ def run_chair_arbitration(
                     query = query.model_copy(update={"objective_context": ""})
                 else:
                     query = normalize_non_radiology_query(query)
-                cleaned_queries.append(query)
+                match = next(((old, r) for old, r in answered if query.can_reuse(old, r)), None)
+                if match:
+                    old, reply = match
+                    extra = [s for s in query.reassess_by if s not in old.reassess_by]
+                    for feedback in reassessment_queries(old.model_copy(update={"reassess_by": extra}), reply, seen_ids):
+                        if not any(q.identity() == feedback.identity() for q in [*previous, *cleaned_queries]):
+                            cleaned_queries.append(feedback)
+                    continue
+                same = next((q for q in cleaned_queries if q.identity() == query.identity()), None)
+                if same:
+                    same.reassess_by = list(dict.fromkeys([*same.reassess_by, *query.reassess_by]))
+                    same.source_specialties = list(dict.fromkeys([*same.source_specialties, *query.source_specialties]))
+                    if query.intent == "verify_conflict":
+                        same.intent = query.intent
+                else:
+                    cleaned_queries.append(query)
             if (plan.identified_conflicts or any(q.intent == "verify_conflict" for q in cleaned_queries)) and not plan.conflicts:
                 errors.append("已识别分歧或派发冲突复核，必须在分歧清单中登记，不能仅写摘要")
             aligned_conflicts: list[ConflictRecord] = []
@@ -665,7 +726,7 @@ def run_chair_arbitration(
         if state.ct_quant is not None:
             board_payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
         user_prompt = json.dumps(board_payload, ensure_ascii=False, separators=(",", ":"))
-        population_group = infer_population_group(age)
+        population_group = infer_population_group(age if age is not None else state.base_anchors.age)
 
         cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
         with cm as active_retriever:
@@ -733,7 +794,12 @@ def run_evidence_merge(
                     )
                 except ModelRetry as exc:
                     errors.append(exc.message)
-            aligned_true = [g.model_copy(update={"is_pending": False}) for g in merged.true_gaps]
+            # 同一送检原文只能进入在途清单，不能同时成为待安排项目。
+            tracked = {text.strip() for text in state.pending_facts.values()}
+            aligned_true = [
+                g.model_copy(update={"is_pending": False})
+                for g in merged.true_gaps if g.item.strip() not in tracked
+            ]
             for gap in aligned_true:
                 try:
                     _validate_active_specialties(
@@ -776,6 +842,8 @@ def run_evidence_merge(
             ],
             "conflicts": [c.model_dump() for c in state.conflicts],
         }
+        if state.ct_availability:
+            merge_payload["ct_availability"] = state.ct_availability
         if state.ct_quant is not None:
             merge_payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
         _apply_review(state, merge_payload)
@@ -879,22 +947,24 @@ def synthesize_gating_decision(
                     conclusions = [state.merged_evidence.working_diagnosis, *output.differentials]
                     if isinstance(output, DisputedDecision):
                         limit = sum(c.is_core and not c.resolved for c in state.conflicts)
-                        selected = [
-                            conflict_options[key] for key in dict.fromkeys(output.conflict_gap_ids)
-                            if key in conflict_options
-                        ][:limit]
+                        keys = list(dict.fromkeys(output.conflict_gap_ids))
+                        if set(keys) - conflict_options.keys() or len(keys) > limit:
+                            raise ModelRetry("请从实际候选中为每个未解核心分歧至多选择一项。")
+                        selected = [conflict_options[key] for key in keys]
                         if selected:
                             workups = [w for w in workups if w.category != "auxiliary_followup"]
                             workups.extend(selected)
                 decision = GatingDecision(
                     final_stage=gating_constraints.locked_stage,
-                    stage_rationale=gating_constraints.locking_rationale,
+                    stage_rationale=gating_constraints.locking_rationale + (
+                        output.selection_reason if isinstance(output, DisputedDecision) else ""
+                    ),
                     stage_cited_guidelines=output.stage_cited_guidelines,
                     conclusions=conclusions, recommended_workups=workups,
                     treatment_guidance=treatment,
                 )
             errors: list[str] = []
-            all_traces = [*prior_retrieval_traces, *ctx.deps.retrieval_trace]
+            all_traces = [*applicable_prior, *ctx.deps.retrieval_trace]
             chunks = collect_valid_chunks_by_id(all_traces)
 
             def _align_citations(citations: Sequence[GuidelineCitation]) -> list[GuidelineCitation]:
@@ -926,8 +996,13 @@ def synthesize_gating_decision(
                     errors.append(exc.message)
                 aligned_conclusions.append(item.model_copy(update={"cited_guidelines": item_citations}))
 
+            # C 已按缺项编号区分同名的在途与未安排项目。
+            tracked = set(state.pending_facts.values()) if gating_constraints is None else set()
             aligned_workups = [
-                workup.model_copy(update={"cited_guidelines": _align_citations(workup.cited_guidelines)})
+                workup.model_copy(update={
+                    "item": workup_name(workup.item, is_pending=workup.item in tracked),
+                    "cited_guidelines": _align_citations(workup.cited_guidelines),
+                })
                 for workup in decision.recommended_workups
             ]
 
@@ -957,11 +1032,14 @@ def synthesize_gating_decision(
                             )
                         except ModelRetry as exc:
                             errors.append(exc.message)
-                        if medication.scope == "individualized" and not any(
-                            fid != "Q1" and not fid.startswith(("CT", "B"))
-                            for fid in medication.supporting_fact_ids
-                        ):
-                            errors.append("个体化用药还需要患者的临床安全依据，不能仅凭影像或病理")
+                        if medication.scope == "individualized":
+                            if gating_constraints and gating_constraints.safety_handoff_gaps:
+                                errors.append("尚有启动治疗前须核实的安全条件，请给出参考方案或说明暂缓原因。")
+                            if not any(
+                                fid in state.source_facts and not fid.startswith("B")
+                                for fid in medication.supporting_fact_ids
+                            ):
+                                errors.append("个体化用药还需要已核实的患者临床安全依据。")
                         chunk = chunks.get(medication.chunk_id)
                         if chunk is None:
                             errors.append(
@@ -1015,7 +1093,14 @@ def synthesize_gating_decision(
                     if stage == 2 else "围绕已确定的工作诊断制定治疗方案。系统会列出移交的安全项目，请说明如何据此决定启动或暂缓。"
                 )
         user_prompt = json.dumps(gating_payload, ensure_ascii=False, separators=(",", ":"))
-        population_group = infer_population_group(age)
+        population_group = infer_population_group(age if age is not None else state.base_anchors.age)
+        applicable_prior = []
+        if population_group:
+            policy = RetrievalFilter(population_group=population_group, allow_treatment_stages=True)
+            for trace in prior_retrieval_traces:
+                eligible = [c for c in trace.chunks if select_documents([c.meta], policy)]
+                if eligible:
+                    applicable_prior.append(trace.model_copy(update={"chunks": eligible}))
 
         cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
         with cm as active_retriever:

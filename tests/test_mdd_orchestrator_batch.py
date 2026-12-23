@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from mdd_orchestrator import batch, cli
+from mdd_orchestrator.reporter import save_mdd_outputs
 from tests.factories import make_ild_record_json
 from tests.test_mdd_orchestrator_cli import _fake_trace
 
@@ -38,9 +39,8 @@ def test_batch_resumes_case_and_isolates_images_across_experiments(cohort, monke
             raise RuntimeError("中断")
         trace = _fake_trace(case_id)
         trace.decision.ablation_mode = trace.ablation_mode = mode
-        directory = kw["output_dir"] / mode / case_id
-        directory.mkdir(parents=True)
-        (directory / f"{case_id}_trace.json").write_text(trace.model_dump_json())
+        trace.metrics.ablation_mode = mode
+        directory = save_mdd_outputs(trace, kw["output_dir"])
         return trace, directory
 
     monkeypatch.setattr(cli, "run_mdd_workflow", run)
@@ -76,11 +76,10 @@ def test_paired_batch_retains_finished_arms_and_resumes_same_images(cohort, monk
             raise RuntimeError("配对中断")
         trace = _fake_trace(case)
         trace.run_id = pair.run_id(arm)
-        trace.pair_id = pair.pair_id
+        trace.decision.pair_id = trace.pair_id = pair.pair_id
         trace.decision.ablation_mode = trace.ablation_mode = arm
-        directory = kw["output_dir"] / arm / f"{case}_{trace.run_id}"
-        directory.mkdir(parents=True)
-        (directory / f"{directory.name}_trace.json").write_text(trace.model_dump_json())
+        trace.metrics.ablation_mode = arm
+        directory = save_mdd_outputs(trace, kw["output_dir"])
         return trace, directory
 
     monkeypatch.setattr(cli, "run_mdd_workflow", run)
@@ -92,3 +91,51 @@ def test_paired_batch_retains_finished_arms_and_resumes_same_images(cohort, monk
     assert [arm for case, arm, *_ in calls if case == "P02"] == list(cli._ABLATION_MODES)
     assert len({c[2:] for c in calls[:5]}) == 1
     assert len({c[2:] for c in calls}) == 2
+
+
+def test_batch_invalidates_completed_run_when_workflow_changes(cohort, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_REPO_ROOT", tmp_path)
+    source = tmp_path / "mdd_orchestrator/workflow.py"
+    source.parent.mkdir()
+    source.write_text("rule = True")
+    def key():
+        return cli._checkpoint_root(tmp_path, tmp_path / "cases/one.json", None, "P01", "A", 2, None)
+    before = key()
+    source.write_text("rule = None")
+    assert key() != before
+    source.write_text("rule = True")
+    assert key() == before
+
+
+@pytest.mark.parametrize("row", ["P01,two.json", "P02,one.json", "P02,missing.json", ",two.json"])
+def test_batch_rejects_an_invalid_later_row_before_running(cohort, tmp_path, monkeypatch, row):
+    (tmp_path / "cohort.csv").write_text(f"case_id,source_file\nP01,one.json\n{row}\n")
+    monkeypatch.setattr(batch, "_require_reader", lambda: pytest.fail("清单未通过前不应启动工具"))
+    with pytest.raises((SystemExit, FileNotFoundError)):
+        batch.main(cohort)
+
+
+@pytest.mark.parametrize("damage", ["missing", "clinical", "research"])
+def test_batch_rejects_incomplete_publication_without_restarting(cohort, monkeypatch, damage, tmp_path):
+    published = []
+    def run(**kw):
+        case = kw["case_input"].case_id
+        trace = _fake_trace(case)
+        trace.decision.ablation_mode = trace.ablation_mode = trace.metrics.ablation_mode = kw["ablation_mode"]
+        folder = save_mdd_outputs(trace, kw["output_dir"])
+        published.append(folder)
+        return trace, folder
+    monkeypatch.setattr(cli, "run_mdd_workflow", run)
+    batch.main(cohort)
+    folder = published[-1]
+    if damage == "missing":
+        (folder / "clinical.html").unlink()
+    else:
+        name = "clinical.html" if damage == "clinical" else f"{folder.name}.html"
+        (folder / name).write_text("未完整发布的报告")
+    # 即使前一例需要重跑，仍先核对后续已发布的病例。
+    (tmp_path / "cases" / "one.json").write_text(json.dumps(make_ild_record_json(record_id="new")))
+    monkeypatch.setattr(batch, "_require_reader", lambda: pytest.fail("预检前不应加载真实工具"))
+    with pytest.raises(ValueError, match="不完整|不一致"):
+        batch.main(cohort)
+    assert len(published) == 2

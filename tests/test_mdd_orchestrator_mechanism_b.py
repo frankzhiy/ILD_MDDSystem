@@ -28,7 +28,8 @@ from schemas.specialist_opinion import (
 )
 @pytest.mark.parametrize("independent", [True, False])
 @pytest.mark.parametrize("scope", ["conditions", "observation"])
-def test_mask_same_observation_and_use_only_real_response(status, independent, scope):
+@pytest.mark.parametrize("action", ["retain", "limit", "correct", "uncertain"])
+def test_mask_same_observation_and_use_only_real_response(status, independent, scope, action):
     support = "S1" if independent else "L2"
     state = SharedMDDState(
         case_id="03",
@@ -99,7 +100,7 @@ def test_mask_same_observation_and_use_only_real_response(status, independent, s
                 "assessments": [
                     {
                         "evidence_id": "L1",
-                        "action": "uncertain",
+                        "action": action,
                         "basis_ids": ["L1"],
                         "finding": "结果待核对。",
                         "affected_claim": "原有诊断",
@@ -156,7 +157,7 @@ def test_mask_same_observation_and_use_only_real_response(status, independent, s
     )
     assert result.pivots[0].review == status
     assert bool(result.pivots[0].suggested_alternative) == (
-        independent and status == "excluded" and scope == "observation"
+        independent and (action in ("limit", "correct") or (status == "excluded" and scope == "observation"))
     )
     state.falsification_result = result
     state.conflicts = review_conflicts(result)
@@ -203,6 +204,10 @@ def test_reliability_intervention_requires_actual_evidence(action, basis, confli
                 case_id="03",
                 specialty="pulmonology",
                 clinical_summary="原有解释",
+                differential_diagnoses=[
+                    DifferentialCandidate(diagnosis=name, rationale=why, supporting_fact_ids=["X"], support_strength="moderate")
+                    for name, why in [("甲", "需修订的推断"), ("乙", "同一报告的独立依据")]
+                ],
                 objective_findings=[
                     ObjectiveFinding(
                         dimension="临床",
@@ -237,6 +242,7 @@ def test_reliability_intervention_requires_actual_evidence(action, basis, confli
                         "finding": "核实的局限",
                         "affected_claim": "原判断的适用范围",
                         "affected_summaries": ["pulmonology"],
+                        "affected_diagnoses": [{"specialty": "pulmonology", "diagnosis": "甲"}],
                         "affects_primary": True,
                     }
                 ]
@@ -270,6 +276,8 @@ def test_reliability_intervention_requires_actual_evidence(action, basis, confli
         assert "核实的局限" not in observation_index(state)["X"].statement
         assert not any("evidence_id" in e for e in payload["observations"])
         assert "原有解释" not in str(payload)
+        assert "同一报告的独立依据" in str(payload)
+        assert "需修订的推断" not in str(payload)
 
     def sign(messages, info):
         request = str(messages)
@@ -320,6 +328,8 @@ def test_verified_imaging_detail_replaces_the_old_observation_only_after_review(
             }]}
         else:
             assert "影像科逐项核对所见" not in data
+            assert "特定区域" not in str(data)
+            assert data["observations"].get(key, "双肺可见") == "双肺可见"
             out = {"primary_etiology": "", "anchor_stable": False}
         return ModelResponse(parts=[ToolCallPart("final_result", out)])
 
@@ -333,3 +343,85 @@ def test_verified_imaging_detail_replaces_the_old_observation_only_after_review(
     assert "特定区域" in state.falsification_result.pivots[0].evidence.statement
     original.finding = "补阅后的新记录"
     assert "补阅后的新记录" in observation_index(state)[key].statement
+
+
+@pytest.mark.parametrize("reason", ["已有答复", "预算", "不影响主要判断"])
+def test_review_records_why_a_question_was_not_sent(reason):
+    from schemas.mdd_state import ArbitrationRoundRecord, TargetedQuery
+
+    query = TargetedQuery(query_id="Q", target_specialty="pulmonology", question="请核对已有记录。")
+    state = SharedMDDState(
+        case_id="03", active_specialties=["pulmonology"], source_facts={"F": "原始记录"},
+        latest_opinions={"pulmonology": SpecialistOpinion(
+            case_id="03", specialty="pulmonology", clinical_summary="临床意见",
+            objective_findings=[ObjectiveFinding(dimension="病程", finding="已记录", supporting_fact_ids=["F"])],
+        )},
+    )
+    if reason == "已有答复":
+        state.arbitration_rounds = [ArbitrationRoundRecord(
+            round_index=1, dispatched_queries=[query], responses=[
+                QueryResponse(query_id="Q", target_specialty="pulmonology", status="confirmed",
+                              answer="已核实。", supporting_fact_ids=["F"]),
+            ],
+        )]
+
+    def respond(messages, info):
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        if "candidates" in props:
+            out = {"candidates": [dict(evidence_id="F", claim="病程依据")]}
+        elif "assessments" in props:
+            out = {"assessments": [dict(
+                evidence_id="F", action="limit", basis_ids=["F"], finding="范围有限",
+                affected_claim="病程判断", affects_primary=reason != "不影响主要判断", query=query.model_dump(),
+            )]}
+        else:
+            out = dict(primary_etiology="病因甲", anchor_stable=True)
+        return ModelResponse(parts=[ToolCallPart("final_result", out)])
+
+    plan = plan_mechanism_b_falsification(
+        state, reading=None, model=FunctionModel(respond), independent_model=FunctionModel(respond),
+        max_queries=0 if reason == "预算" else 1,
+    )
+    assert not plan.dispatched_queries
+    assert reason in plan.pivots[0].dispatch_reason
+
+
+def test_two_claims_share_one_actual_reply_at_the_query_limit():
+    state = SharedMDDState(
+        case_id="03", active_specialties=["pulmonology"],
+        source_facts={"S1": "病程", "S2": "暴露史"},
+        latest_opinions={"pulmonology": SpecialistOpinion(
+            case_id="03", specialty="pulmonology", clinical_summary="尚需核实",
+            objective_findings=[ObjectiveFinding(dimension="病史", finding="待核对时序",
+                                                  supporting_fact_ids=["S1", "S2"])],
+        )},
+    )
+
+    def respond(messages, info):
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        if "candidates" in props:
+            out = dict(candidates=[dict(evidence_id=k, claim="核对时序") for k in state.source_facts])
+        elif "assessments" in props:
+            out = dict(assessments=[dict(
+                evidence_id=k, action="uncertain", basis_ids=[k], finding="时间未明确",
+                affected_claim="发病时间", affects_primary=True,
+                query=dict(query_id=k, target_specialty="pulmonology", question="发病是否早于接触？"),
+            ) for k in state.source_facts])
+        else:
+            out = dict(primary_etiology="病因甲", anchor_stable=True)
+        return ModelResponse(parts=[ToolCallPart("final_result", out)])
+
+    plan = plan_mechanism_b_falsification(
+        state, reading=None, model=FunctionModel(respond), independent_model=FunctionModel(respond),
+        max_queries=1,
+    )
+    query, = plan.dispatched_queries
+    result = finalize_mechanism_b_falsification(
+        plan, dispatched=plan.dispatched_queries, responses=[QueryResponse(
+            query_id=query.query_id, target_specialty="pulmonology", status="not_recorded",
+            answer="时间未记录。",
+        )],
+    )
+    assert len(result.pivots) == 2
+    assert all(p.query_id == query.query_id and p.review == "not_recorded" and not p.withdrawn
+               for p in result.pivots)

@@ -20,6 +20,7 @@ from llm.client import ProgressCallback, run_agent_sync
 from mdd_orchestrator.html_renderer import render_clinical_html, render_mdd_html
 from mdd_orchestrator.treatment import treatment_lines
 from schemas.mdd_decision import MDDDecision, MDDTrace
+from schemas.mdd_state import workup_name
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,13 +130,25 @@ def generate_narrative_report(
                 label = "复评与随访"
             else:
                 label = {"essential": "病因核查", "targeted": "定向复核", "optional": "酌情检查"}[workup.priority]
-            groups.setdefault(label, []).append(workup.item)
+            text = workup.item
+            if workup.feasibility_note:
+                text += f"（{workup.feasibility_note}）"
+            groups.setdefault(label, []).append(text)
         actions = [
             f"**{label}**　{items[0]}" if len(items) == 1
             else f"**{label}**\n\n" + "\n".join(f"- {item}" for item in items)
             for label, items in groups.items()
         ]
         sections.append("## 后续安排\n\n" + "\n\n".join(actions))
+    covered = {w.item for w in decision_core.recommended_workups}
+    safety = decision_core.treatment_guidance.pre_treatment_safety if decision_core.treatment_guidance else ""
+    remaining = [
+        gap.item for gap in decision_core.pending_gaps
+        if workup_name(gap.item, is_pending=True) not in covered
+        and workup_name(gap.item, is_pending=True) not in safety
+    ]
+    if remaining:
+        sections.append("## 待回报项目\n\n" + "\n".join(f"- {item}" for item in remaining))
     if decision_core.treatment_guidance:
         sections.append(
             "## 治疗与随访\n\n"
@@ -157,6 +170,28 @@ def format_run_stem(trace: MDDTrace) -> str:
     case_label = _sanitize_filename_part(trace.case_id) or "case"
     safe_mode = trace.ablation_mode.replace("+", "_")
     return f"{case_label}_{trace.timestamp}_{safe_mode}_{trace.run_id}"
+
+
+def read_published_trace(directory: Path, case_id: str, mode: str) -> MDDTrace:
+    """检查已发布的五份产物和任务身份。损坏时禁止静默跳过或重采样。"""
+    stem = directory / directory.name
+    required = [Path(f"{stem}{suffix}") for suffix in (".md", ".html", "_decision.json", "_trace.json")]
+    required.append(directory / "clinical.html")
+    if any(not p.is_file() or not p.stat().st_size for p in required):
+        raise ValueError(f"已发布的结果不完整，请核对目录 {directory}")
+    report, research, decision, audit, clinical = required
+    trace = MDDTrace.model_validate_json(audit.read_bytes())
+    if (
+        trace.case_id != case_id or trace.decision.case_id != case_id or trace.case_views.case_id != case_id
+        or trace.ablation_mode != mode or trace.decision.ablation_mode != mode
+        or trace.metrics.ablation_mode != mode or format_run_stem(trace) != directory.name
+        or MDDDecision.model_validate_json(decision.read_bytes()) != trace.decision
+        or clinical.read_text(encoding="utf-8") != render_clinical_html(trace)
+        or research.read_text(encoding="utf-8") != render_mdd_html(trace)
+        or report.read_text(encoding="utf-8").strip() != trace.decision.narrative_report_md.strip()
+    ):
+        raise ValueError(f"已发布结果的病例、组别或决策记录不一致，请核对目录 {directory}")
+    return trace
 
 
 def save_mdd_outputs(

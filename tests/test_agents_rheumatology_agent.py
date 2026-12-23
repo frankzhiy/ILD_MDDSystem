@@ -368,7 +368,7 @@ def test_max_steps_limit_raises_usage_limit_exceeded() -> None:
 def test_infer_population_group_and_forwards_pediatric_guard() -> None:
     assert infer_population_group("67 岁") == "adult"
     assert infer_population_group("18岁") == "adult"
-    assert infer_population_group(None) == "adult"
+    assert infer_population_group(None) is None
     assert infer_population_group("12岁") == "pediatric"
     assert infer_population_group("8个月") == "pediatric"
 

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import asdict
 import copy
 from threading import Lock
 import time
@@ -226,6 +227,7 @@ def run_agent_sync(
             label,
             agent.model.model_name,
             model_settings,
+            asdict(usage_limits) if usage_limits is not None else None,
             user_prompt,
             agent.output_json_schema(),
             result_type.model_json_schema(),

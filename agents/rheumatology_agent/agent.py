@@ -26,6 +26,7 @@ from agents.specialist_runtime import (
     run_clinical_recheck_session,
     validate_fact_ids,
     validate_guideline_citations,
+    validate_pending_status,
 )
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
@@ -110,6 +111,7 @@ def _build_agent(
     model: Model,
     *,
     valid_fact_ids: Sequence[str],
+    pending: dict[str, str],
     retries: int,
 ) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
     agent = Agent(
@@ -128,6 +130,7 @@ def _build_agent(
         output: SpecialistOpinion,
     ) -> SpecialistOpinion:
         validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
+        validate_pending_status(validated, pending)
         validate_fact_ids(
             collect_opinion_fact_ids(validated),
             valid_fact_ids,
@@ -159,6 +162,7 @@ def run_rheumatology_review(
         agent = _build_agent(
             resolved_model,
             valid_fact_ids=_rheumatology_fact_ids(view),
+            pending={f.fact_id: f.content for f in view.clinical_facts if f.polarity == "pending"},
             retries=params.max_retries,
         )
         user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"

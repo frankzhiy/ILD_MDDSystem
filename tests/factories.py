@@ -7,6 +7,7 @@ from typing import Any
 
 from intake.parse import parse_ild_record
 from schemas.case_views import CaseInput, StructuredCaseRecord
+from tools.ragflow.retrieve import DocumentMeta, RetrievalResult, RetrievedChunk
 
 
 def make_ild_record_json(
@@ -251,3 +252,33 @@ def make_sample_intake(
         biopsy_result=pathology_result if include_pathology else None,
     )
     return parse_ild_record(case_input)
+
+
+def make_guideline_result(chunk_id: str = "chk-chair-01") -> RetrievalResult:
+    meta = DocumentMeta(
+        document_id="doc-001",
+        document_name="001_ATS_ERS_ILD_2022.pdf",
+        doc_role="临床诊疗证据",
+        clinical_stages=("诊断与鉴别",),
+        disease_domains=("通用ILD",),
+        special_scenarios=("常规",),
+        population="成人",
+        region_scope="国际",
+        evidence_level="循证临床指南",
+        publication_year=2022,
+    )
+    chunk = RetrievedChunk(
+        chunk_id=chunk_id,
+        document_id="doc-001",
+        document_name="001_ATS_ERS_ILD_2022.pdf",
+        content="Multidisciplinary discussion improves diagnostic confidence in fibrotic ILD.",
+        similarity=0.88,
+        meta=meta,
+    )
+    return RetrievalResult(
+        query="MDD fibrotic ILD diagnostic criteria",
+        chunks=[chunk],
+        applied_stage="strict",
+        matched_document_count=1,
+        note=None,
+    )

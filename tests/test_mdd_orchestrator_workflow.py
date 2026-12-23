@@ -249,7 +249,7 @@ def _reading_args(
                 "status": "unassessable",
                 "expiratory_confirmed": None,
                 "severity": None,
-                "unassessable_reason": "未提供呼气相序列，无法直接确认空气潴留。",
+                "unassessable_reason": "现有观察无法直接确认空气潴留。",
                 "supporting_fact_ids": [],
             },
             "three_density_sign": {
@@ -635,6 +635,8 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     assert "reporter" in trace.llm_metadata
     assert any(c.label == "reporter" for c in trace.metrics.llm_calls)
     assert out_dir.name.endswith(trace.run_id)
+    from mdd_orchestrator.reporter import read_published_trace
+    assert read_published_trace(out_dir, views.case_id, "A").run_id == trace.run_id
     assert json.loads((out_dir / f"{out_dir.name}_decision.json").read_text())["metrics"] == trace.metrics.model_dump()
     assert trace.case_views.radiology_view.hrct_dicom_path is None
     for path in out_dir.iterdir():
@@ -1128,7 +1130,8 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
     assert "Q1" in trace.radiology_reading_latest.other_findings.pulmonary_artery.supporting_fact_ids
 
 
-def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_llm_metrics() -> None:
+@pytest.mark.parametrize("repeat", [True, False])
+def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> None:
     backfill_calls = 0
 
     def _counting_radiology_model() -> FunctionModel:
@@ -1182,7 +1185,7 @@ def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_ll
                                         "query_id": qid,
                                         "target_specialty": "radiology",
                                         "intent": "consult",
-                                        "question": "请复核胸膜下分布。",
+                                        "question": "请复核胸膜下分布。" if repeat or round_num == 1 else "请复核上叶分布。",
                                         "context_fact_ids": ["S1"],
                                         "source_specialties": ["pulmonology"],
                                     }
@@ -1255,8 +1258,8 @@ def test_workflow_runs_final_backfill_once_concurrent_with_merge_and_captures_ll
             "chair": _two_round_chair(),
         },
     )
-    assert trace.metrics.recheck_calls_by_specialty == {"radiology": 2}
-    # 初评 1 次 + 仲裁结束后与 evidence_merge 并行更新最终表 1 次（跳过中间轮次多余回填）
+    assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1 if repeat else 2}
+    # 初评与仲裁结束后各回填一次，跳过中间轮次。
     assert backfill_calls == 2
     assert trace.radiology_reading_initial is not None
     assert trace.radiology_reading_latest is not None
@@ -1613,3 +1616,164 @@ def test_corrected_evidence_is_reassessed_before_c_and_never_restored_in_termina
     assert trace.decision.final_stage == 3
     assert trace.decision.conclusions[0].supporting_fact_ids == ["R2"]
     assert not trace.conflicts
+
+
+def test_last_round_returns_only_verified_targets_to_dependent_specialist():
+    def radiology(messages, info):
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        if "updated_opinion" in props:
+            assert "Q1.2" in str(messages)
+            return ModelResponse(parts=[ToolCallPart("final_result", {
+                "responses": [
+                    dict(query_id="Q1", target_specialty="radiology", status="excluded",
+                         answer="未见该征象。", supporting_fact_ids=["CT1"]),
+                    dict(query_id="Q1.2", target_specialty="radiology", status="limited_by_exam",
+                         answer="呼气相无法核实。"),
+                ],
+            })])
+        if "pattern_synthesis" in props:
+            return ModelResponse(parts=[ToolCallPart("final_result", _reading_args(fact_ids=["CT1"]))])
+        return _specialist_model("radiology").function(messages, info)
+
+    def clinical(messages, info):
+        if "updated_opinion" in info.output_tools[0].parameters_json_schema["properties"]:
+            text = str(messages)
+            assert "未见该征象" in text and "CT1" in text and "呼气相无法核实" not in text
+            return ModelResponse(parts=[ToolCallPart("final_result", {
+                "responses": [dict(query_id="Q1.rheumatology", target_specialty="rheumatology",
+                                   status="confirmed", answer="撤回相关推断。", supporting_fact_ids=["R2"])],
+                "updated_opinion": dict(clinical_summary="撤回依赖该征象的推断。", differential_diagnoses=[],
+                                        cross_specialty_queries=[]),
+            })])
+        return _specialist_model("rheumatology").function(messages, info)
+
+    trace, _ = run_mdd_workflow(
+        case_views=_make_views(), ablation_mode="A", max_rounds=1, save_outputs=False,
+        retriever=_StubRetriever(), ct_session=_StubCTSession(), role_configs=_role_configs(),
+        role_models={
+            "radiology": FunctionModel(radiology), "rheumatology": FunctionModel(clinical),
+            "pulmonology": _specialist_model("pulmonology"), "reporter": _reporter_model_for_workflow(),
+            "chair": _chair_model_for_workflow(dispatch_round1=[
+                dict(query_id="Q1", target_specialty="radiology", question="原观察有无该征象？",
+                     additional_questions=["呼气相是否支持？"], reassess_by=["rheumatology"])
+            ]),
+        },
+    )
+    assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1, "rheumatology": 1}
+    assert [r.status for r in trace.arbitration_rounds[0].responses] == [
+        "excluded", "limited_by_exam", "confirmed",
+    ]
+    assert "撤回" in trace.latest_opinions["rheumatology"].clinical_summary
+    assert "撤回" not in trace.initial_opinions["rheumatology"].clinical_summary
+
+
+@pytest.mark.parametrize("include_available", [False, True])
+def test_partial_ct_catalog_answers_only_missing_requests_directly(include_available, tmp_path):
+    from tools.ct_input import DicomSeriesInfo, SeriesParameters
+
+    session = _StubCTSession()
+    session._series = DicomSeriesInfo(
+        **session.series_info.model_dump(),
+        parameters=SeriesParameters(
+            uid="1.2.3.9", number="9", manufacturer="GE", model="CT", plane="轴位",
+            frames=400, thickness_mm=1.0, pixel_spacing_mm=(0.7, 0.7), spacing_tag_mm=1.0,
+            spacing_mm=1.0, spacing_source="位置", kernel="LUNG", kernel_type="肺核",
+            window_center=-600, window_width=1500, acquisition="吸气、仰卧",
+        ),
+    )
+    queries = [
+        dict(query_id="EXP", target_specialty="radiology", question="调阅呼气相核实空气潴留。",
+             required_ct_view="呼气相"),
+        dict(query_id="PRONE", target_specialty="radiology", question="调阅俯卧位核实背侧影。",
+             required_ct_view="俯卧位"),
+    ]
+    if include_available:
+        queries.insert(1, dict(query_id="Q1", target_specialty="radiology", intent="verify_conflict",
+                               question="核查吸气相小叶中心结节。", required_ct_view="吸气相"))
+
+    calls = []
+    def radiology(messages, info):
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        if "updated_opinion" in props:
+            assert include_available and "调阅呼气相核实" not in str(messages)
+            calls.append("recheck")
+        if "pattern_synthesis" in props:
+            calls.append("sheet")
+        return _specialist_model("radiology").function(messages, info)
+
+    chair_model = _chair_model_for_workflow(dispatch_round1=queries)
+
+    def chair(messages, info):
+        assert "呼气相（本次未提供）" in str(messages)
+        return chair_model.function(messages, info)
+
+    trace, out_dir = run_mdd_workflow(
+        case_views=_make_views(), ablation_mode="A", max_rounds=2, save_outputs=True, output_dir=tmp_path,
+        retriever=_StubRetriever(), ct_session=session, role_configs=_role_configs(),
+        role_models={
+            "radiology": FunctionModel(radiology), "rheumatology": _specialist_model("rheumatology"),
+            "pulmonology": _specialist_model("pulmonology"), "reporter": _reporter_model_for_workflow(),
+            "chair": FunctionModel(chair),
+        },
+    )
+    html = (out_dir / f"{out_dir.name}.html").read_text()
+    assert "呼气相（本次未提供）" in html and "俯卧位（本次未提供）" in html
+    answers = trace.arbitration_rounds[0].responses
+    assert [a.query_id for a in answers] == [q["query_id"] for q in queries]
+    for response, target in [(answers[0], "呼气相"), (answers[-1], "俯卧位")]:
+        assert response.status == "limited_by_exam" and not response.supporting_fact_ids
+        assert f"本次未提供{target}序列" in response.answer
+    assert trace.metrics.ct_probes_pass1 == 5
+    assert trace.metrics.ct_probes_pass2 == int(include_available)
+    assert calls.count("sheet") == 1 + int(include_available)
+    assert trace.metrics.recheck_calls_by_specialty.get("radiology", 0) == int(include_available)
+    scan = trace.radiology_reading_latest.scan_info
+    assert scan.expiratory_phase == scan.prone_scan == "not_provided"
+    assert scan.inspiratory_phase == scan.supine_scan == "reviewed"
+    if include_available:
+        assert answers[1].supporting_fact_ids == ["CT7"]
+    else:
+        assert len(trace.arbitration_rounds) == 1
+        assert trace.latest_opinions["radiology"] == trace.initial_opinions["radiology"]
+
+
+@pytest.mark.parametrize("failure", ["open_ct_session", "run_ct_quant"])
+def test_ct_preparation_failure_precedes_specialist_calls(monkeypatch, failure):
+    import mdd_orchestrator.workflow as workflow
+
+    started, closed = [], []
+    session = _StubCTSession()
+    session.close = lambda: closed.append(True)
+
+    def fail(*args, **kwargs):
+        raise ValueError("影像准备失败")
+
+    monkeypatch.setattr(workflow, "open_ct_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(workflow, failure, fail)
+    for role in ("pulmonology", "rheumatology", "radiology"):
+        monkeypatch.setattr(workflow, f"run_{role}_review", lambda *a, **kw: started.append(True))
+    with pytest.raises(ValueError, match="影像准备失败"):
+        run_mdd_workflow(
+            case_views=_make_views(), retriever=_StubRetriever(), save_outputs=False,
+            role_configs=_role_configs(), role_models=_ablation_models(),
+        )
+    assert not started
+    assert closed == ([True] if failure == "run_ct_quant" else [])
+
+
+def test_paired_workflow_rejects_changed_inputs_or_budget():
+    from uuid import uuid4
+    from mdd_orchestrator.workflow import PairedRun
+
+    views = _make_views(has_hrct=False)
+    with PairedRun(uuid4().hex) as paired:
+        kwargs = dict(
+            paired=paired, case_views=views, max_rounds=1, max_ct_probes=1, save_outputs=False,
+            retriever=_StubRetriever(), role_configs=_role_configs(), role_models=_ablation_models(),
+        )
+        run_mdd_workflow(**kwargs, ablation_mode="A")
+        shared, _ = run_mdd_workflow(**kwargs, ablation_mode="A+C")
+        assert any(c.shared_from == "A" for c in shared.metrics.llm_calls)
+        for change in ({"case_views": _make_views()}, {"max_rounds": 2}, {"max_ct_probes": 2}):
+            with pytest.raises(ValueError, match="同一配对"):
+                run_mdd_workflow(**{**kwargs, **change}, ablation_mode="A+B")

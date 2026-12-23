@@ -10,11 +10,11 @@ import re
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 from pydicom import dcmread
 from scipy.ndimage import binary_fill_holes
 
-from configs.ct_reader_config import CTReaderConfig
+from configs.ct_reader_config import CTReaderConfig, load_ct_reader_config
 from tools.ct_reader import (
     CTReadSession,
     CTSeriesInfo,
@@ -67,6 +67,7 @@ _INSP_RE = re.compile(
     re.I,
 )
 _PRONE_RE = re.compile(r"(?<![A-Z])PRONE(?![A-Z])|俯卧", re.I)
+_SUPINE_RE = re.compile(r"(?<![A-Z])SUPINE(?![A-Z])|仰卧", re.I)
 _CONTRAST_DESC_RE = re.compile(
     r"(?<![A-Z])(?:C\+|CE|CTA|CTPA|ANGIO|ARTERIAL|VENOUS|PORTAL|DELAY(?:ED)?|ENHANCED)(?![A-Z])"
     r"|\d+(?:\.\d+)?\s*CC(?:'?S)?(?:\s*/\s*|\s+)SEC|增强|动脉期|静脉期|造影",
@@ -106,6 +107,13 @@ class SeriesParameters(BaseModel):
     lung_air_volume_l: float | None = None
     lung_mean_hu: float | None = None
     is_local_fov: bool = False
+
+    @computed_field
+    @property
+    def reference(self) -> str:
+        """检查内序列代号。区分同号序列，不将原始 UID 放进工具参数。"""
+        uid = _research_uid(self.uid)
+        return "D" + sha256(f"{uid}|{self.plane}|{self.number}".encode()).hexdigest()[:10]
 
 
 class DicomSeriesInfo(CTSeriesInfo):
@@ -334,8 +342,18 @@ def _parse_acquisition_labels(tags: object, description: str) -> str:
     elif has_insp and not has_exp:
         acquisition.append("吸气")
 
-    if tags.get("PatientPosition") in ("HFP", "FFP") or _PRONE_RE.search(description):
-        acquisition.append("俯卧")
+    position = str(tags.get("PatientPosition", "")).strip().upper()
+    positions = set()
+    if position in ("HFP", "FFP") or _PRONE_RE.search(description):
+        positions.add("俯卧")
+    if position in ("HFS", "FFS") or _SUPINE_RE.search(description):
+        positions.add("仰卧")
+    if position in ("HFDR", "HFDL", "FFDR", "FFDL"):
+        positions.add("侧卧")
+    if len(positions) == 1:
+        acquisition.extend(positions)
+    elif positions:
+        acquisition.append("体位标注冲突")
 
     if tags.get("ContrastBolusAgent"):
         acquisition.append("有对比剂记录")
@@ -832,22 +850,23 @@ def single_study_series(root: Path) -> list[CTSeriesStack]:
     return studies[0].series
 
 
+def _research_uid(uid: str) -> str:
+    if not uid or re.fullmatch(r"anon-[a-f0-9]{24}", uid):
+        return uid
+    return "anon-" + sha256(uid.encode()).hexdigest()[:24]
+
+
 def research_series(info: CTSeriesInfo) -> CTSeriesInfo:
     """只保留选片所需参数与稳定的伪名关联，避免写出 DICOM 标识。"""
-
-    def token(uid: str) -> str:
-        if not uid or re.fullmatch(r"anon-[a-f0-9]{24}", uid):
-            return uid
-        return "anon-" + sha256(uid.encode()).hexdigest()[:24]
 
     clean = info.model_copy(deep=True)
     clean.source_path = ""
     clean.patient_key = ("", "")
     clean.patient_name = ""
-    clean.study_uid = token(info.study_uid)
+    clean.study_uid = _research_uid(info.study_uid)
     if isinstance(clean, DicomSeriesInfo):
         for item in [clean.parameters, *clean.alternatives]:
-            item.uid = token(item.uid)
+            item.uid = _research_uid(item.uid)
     return clean
 
 
@@ -855,14 +874,77 @@ def research_stack(stack: CTSeriesStack) -> CTSeriesStack:
     return replace(stack, info=research_series(stack.info))
 
 
+class CTStudySession:
+    """本次检查只保留一个活动阅片器。主序列独立于当前调阅的序列。"""
+
+    def __init__(
+        self, stacks: Sequence[CTSeriesStack], *, config: CTReaderConfig | None, use_cache: bool,
+    ):
+        if len({s.info.study_uid for s in stacks}) != 1:
+            raise ValueError("只允许调阅同一次检查的序列")
+        selected = select_visual_series(stacks)
+        self.config = config if config is not None else load_ct_reader_config()
+        self._use_cache = use_cache
+        self._stacks = {s.info.parameters.reference: research_stack(s) for s in stacks}
+        if len(self._stacks) != len(stacks):
+            raise ValueError("序列代号存在歧义，无法安全切换图像")
+        self.series_info = research_series(selected.info)
+        self._reader: CTReadSession | None = None
+        self._active: str | None = None
+        self._closed = False
+
+    def select_primary(self, reference: str) -> None:
+        if self._closed or self._reader is not None:
+            raise RuntimeError("开始阅片后不能重新选择主序列")
+        if reference not in self._stacks:
+            raise ValueError("主序列不在本次目录中")
+        self.series_info = self._stacks[reference].info.model_copy(update={
+            "selection_basis": "影像科依据本次检查目录选择",
+            "alternatives": [s.info.parameters for k, s in self._stacks.items() if k != reference],
+        })
+
+    def reader(self, reference: str | None = None) -> CTReadSession:
+        if self._closed:
+            raise RuntimeError("本次阅片已结束")
+        key = reference or self.series_info.parameters.reference
+        if key not in self._stacks:
+            raise ValueError("序列不在本次目录中")
+        if self._reader is None or key != self._active:
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
+            self._reader = CTReadSession(
+                series_stack=self._stacks[key], config=self.config, use_cache=self._use_cache,
+            )
+            self._active = key
+        return self._reader
+
+    def read_overview(self, *, prompt: str | None = None):
+        return self.reader().read_overview(prompt=prompt)
+
+    def ask(self, question: str):
+        return self.reader().ask(question)
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
 def open_ct_session(
     image_path: str | Path, *, config: CTReaderConfig | None = None
-) -> CTReadSession:
+) -> CTReadSession | CTStudySession:
     """目录按去重与过滤后的序列选片，单文件沿用阅片工具的 NIfTI 入口。"""
     resolved = Path(image_path).expanduser().resolve()
     if resolved.is_dir():
-        stack = select_visual_series(single_study_series(resolved))
-        return CTReadSession(series_stack=research_stack(stack), config=config, use_cache=True)
+        return CTStudySession(single_study_series(resolved), config=config, use_cache=True)
     session = CTReadSession(resolved, config=config, use_cache=True)
     # NIfTI 路径由会话内部独立持有，首次读取前移除对外元数据中的路径。
     session.series_info.patient_key = ("", "")

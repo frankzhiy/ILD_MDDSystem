@@ -30,7 +30,6 @@ def test_demo_always_uses_cache_closes_model_and_rejects_removed_flag(
     study = SimpleNamespace(patient_name="TEST", patient_key=("P01", ""), study_uid="1.2.3", series=[])
     monkeypatch.setattr(demo, "_select_study", lambda _: study)
     stack = SimpleNamespace(paths=[], info=None)
-    monkeypatch.setattr(demo, "research_stack", lambda selected: selected)
     monkeypatch.setattr(demo, "select_visual_series", lambda _: stack)
     monkeypatch.setattr(demo, "select_quant_series", lambda _: stack)
     for loader in ("load_llm_config", "load_ct_reader_config", "load_ct_quant_config"):
@@ -51,7 +50,7 @@ def test_demo_always_uses_cache_closes_model_and_rejects_removed_flag(
     measure = Mock(return_value=SimpleNamespace(cached=False))
     session = Mock(side_effect=RuntimeError("stop before inference"))
     monkeypatch.setattr(demo, "run_ct_quant", measure)
-    monkeypatch.setattr(demo, "CTReadSession", session)
+    monkeypatch.setattr(demo, "CTStudySession", session)
     with pytest.raises(RuntimeError, match="stop before inference"):
         demo.main()
     assert measure.call_args.kwargs["use_cache"] is True

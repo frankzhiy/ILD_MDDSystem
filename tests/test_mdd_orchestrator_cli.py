@@ -488,3 +488,42 @@ def test_paired_resume_preserves_branches_and_reports(
             json.loads(f.read_text())["pair_id"] for f in root.glob("*/*/*_trace.json")
         ]
         assert len(ids) == 8 and len(set(ids)) == 2
+
+
+def test_single_resume_after_publication_only_repairs_index(tmp_path, monkeypatch):
+    from mdd_orchestrator.reporter import save_mdd_outputs
+
+    source = tmp_path / "cases" / "sample.json"
+    source.parent.mkdir()
+    source.write_text(json.dumps(make_ild_record_json()))
+    monkeypatch.setattr(cli, "_DEFAULT_CASES_DIR", source.parent)
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **kw: True)
+    original = cli._append_local_case_index
+
+    def publish(**kwargs):
+        trace = _fake_trace(kwargs["case_input"].case_id)
+        trace.run_id = kwargs["run_uuid"].hex[:12]
+        trace.ablation_mode = trace.metrics.ablation_mode = trace.decision.ablation_mode = "A"
+        return trace, save_mdd_outputs(trace, kwargs["output_dir"])
+
+    def interrupted(**kw):
+        original(**kw)
+        raise RuntimeError("登记后中断")
+
+    def forbidden(**kw):
+        pytest.fail("已完成的运行不应重新调用")
+
+    args = [str(source), "--no-dicom", "--output-dir", str(tmp_path / "out")]
+    monkeypatch.setattr(cli, "run_mdd_workflow", publish)
+    monkeypatch.setattr(cli, "_append_local_case_index", interrupted)
+    # 模拟成功调用已经产生本地断点。
+    root = cli._checkpoint_root(tmp_path / "out", source, None, "P01", "A", 2, None)
+    (root / ("1" * 32)).mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="登记后中断"):
+        cli.main([*args, "--case-id", "P01", "--resume"])
+    monkeypatch.setattr(cli, "_append_local_case_index", original)
+    monkeypatch.setattr(cli, "run_mdd_workflow", forbidden)
+    cli.main([*args, "--case-id", "P01", "--resume"])
+    with (tmp_path / "case_run_index.csv").open(encoding="utf-8-sig") as fp:
+        assert len(list(csv.DictReader(fp))) == 1
+    assert not list(root.iterdir())

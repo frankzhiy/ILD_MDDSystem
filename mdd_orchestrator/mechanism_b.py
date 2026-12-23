@@ -90,6 +90,8 @@ def _validate_candidate_query(
     clinical_ids: set[str],
 ) -> TargetedQuery:
     errors: list[str] = []
+    if query.additional_questions or query.reassess_by:
+        errors.append("一项观察只核查一个具体目标，专科意见由核实后的修订环节处理。")
     if query.target_specialty not in active_set:
         errors.append(
             f"机制 B 核查目标专科 {query.target_specialty!r} 未参会（参会：{sorted(active_set)}）。"
@@ -184,7 +186,13 @@ def _review_claims(
                     a.alternative.evidence_ids if a.alternative else []
                 )
                 validate_fact_ids(refs, set(index), context_label="客观观察")
-                if a.action == "uncertain" and a.query:
+                if set(a.affected_answer_ids) - {r["query_id"] for r in payload["previous_answers"]}:
+                    raise ModelRetry("仅可纠正当前已提供的答复。")
+                if {(d.specialty, d.diagnosis) for d in a.affected_diagnoses} - {
+                    (spec, d.diagnosis) for spec, op in state.latest_opinions.items() for d in op.differential_diagnoses
+                }:
+                    raise ModelRetry("受影响的候选必须使用专科给出的原诊断名称。")
+                if a.query:
                     a.query = _validate_candidate_query(
                         a.query,
                         state=state,
@@ -239,9 +247,9 @@ def plan_mechanism_b_falsification(
         "recheck_materials": recheck_materials(state),
         "board_clinical_fact_ids": sorted(clinical_ids),
         "previous_answers": [
-            r.model_dump(exclude={"query_id", "supporting_fact_ids"}, exclude_defaults=True)
-            for rnd in state.arbitration_rounds
-            for r in rnd.responses
+            {"question": q.question, **r.model_dump(exclude={"supporting_fact_ids"}, exclude_defaults=True)}
+            for rnd in state.arbitration_rounds for q in rnd.dispatched_queries
+            for r in rnd.responses if r.query_id == q.query_id
         ],
     }
     clarifications = {}
@@ -300,7 +308,11 @@ def plan_mechanism_b_falsification(
     if not draft.candidates:
         return MechanismBPlan(baseline_state=None)
 
-    snapshot = build_anchor_free_evidence_snapshot(state, index)
+    blind_index = {
+        k: v.model_copy(update={"statement": clarifications[k].observed}) if k in clarifications else v
+        for k, v in index.items()
+    }
+    snapshot = build_anchor_free_evidence_snapshot(state, blind_index)
     probes = [(snapshot, BASELINE_LABEL)]
     for item in draft.candidates:
         masked = without_observations(
@@ -357,14 +369,27 @@ def plan_mechanism_b_falsification(
             pivot, a.basis_ids, index
         ):
             # 同源记录足以纠正误引，不能自证这项观察已被推翻。
-            a = a.model_copy(update={"action": "uncertain", "query": None})
+            a = a.model_copy(update={"action": "uncertain"})
         pivot.assessment = a
         # 临床判断可以保留，但实际观察的范围始终以影像科核对结果为准。
         if note := clarifications.get(pivot.evidence.evidence_id):
             pivot.verified_observation = note.observed
         if a.action != "retain":
             pivot.concerns.append(a.finding)
-        if a.action == "uncertain" and a.query and (pivot.flipped or a.affects_primary):
+        if not a.query:
+            pivot.dispatch_reason = "未提出新增核查"
+        elif not (pivot.flipped or a.affects_primary):
+            pivot.dispatch_reason = "不影响主要判断"
+        elif reply := next((
+            r for rnd in reversed(state.arbitration_rounds) for q in rnd.dispatched_queries
+            for r in rnd.responses if r.query_id == q.query_id and r.target_specialty == q.target_specialty
+            and a.query.can_reuse(q, r)
+        ), None):
+            pivot.dispatch_reason = f"相同材料已有答复 {reply.query_id}"
+            pivot.review = reply.status
+            if reply.status == "excluded":
+                pivot.exclusion_ids = reply.supporting_fact_ids
+        else:
             eligible.append((pivot, a.query))
 
     # 优先覆盖不同的诊断问题。同等影响时沿用主持人的排序。
@@ -381,9 +406,22 @@ def plan_mechanism_b_falsification(
             ),
         )
         pivot, query = eligible.pop(best)
+        pivot.dispatch_reason = "可核查且影响主要判断"
         covered.update(pivot.flipped_axes)
         pivot.query_id = f"B-{pivot.evidence.evidence_id}"
         queries.append(query.model_copy(update={"query_id": pivot.query_id}))
+        # 同批重复的核查共享一次真实答复，即使刚好用完名额也不能丢失关联。
+        others = []
+        for related, candidate in eligible:
+            if candidate.identity() == query.identity():
+                related.query_id = pivot.query_id
+                related.dispatch_reason = "同批相同问题已派发"
+                covered.update(related.flipped_axes)
+            else:
+                others.append((related, candidate))
+        eligible = others
+    for pivot, _ in eligible:
+        pivot.dispatch_reason = "本次核查预算已用尽"
     # 仅允许引用扰动前确有专科支持的替代判断。按原始事实排除同源转述。
     alternatives = {}
     for pivot in pivots:
@@ -479,11 +517,13 @@ def revise_affected_summaries(
     changes: dict[Specialty, list[str]] = {}
     for pivot in result.pivots:
         review = pivot.assessment
-        if not review or review.action not in ("limit", "correct", "withdraw"):
+        if not review or not (pivot.withdrawn or review.action in ("limit", "correct", "withdraw")):
             continue
+        reply = next((r for r in result.responses if r.query_id == pivot.query_id), None)
+        basis = reply.answer if reply and pivot.withdrawn else review.finding
         for role in opinions:
             if role in review.affected_summaries:
-                changes.setdefault(role, []).append(review.finding)
+                changes.setdefault(role, []).append(basis)
     if not changes:
         return opinions
 

@@ -11,7 +11,9 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from intake.run import run_intake
 from mdd_orchestrator import cli
+from mdd_orchestrator.reporter import read_published_trace
 
 
 def _require_reader() -> None:
@@ -39,24 +41,49 @@ def main(argv: list[str] | None = None) -> None:
     if not rows:
         parser.error("病例清单为空。")
 
-    ready = False
     arms = cli._ABLATION_MODES if args.mode == "paired" else (args.mode,)
-    for pos, row in enumerate(rows, 1):
-        case_id = row["case_id"].strip()
-        print(f"\n[{pos}/{len(rows)}] {case_id}  {args.mode}", flush=True)
-        source = cli._resolve_case_file(row["source_file"])
+    jobs = []
+    seen_cases, seen_files = set(), set()
+    for row in rows:
+        case_id = (row.get("case_id") or "").strip()
+        name = (row.get("source_file") or "").strip()
+        if not case_id or not name:
+            parser.error("病例清单每行必须有研究编号和文件名。")
+        source = cli._resolve_case_file(name)
+        if case_id in seen_cases or source.resolve() in seen_files:
+            parser.error("病例清单有重复编号或重复文件，请核对。")
+        seen_cases.add(case_id)
+        seen_files.add(source.resolve())
         image = cli._find_matching_dicom(source)
         if not image:
             parser.error(f"{case_id} 未匹配到影像。已停止，补齐后可重新运行。")
+        case, _ = cli._load_input(source, dicom_path=image, case_id_override=case_id)
+        if case is not None:
+            run_intake(case)
         key = cli._checkpoint_root(args.output_dir, source, image, case_id, args.mode, 2, None).name
         output = args.output_dir / key[:16]
         pending = cli._latest_pending(output / ".pending" / key)
-        if not pending and all(any((output / arm).glob("*/*_trace.json")) for arm in arms):
-            print(f"保留已完成结果 {output}")
-            continue
-        if not ready:
-            _require_reader()
-            ready = True
+        if not pending:
+            published = {}
+            for arm in arms:
+                for directory in (output / arm).glob("*"):
+                    if directory.is_dir() and not directory.name.startswith("."):
+                        trace = read_published_trace(directory, case_id, arm)
+                        published.setdefault(trace.pair_id, set()).add(arm)
+            if published:
+                if len(published) != 1 or not all(
+                    set(arms) == done and bool(pair) == (args.mode == "paired")
+                    for pair, done in published.items()
+                ):
+                    raise ValueError("批次产物缺组或配对编号不一致，未找到可续跑的断点。")
+                print(f"保留已完成结果 {output}")
+                continue
+        jobs.append((case_id, source, image, output, pending))
+
+    if jobs:
+        _require_reader()
+    for pos, (case_id, source, image, output, pending) in enumerate(jobs, 1):
+        print(f"\n[{pos}/{len(jobs)}] {case_id}  {args.mode}", flush=True)
         flags = ["--paired"] if args.mode == "paired" else ["--mode", args.mode]
         cli.main([
             str(source), "--case-id", case_id, "--dicom", str(image),

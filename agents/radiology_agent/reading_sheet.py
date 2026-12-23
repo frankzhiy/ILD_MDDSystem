@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
+import re
 
 from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models import Model
@@ -18,7 +19,6 @@ from schemas.radiology_reading import (
     HRCTReadingAssessment,
     HRCTReadingRecord,
     HRCTScanInfo,
-    ScanPhaseAnnotation,
     SubfieldYesNo,
     SubpleuralSparingStatus,
     collect_reading_fact_ids,
@@ -26,7 +26,7 @@ from schemas.radiology_reading import (
 from schemas.mdd_state import QueryResponse, TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_input import DicomSeriesInfo
-from tools.ct_metadata import format_scan_metadata_for_agent
+from tools.ct_metadata import VIEW_LABELS, ct_view_status, format_observations, format_scan_metadata_for_agent
 from tools.ct_quant.schema import (
     CTQuantRecord,
     format_quant_for_prompt,
@@ -76,11 +76,6 @@ _SUBFIELD_YN_LABELS: dict[SubfieldYesNo, str] = {
     "yes": "是",
     "no": "否",
     "not_specified": "未细化",
-}
-
-_PHASE_LABELS: dict[ScanPhaseAnnotation, str] = {
-    "annotated_present": "已提供",
-    "not_annotated": "未提供",
 }
 
 _QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -221,9 +216,9 @@ _ESOPH_STATUS = {
 
 _BACKFILL_SYSTEM_PROMPT = """将本次图像观察、三维测量和定向复核结果整理为医生可逐项核对的 HRCT 阅片记录。模式与鉴别顺序沿用影像科定稿。记录每项判断的实际来源，临床说明使用自然中文，编号单独溯源。
 
-先分清来源。原始图像观察和三维测量记录实际所见，病例讨论、复核答复和既往阅片表记录医师对资料的解释。复核可以修订判断，新增所见则需要对应的原始观察。核对文末的对照表，直接按同一行引用的原始记录判断每个事实有无出处。征象定义、空间关系、相对分布和时间变化各自需要对应记录。仅当关键细节被写成已观察到、而原始记录未如此描述时，列出差异并给出可信的所见。
+先分清来源。原始图像观察和三维测量记录实际所见，病例讨论、复核答复和既往阅片表记录医师对资料的解释。复核可以修订判断，新增所见则需要对应的原始观察。核对文末的对照表，直接按同一行引用的原始记录判断每个事实有无出处。征象定义、空间关系、相对分布和时间变化各自需要对应记录。原句混入病因解释、判断或未经证实的细节时，列出差异，给出可据实引用的客观所见和局限。
 
-先核对所见的解剖范围与成像条件，再区分记录状态。明确观察到的征象记为有。相关区域能够可靠评价且明确未见时才记为明确无。能够评价但材料中没有肯定或否定描述时记为未见报告。采集、显示或证据本身不足以分辨目标征象时记为受限无法评估。只为受限的项目简述直接原因，局部限制仅作用于它所影响的判断。
+先核对所见的解剖范围与成像条件，再区分记录状态。明确观察到的征象记为有。相关区域能够可靠评价且明确未见时才记为明确无。能够评价但材料中没有肯定或否定描述时记为未见报告。采集、显示或证据本身不足以分辨目标征象时记为受限无法评估。只为受限的项目简述直接原因，局部限制仅作用于它所影响的判断。以本次目录和实际观察为准。标注不明、疑似或尚未调阅均不能写成未提供。确认时相相关所见时引用对应序列的观察。
 
 主要征象存在时再记录其细分特征，未描述的属性保留为未细化。主要征象未确立时留空下属属性。分布与吸气质量同样区分未明确和客观受限。血管径线与比值结合实际测量方法、扫描条件、患者特征和图像形态综合判断。不同测量口径明显不一致时，保留影响判读的差异。
 
@@ -313,31 +308,22 @@ def build_scan_info(
     case_id: str,
     view: RadiologyView,
     series: CTSeriesInfo | None,
+    ct_trace: Sequence[CTObservationRecord] = (),
 ) -> HRCTScanInfo:
     """从基础人口学锚点与 CT 序列元信息确定性构建患者及扫描技术块。"""
     anchors = view.base_anchors
+    views = {
+        "inspiratory_phase": ct_view_status(series, "吸气相", ct_trace)[0],
+        "expiratory_phase": ct_view_status(series, "呼气相", ct_trace)[0],
+        "supine_scan": ct_view_status(series, "仰卧位", ct_trace)[0],
+        "prone_scan": ct_view_status(series, "俯卧位", ct_trace)[0],
+    }
     if series is None:
-        return HRCTScanInfo(
-            case_id=case_id,
-            sex=anchors.sex,
-            age=anchors.age,
-        )
-
+        return HRCTScanInfo(case_id=case_id, sex=anchors.sex, age=anchors.age, **views)
     if isinstance(series, DicomSeriesInfo):
         p = series.parameters
         device = f"{p.manufacturer} {p.model}".strip() or None
         kernel = f"{p.kernel}（{p.kernel_type}）" if p.kernel else p.kernel_type
-        available = [p, *series.alternatives]
-        expiratory: ScanPhaseAnnotation = (
-            "annotated_present"
-            if any("呼气" in item.acquisition for item in available)
-            else "not_annotated"
-        )
-        prone: ScanPhaseAnnotation = (
-            "annotated_present"
-            if any("俯卧" in item.acquisition for item in available)
-            else "not_annotated"
-        )
         return HRCTScanInfo(
             case_id=case_id,
             sex=anchors.sex,
@@ -349,8 +335,7 @@ def build_scan_info(
             slice_thickness_mm=p.thickness_mm,
             slice_spacing_mm=p.spacing_mm,
             reconstruction_kernel=kernel,
-            expiratory_phase=expiratory,
-            prone_scan=prone,
+            **views,
         )
 
     return HRCTScanInfo(
@@ -364,8 +349,7 @@ def build_scan_info(
         slice_thickness_mm=_parse_thickness(series.thickness),
         slice_spacing_mm=None,
         reconstruction_kernel=series.kernel or None,
-        expiratory_phase="not_annotated",
-        prone_scan="not_annotated",
+        **views,
     )
 
 
@@ -376,9 +360,10 @@ def finalize_reading_record(
     view: RadiologyView,
     series: CTSeriesInfo | None,
     quant_record: CTQuantRecord | None,
+    ct_trace: Sequence[CTObservationRecord] = (),
 ) -> HRCTReadingRecord:
     """将代码确定的扫描技术信息与 Q1 肺动脉客观实测备注合并到结构化阅片记录中（不覆写判定状态）。"""
-    scan_info = build_scan_info(case_id, view, series)
+    scan_info = build_scan_info(case_id, view, series, ct_trace)
     other = assessment.other_findings
     if quant_record is not None:
         v = quant_record.vessels
@@ -405,14 +390,30 @@ def finalize_reading_record(
         )
         other = other.model_copy(update={"pulmonary_artery": updated_pa})
 
+    quality = assessment.inspiratory_quality
+    quality_note = assessment.inspiratory_quality_note
+    if scan_info.inspiratory_phase == "not_provided":
+        quality, quality_note = "unassessable", "本次未提供吸气相序列。"
+    airway = assessment.small_airway
+    trapping = airway.air_trapping
+    if trapping.expiratory_confirmed == "yes":
+        _, exp_refs = ct_view_status(series, "呼气相", ct_trace)
+        if scan_info.expiratory_phase != "reviewed" or not any(
+            getattr(r, "series_ref", None) in exp_refs and getattr(r, "usable", True)
+            and r.obs_id in trapping.supporting_fact_ids for r in ct_trace
+        ):
+            # 保留原征象判断，撤去没有对应影像依据的时相确认。
+            airway = airway.model_copy(update={
+                "air_trapping": trapping.model_copy(update={"expiratory_confirmed": "not_specified"}),
+            })
     return HRCTReadingRecord(
         scan_info=scan_info,
-        inspiratory_quality=assessment.inspiratory_quality,
-        inspiratory_quality_note=assessment.inspiratory_quality_note,
+        inspiratory_quality=quality,
+        inspiratory_quality_note=quality_note,
         distribution=assessment.distribution,
         fibrosis=assessment.fibrosis,
         infiltrative_active=assessment.infiltrative_active,
-        small_airway=assessment.small_airway,
+        small_airway=airway,
         cystic_emphysema=assessment.cystic_emphysema,
         other_findings=other,
         pattern_synthesis=assessment.pattern_synthesis,
@@ -436,17 +437,14 @@ def backfill_hrct_reading(
     on_progress: ProgressCallback | None = None,
 ) -> HRCTReadingRecord:
     """独立后置表单回填：仅将实际观察、定量测量、复核答复与影像结论客观映射到医生审阅表单。"""
-    valid_ids = {rec.obs_id for rec in ct_trace}
+    valid_ids = {rec.obs_id for rec in ct_trace if getattr(rec, "usable", True)}
     if quant_record is not None:
         valid_ids.add(quant_record.obs_id)
 
-    # 全胸概览统一列示一次，短答随引用条目并列。
-    raw = {rec.obs_id: rec.text for rec in ct_trace if rec.kind != "overview"}
     findings = {
         str(i): {
             "待核对的表述": f.statement,
             "引用": f.supporting_fact_ids,
-            "引用的定向观察": {k: raw[k] for k in f.supporting_fact_ids if k in raw},
         }
         for i, f in enumerate(opinion.objective_findings, 1)
     }
@@ -463,6 +461,14 @@ def backfill_hrct_reading(
 
     @agent.output_validator
     def _validate_reading(output: HRCTReadingAssessment) -> HRCTReadingAssessment:
+        reason = output.small_airway.air_trapping.unassessable_reason or ""
+        if re.search(r"未提供呼气相|呼气相(?:序列|图像)?未提供", reason):
+            phase, _ = ct_view_status(series, "呼气相", ct_trace)
+            if phase != "not_provided":
+                raise ModelRetry(f"本次呼气相{VIEW_LABELS[phase]}，请按实际观察说明受限原因。")
+        numbers = [n.finding_number for n in output.clarifications]
+        if len(numbers) != len(set(numbers)) or set(numbers) - findings.keys():
+            raise ModelRetry("核对表每个编号最多出现一次，只能引用本次所见。")
         unknown_ids = sorted(set(collect_reading_fact_ids(output)) - valid_ids)
         if unknown_ids:
             raise ModelRetry(
@@ -473,13 +479,16 @@ def backfill_hrct_reading(
 
     parts = [
         f"case_id: {normalize_case_id(case_id)}",
-        f"scan_metadata:\n{format_scan_metadata_for_agent(series, quant_record)}",
+        f"scan_metadata:\n{format_scan_metadata_for_agent(series, quant_record, ct_trace)}",
     ]
-    obs_block = "\n\n".join(f"[{rec.obs_id}]\n{rec.text}" for rec in ct_trace)
+    obs_block = format_observations(ct_trace)
     parts.append(f"ct_observations:\n{obs_block}")
     if quant_record is not None:
         parts.append(f"ct_quant_measurements:\n{format_quant_for_prompt(quant_record)}")
     if prior_reading is not None:
+        prior_reading = prior_reading.model_copy(update={
+            "scan_info": build_scan_info(case_id, view, series, ct_trace),
+        })
         parts.append(f"prior_hrct_reading_record:\n{format_reading_for_prompt(prior_reading)}")
     if recheck_responses:
         parts.append(
@@ -502,6 +511,7 @@ def backfill_hrct_reading(
         view=view,
         series=series,
         quant_record=quant_record,
+        ct_trace=ct_trace,
     )
 
 
@@ -539,8 +549,10 @@ def format_reading_for_prompt(record: HRCTReadingRecord) -> str:
         f"- 扫描技术: {s.position_and_technique} | 层厚: {s.slice_thickness_mm if s.slice_thickness_mm is not None else '未知'} mm | 层间距: {s.slice_spacing_mm if s.slice_spacing_mm is not None else '未知'} mm",
         "【二、影像学技术评估】",
         f"- 吸气相质量: {qual_label}" + (f"（{record.inspiratory_quality_note}）" if record.inspiratory_quality_note else ""),
-        f"- 呼气相: {_PHASE_LABELS[s.expiratory_phase]}",
-        f"- 俯卧位扫描: {_PHASE_LABELS[s.prone_scan]}",
+        f"- 吸气相: {VIEW_LABELS[s.inspiratory_phase]}",
+        f"- 呼气相: {VIEW_LABELS[s.expiratory_phase]}",
+        f"- 仰卧位扫描: {VIEW_LABELS[s.supine_scan]}",
+        f"- 俯卧位扫描: {VIEW_LABELS[s.prone_scan]}",
         "【三、肺部病变分布与定位】",
         f"- 上下轴分布: {cran_label}{_format_refs(d.supporting_fact_ids)}",
         f"- 左右对称性: {sym_label}",
@@ -736,8 +748,10 @@ def format_reading_markdown(record: HRCTReadingRecord) -> str:
         "#### 二、影像学技术评估",
         f"- **吸气相质量**：{_boxes_single(_QUALITY_OPTIONS, record.inspiratory_quality)}"
         + (f"（说明：{record.inspiratory_quality_note}）" if record.inspiratory_quality_note else ""),
-        f"- **呼气相**：{_boxes_single([('annotated_present', '已提供'), ('not_annotated', '未提供')], s.expiratory_phase)}",
-        f"- **俯卧位扫描**：{_boxes_single([('annotated_present', '已提供'), ('not_annotated', '未提供')], s.prone_scan)}",
+        f"- **吸气相**：{VIEW_LABELS[s.inspiratory_phase]}",
+        f"- **呼气相**：{VIEW_LABELS[s.expiratory_phase]}",
+        f"- **仰卧位扫描**：{VIEW_LABELS[s.supine_scan]}",
+        f"- **俯卧位扫描**：{VIEW_LABELS[s.prone_scan]}",
         "",
         "#### 三、肺部病变影像表现描述",
         "##### 1. 病变分布与定位",

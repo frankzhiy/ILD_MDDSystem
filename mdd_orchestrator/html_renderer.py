@@ -95,7 +95,7 @@ def _render_falsification_audit(trace: MDDTrace) -> str:
         f"<td>{_esc(p.claim)}<br>{_esc('、'.join(p.concerns))}</td>"
         f"<td>{_esc(p.assessment.affected_claim if p.assessment else '—')}<br>"
         f"{_esc('、'.join(p.assessment.basis_ids) if p.assessment else '')}</td>"
-        f"<td>{_esc(p.review)}{' · 已撤销' if p.withdrawn else ''}</td>"
+        f"<td>{_esc(p.review)}{' · 已撤销' if p.withdrawn else ''}<br>{_esc(p.dispatch_reason)}</td>"
         f"<td>{_esc(p.suggested_alternative.diagnosis if p.suggested_alternative else '—')}</td></tr>"
         for p in fr.pivots
     )
@@ -594,6 +594,8 @@ def _render_conflicts_list(conflicts: Sequence[ConflictRecord], empty_text: str)
         specs = "、".join(_SPECIALTY_LABELS.get(s, s) for s in c.involved_specialties)
         badge = '<span class="pill pill-green">已消解</span>' if c.resolved else '<span class="pill pill-red">未消解</span>'
         note = f"<br><span class=\"muted\">说明：{_esc(c.resolution_note)}</span>" if c.resolution_note else ""
+        if c.current_impact:
+            note += f'<br><span class="muted">当前影响　{_esc(c.current_impact)}</span>'
         kind = "核心" if c.is_core else "非核心"
         rows.append(
             f"<li>{badge} <strong>{_esc(c.conflict_id)} · {kind} · {_esc(c.topic)}</strong>（{_esc(specs)}）：{_esc(c.summary)}{note}</li>"
@@ -999,7 +1001,9 @@ def render_mdd_html(trace: MDDTrace) -> str:
     ct_obs_html = (
         "".join(
             f'<details class="cite-item"><summary><span class="code-pill">{_esc(rec.obs_id)}</span> '
-            f"[{_esc(rec.kind)}] {_esc(rec.prompt[:120])}</summary>"
+            f"[{_esc(rec.kind)}] {_esc(rec.series_ref or '旧记录')} "
+            f"{'有效' if rec.usable else '无有效观察'} {_esc(rec.prompt[:120])}</summary>"
+            f'<pre class="cite-raw">{_esc(rec.prompt)}</pre>'
             f'<pre class="cite-raw">{_esc(rec.text)}</pre></details>'
             for rec in trace.raw_ct_observations
         )

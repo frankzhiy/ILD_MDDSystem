@@ -12,7 +12,7 @@ import shutil
 import sys
 import time
 from typing import Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 import webbrowser
 
 # 支持直接在 VS Code 点击运行或 python mdd_orchestrator/cli.py 启动
@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 from intake.run import case_from_payload
 from llm.checkpoint import checkpoint_calls
 from mdd_orchestrator.treatment import treatment_lines
+from mdd_orchestrator.reporter import read_published_trace
 from mdd_orchestrator.workflow import PairedRun, run_mdd_workflow
 from schemas.case_views import CaseInput, CaseViews, normalize_case_id
 from schemas.mdd_decision import MDDTrace
@@ -62,9 +63,12 @@ def _append_local_case_index(
         output_dir_text = str(resolved_saved)
 
     write_header = not index_path.exists() or index_path.stat().st_size == 0
-    if trace.pair_id and not write_header:
+    if not write_header:
         with index_path.open(encoding="utf-8-sig", newline="") as fp:
-            if any(row["run_id"] == trace.run_id for row in csv.DictReader(fp)):
+            if any(
+                row["run_id"] == trace.run_id and row["output_dir"] == output_dir_text
+                for row in csv.DictReader(fp)
+            ):
                 return index_path
     encoding = "utf-8-sig" if write_header else "utf-8"
     with index_path.open("a", encoding=encoding, newline="") as fp:
@@ -252,13 +256,18 @@ def _checkpoint_root(
                     ]
                 ).encode()
             )
+    # 业务逻辑和输出契约也决定断点兼容性。只读取项目源码，不访问权重或病例目录。
     for folder, glob in (
+        *((name, "**/*.py") for name in (
+            "agents", "configs", "intake", "llm", "mdd_orchestrator", "schemas", "tools",
+        )),
         ("configs", "**/*.yaml"),
         ("agents", "**/*.md"),
         ("mdd_orchestrator/prompts", "*.md"),
     ):
         for path in sorted((_REPO_ROOT / folder).glob(glob)):
-            digest.update(path.read_bytes())
+            digest.update(path.relative_to(_REPO_ROOT).as_posix().encode() + b"\0")
+            digest.update(sha256(path.read_bytes()).digest())
     return (output_dir or _REPO_ROOT / "outputs/mdd") / ".pending" / digest.hexdigest()
 
 
@@ -305,7 +314,7 @@ def main(argv: list[str] | None = None) -> None:
         "--max-ct-probes",
         type=int,
         default=None,
-        help="Optional max CT probes per radiology recheck (default: unlimited).",
+        help="每次影像初评或复核的自主补问上限，固定五问另计。默认初评按模型步数限制，复核沿用工具循环上限。",
     )
     parser.add_argument("--output-dir", type=Path, default=None, help="Output root directory (default: outputs/mdd).")
     parser.add_argument("--interactive", action="store_true", help="Launch interactive experiment menu.")
@@ -352,6 +361,8 @@ def main(argv: list[str] | None = None) -> None:
             case_views.radiology_view.hrct_dicom_path = None
         elif case_views.radiology_view.hrct_dicom_path:
             dicom_path = Path(case_views.radiology_view.hrct_dicom_path)
+    if dicom_path is not None and not dicom_path.exists():
+        parser.error("指定的影像路径不存在，请核对路径或明确选择无图运行。")
     case_id = case_input.case_id if case_input is not None else case_views.case_id
     root = _checkpoint_root(
         args.output_dir,
@@ -398,20 +409,23 @@ def main(argv: list[str] | None = None) -> None:
             for arm in _ABLATION_MODES if paired else (mode,):
                 if paired:
                     print(f"\n正在运行配对组 {arm}")
-                    saved = next(
-                        (root.parent.parent / arm).glob(f"*_{paired.run_id(arm)}"), None
-                    )
+                run_uuid = None if paired else UUID(directory.name)
+                if resume:
+                    expected = paired.run_id(arm) if paired else directory.name[:12]
+                    saved = list((root.parent.parent / arm).glob(f"*_{expected}"))
+                    if len(saved) > 1:
+                        raise ValueError("同一运行编号存在多份结果，请核对输出目录。")
                     if saved:
-                        trace = MDDTrace.model_validate_json(
-                            (saved / f"{saved.name}_trace.json").read_bytes()
-                        )
+                        trace = read_published_trace(saved[0], case_id, arm)
+                        if trace.pair_id != (paired.pair_id if paired else None) or trace.run_id != expected:
+                            raise ValueError("已发布结果与当前任务编号不匹配")
                         _append_local_case_index(
                             trace=trace,
                             input_file=input_file,
                             source_record_id=source_record_id,
-                            saved_dir=saved,
+                            saved_dir=saved[0],
                         )
-                        print(f"已完成，保留原结果 {saved}")
+                        print(f"已完成，保留原结果 {saved[0]}")
                         continue
                 with checkpoint_calls(
                     directory,
@@ -423,6 +437,7 @@ def main(argv: list[str] | None = None) -> None:
                         case_views=case_views,
                         ablation_mode=arm,
                         paired=paired,
+                        run_uuid=run_uuid,
                         max_rounds=max_rounds,
                         max_ct_probes=max_ct_probes,
                         output_dir=args.output_dir,

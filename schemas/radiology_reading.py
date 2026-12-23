@@ -12,7 +12,10 @@ from schemas.case_views import CaseId
 FindingStatus = Literal["present", "absent", "not_reported", "unassessable"]
 SubfieldYesNo = Literal["yes", "no", "not_specified"]
 SubpleuralSparingStatus = Literal["yes", "no", "not_specified", "unassessable"]
-ScanPhaseAnnotation = Literal["annotated_present", "not_annotated"]
+CTView = Literal["吸气相", "呼气相", "仰卧位", "俯卧位"]
+ScanPhaseAnnotation = Literal[
+    "not_provided", "not_annotated", "suspected", "annotated_present", "reviewed", "limited",
+]
 InspiratoryQuality = Literal["excellent", "good", "poor", "not_specified", "unassessable"]
 
 CraniocaudalDistribution = Literal[
@@ -137,13 +140,15 @@ class HRCTScanInfo(BaseModel):
     slice_thickness_mm: float | None = Field(default=None, description="层厚（mm）。")
     slice_spacing_mm: float | None = Field(default=None, description="实际层间距（mm）。")
     reconstruction_kernel: str | None = Field(default=None, description="重建核与核分类。")
+    inspiratory_phase: ScanPhaseAnnotation = Field(default="not_annotated", description="吸气相序列标注与实际调阅情况。")
+    supine_scan: ScanPhaseAnnotation = Field(default="not_annotated", description="仰卧位序列标注与实际调阅情况。")
     expiratory_phase: ScanPhaseAnnotation = Field(
         default="not_annotated",
-        description="呼气相序列标注状态：annotated_present 或 not_annotated（未标注不能判定未采集）。",
+        description="呼气相序列标注与实际调阅情况。未标注不能判定未采集。",
     )
     prone_scan: ScanPhaseAnnotation = Field(
         default="not_annotated",
-        description="俯卧位序列标注状态：annotated_present 或 not_annotated（未标注不能判定未采集）。",
+        description="俯卧位序列标注与实际调阅情况。未标注不能判定未采集。",
     )
 
 

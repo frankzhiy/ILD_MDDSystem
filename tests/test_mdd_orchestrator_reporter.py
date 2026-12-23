@@ -145,6 +145,7 @@ def test_report_preserves_final_opinions_and_separates_plan_from_audit() -> None
     assert md.index("## 各科意见") < md.index("## 后续安排")
     assert all(md.count(w.item) == 1 for w in decision.recommended_workups)
     assert all(w.expected_impact not in md for w in decision.recommended_workups)
+    assert all(w.feasibility_note in md for w in decision.recommended_workups)
     for token in ("风湿免疫科", "Stage", "消融", "指南", "chk-", "CT1", "评估过程"):
         assert token not in md
 
@@ -305,3 +306,17 @@ def test_save_mdd_outputs_uses_real_case_id_end_to_end(tmp_path: Path) -> None:
     assert "**病例编号**：10128866" in md_text
     assert '"case_id": "10128866"' in decision_text
     assert '"case_id": "10128866"' in trace_text
+
+
+def test_unselected_pending_results_are_visible_without_duplicate_actions():
+    from schemas.mdd_state import GlobalEvidenceGap
+    decision = _decision_core()
+    decision.pending_gaps = [
+        GlobalEvidenceGap(item=text, is_pending=True, reason_needed="追踪结果")
+        for text in ("病原学培养", "追加染色")
+    ]
+    decision.recommended_workups[0].item = "追踪已送检结果：病原学培养"
+    md = generate_narrative_report(decision, latest_opinions={}, model=_stub_reporter_model("尚待核实。"),
+                                   config=LLMParams(max_steps=3))
+    assert md.count("病原学培养") == md.count("追加染色") == 1
+    assert "## 待回报项目" in md

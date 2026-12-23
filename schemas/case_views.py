@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 Polarity = Literal["positive", "negative", "pending", "neutral"]
 
@@ -105,10 +105,31 @@ class CaseViews(BaseModel):
     rheumatology_view: RheumatologyView
     pathology_view: PathologyView | None = None
 
-    @field_validator("pathology_view")
-    @classmethod
-    def _reported_only(cls, value: PathologyView | None) -> PathologyView | None:
-        if value is None:
-            return None
-        reported = [f for f in value.pathology_facts if f.polarity != "pending" and f.content.strip()]
-        return value.model_copy(update={"pathology_facts": reported}) if reported else None
+    @model_validator(mode="after")
+    def _check_views(self) -> CaseViews:
+        """导入既有视图时也核对身份锚点和来源，禁止后写入的事实覆盖前一份。"""
+        clinical = (self.pulmonology_view, self.rheumatology_view)
+        pathology = self.pathology_view
+        for view in (*clinical, pathology):
+            if view and view.base_anchors != self.radiology_view.base_anchors:
+                raise ValueError("同一病例各专科的人口学锚点不一致")
+        known = {}
+        for facts in (self.pulmonology_view.clinical_facts, self.rheumatology_view.clinical_facts,
+                      pathology.pathology_facts if pathology else []):
+            for fact in facts:
+                if not fact.fact_id.strip() or not fact.content.strip():
+                    raise ValueError("临床事实必须有编号与正文")
+                if known.setdefault(fact.fact_id, fact) != fact:
+                    raise ValueError("同一事实编号对应了不同的临床记录")
+        if pathology:
+            reported = [f for f in pathology.pathology_facts if f.polarity != "pending"]
+            waiting = [f for f in pathology.pathology_facts if f.polarity == "pending"]
+            for view in clinical:
+                if any(f in view.clinical_facts for f in reported):
+                    raise ValueError("临床初评视图混入已回报的肺或纵隔组织病理")
+            if waiting:
+                for field, view in zip(("pulmonology_view", "rheumatology_view"), clinical, strict=True):
+                    facts = [*view.clinical_facts, *(f for f in waiting if f not in view.clinical_facts)]
+                    setattr(self, field, view.model_copy(update={"clinical_facts": facts}))
+            self.pathology_view = pathology.model_copy(update={"pathology_facts": reported}) if reported else None
+        return self

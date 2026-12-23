@@ -1,9 +1,12 @@
 """影像科初评、复核及报告共用的 CT 输入参数与选片说明。"""
 
 from collections.abc import Sequence
+import re
+from typing import get_args
 
 import numpy as np
 
+from schemas.radiology_reading import CTView, ScanPhaseAnnotation
 from tools.ct_input import DicomSeriesInfo, SeriesParameters
 from tools.ct_quant.schema import CTQuantRecord
 from tools.ct_reader.cache import CTObservationRecord
@@ -38,7 +41,7 @@ def _describe(data: SeriesParameters) -> str:
     ):
         source += f"，标签 {data.spacing_tag_mm:g} mm"
     return (
-        f"序列 {data.number} {data.plane}，{data.frames} 帧，{data.acquisition}，"
+        f"[{data.reference}] 序列 {data.number} {data.plane}，{data.frames} 帧，{data.acquisition}，"
         f"层厚 {thickness} mm，层间距 {spacing} mm（{source}），"
         f"重建核 {data.kernel or '未标注'}（{data.kernel_type}）"
     )
@@ -61,13 +64,77 @@ def _selected(series: CTSeriesInfo) -> str:
     return "，".join(parts)
 
 
-def visual_review_scope(series: CTSeriesInfo) -> str:
-    """复核会话沿用初阅载入的三维序列。仅提供临床参数。"""
-    return f"初阅与复核仅可查看同一套图像（{_selected(series)}）。可直接阅片的时间点仅有本次，未载入既往图像。如需判读其他序列，应另行调阅原片。"
+VIEW_LABELS: dict[ScanPhaseAnnotation, str] = {
+    "not_provided": "本次未提供",
+    "not_annotated": "未明确标注，无法确认是否提供",
+    "suspected": "存在疑似序列，时相待核实",
+    "annotated_present": "已提供，未调阅",
+    "reviewed": "已调阅，有可用观察",
+    "limited": "已调阅，回答受限",
+}
+
+
+def ct_view_status(
+    series: CTSeriesInfo | None, target: CTView,
+    observations: Sequence[CTObservationRecord] = (),
+) -> tuple[ScanPhaseAnnotation, set[str]]:
+    """判断本次可用目录是否包含目标图像。呼吸相与体位独立判断，未知序列保留。"""
+    if series is None and not observations:
+        return "not_provided", set()
+    if not isinstance(series, DicomSeriesInfo):
+        return "not_annotated", set()
+
+    axis = {"吸气", "呼气"} if target.endswith("相") else {"仰卧", "俯卧", "侧卧"}
+    matches, possible = set(), set()
+    suspected = False
+    for item in (series.parameters, *series.alternatives):
+        labels = set(re.split(r"[、\s,，]+", item.acquisition))
+        known = labels & axis
+        if len(known) != 1:
+            possible.add(item.reference)
+            if target == "呼气相" and "疑似呼气（物理判定）" in labels:
+                suspected = True
+        elif target[:-1] in known:
+            matches.add(item.reference)
+    if not matches:
+        if suspected:
+            return "suspected", possible
+        if possible:
+            return "not_annotated", possible
+        return "not_provided", set()
+
+    seen = [r for r in observations if getattr(r, "series_ref", None) in matches]
+    if not seen:
+        return "annotated_present", matches
+    return ("reviewed" if any(getattr(r, "usable", True) for r in seen) else "limited"), matches
+
+
+def describe_ct_views(
+    series: CTSeriesInfo | None, observations: Sequence[CTObservationRecord] = (),
+) -> str:
+    if series is None and not observations:
+        return "本次未提供胸部 CT。"
+    return "，".join(
+        f"{target}（{VIEW_LABELS[ct_view_status(series, target, observations)[0]]}）"
+        for target in get_args(CTView)
+    )
+
+
+def visual_review_scope(
+    series: CTSeriesInfo, observations: Sequence[CTObservationRecord] = (),
+) -> str:
+    """仅列出本次可直接调阅的图像，不把目录当成已阅证据。"""
+    scope = f"本次主序列（{_selected(series)}）。未载入既往图像。"
+    if isinstance(series, DicomSeriesInfo) and series.alternatives:
+        scope += "本次可另行调阅：" + "；".join(_describe(p) for p in series.alternatives)
+    return (
+        scope.rstrip("。") + "。" + describe_ct_views(series, observations)
+        + "。仅说明本次可用资料，不推断患者是否做过检查。不能新建重建或完成同层配准。"
+    )
 
 
 def _visual_preprocessing_line(observations: Sequence[CTObservationRecord]) -> str | None:
-    overview = next((rec for rec in observations if rec.kind == "overview"), None)
+    overview = next(iter(observations), None)
     if not overview:
         return None
     geo = overview.ct_geometry or {}
@@ -75,6 +142,8 @@ def _visual_preprocessing_line(observations: Sequence[CTObservationRecord]) -> s
     for key, title in (("source_spacing_mm", "转换后原图"), ("resampled_spacing_mm", "重采样")):
         if key in geo:
             visual.append(f"{title}体素 {_dimensions(geo[key])} mm")
+    if "resampled_shape_xyz" in geo:
+        visual.append(f"重采样尺寸 {_dimensions(geo['resampled_shape_xyz'])}")
     if "input_shape_xyz" in geo:
         visual.append(f"裁剪尺寸 {_dimensions(geo['input_shape_xyz'])}")
     if "crop_start_padded_xyz" in geo:
@@ -90,7 +159,7 @@ def _clinical_lines(
     series: CTSeriesInfo | None,
     quant: CTQuantRecord | None,
     *,
-    visual_line: str | None = None,
+    observations: Sequence[CTObservationRecord] = (),
     audit: bool = True,
 ) -> list[str]:
     """生成临床序列与定量参数说明；审计场景可嵌入视觉预处理几何说明。"""
@@ -101,15 +170,17 @@ def _clinical_lines(
         device = f"{data.manufacturer} {data.model}".strip()
         if device:
             lines.append(f"设备：{device}")
-        if series.selection_basis:
+        if audit and series.selection_basis:
             lines.append(f"视觉选片依据：{series.selection_basis}")
     if series is not None:
         if audit:
             lines.append(f"视觉原始输入：{_selected(series)}")
         else:
-            lines.append(visual_review_scope(series))
-    if visual_line:
-        lines.append(visual_line)
+            lines.append(visual_review_scope(series, observations))
+    if audit:
+        lines.append(describe_ct_views(series, observations))
+        if visual_line := _visual_preprocessing_line(observations):
+            lines.append(visual_line)
     if quant:
         if isinstance(measured, DicomSeriesInfo) and measured.selection_basis:
             lines.append(f"定量选片依据：{measured.selection_basis}")
@@ -117,14 +188,6 @@ def _clinical_lines(
             lines.append(f"定量原始输入：{_selected(measured)}")
         lines.append(f"定量测量体素：{_dimensions(quant.spacing_mm)} mm")
     if isinstance(series, DicomSeriesInfo):
-        if audit:
-            available = [series.parameters, *series.alternatives]
-            missing = [
-                mark for mark in ("呼气", "俯卧")
-                if not any(mark in item.acquisition for item in available)
-            ]
-            if missing:
-                lines.append(f"本次可用序列中未识别到明确标注的{'、'.join(missing)}序列")
         unused = series.alternatives
         if isinstance(measured, DicomSeriesInfo):
             same = (series.parameters.uid, series.parameters.plane) == (
@@ -132,9 +195,9 @@ def _clinical_lines(
             )
             lines.append("视觉与定量" + ("共用序列" if same else "使用不同序列"))
             unused = [item for item in unused if item != measured.parameters]
-        for item in unused:
-            label = "其他可用序列" if quant and not isinstance(measured, DicomSeriesInfo) else "已提供未使用"
-            lines.append(f"{label}：{_describe(item)}")
+        if audit:
+            for item in unused:
+                lines.append(f"本次其他序列：{_describe(item)}")
     return lines
 
 
@@ -147,21 +210,41 @@ def format_scan_metadata(
     lines = _clinical_lines(
         series,
         quant,
-        visual_line=_visual_preprocessing_line(observations),
+        observations=observations,
         audit=True,
     )
+    if isinstance(series, DicomSeriesInfo):
+        for other in series.alternatives:
+            records = [o for o in observations if getattr(o, "series_ref", None) == other.reference]
+            if records:
+                lines.append(f"已调阅 {other.reference}，{_visual_preprocessing_line(records)}")
     return "\n".join(f"- {line}" for line in lines) or "未提供序列元信息"
 
 
 def format_scan_metadata_for_agent(
     series: CTSeriesInfo | None,
     quant: CTQuantRecord | None,
+    observations: Sequence[CTObservationRecord] = (),
 ) -> str:
-    """仅向影像科推理提供临床扫描参数，排除底层重采样/裁剪规格与告警式提示。"""
+    """提供临床扫描目录。每套图像的实际视觉条件随观察交付。"""
     lines = _clinical_lines(
         series,
         quant,
-        visual_line=None,
+        observations=observations,
         audit=False,
     )
     return "\n".join(f"- {line}" for line in lines) or "未提供序列元信息"
+
+
+def format_observations(records: Sequence[CTObservationRecord]) -> str:
+    """按图像保留问题和回答，长的几何信息每套仅列一次。"""
+    blocks = []
+    seen = set()
+    for rec in records:
+        ref = getattr(rec, "series_ref", None) or "单套图像或旧记录"
+        if ref not in seen:
+            blocks.append(f"{ref} {_visual_preprocessing_line([rec])}")
+            seen.add(ref)
+        flag = "，无有效观察" if not getattr(rec, "usable", True) else ""
+        blocks.append(f"[{rec.obs_id}] {ref}{flag}\nQ: {rec.prompt}\nA: {rec.text}")
+    return "\n\n".join(blocks)

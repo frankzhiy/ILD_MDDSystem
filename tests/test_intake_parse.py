@@ -49,10 +49,12 @@ def test_parse_pathology_only_when_biopsy_done_and_result_present() -> None:
     not_done = make_ild_record_json(biopsy_done=False, biopsy_result="不应提取")
     rec1 = parse_ild_record(CaseInput(case_id="c1", record_json=not_done))
     assert rec1.pathology_facts == []
+    assert any(f.source_field == "biopsy.biopsy_done" and f.polarity == "negative" for f in rec1.clinical_facts)
 
     done_empty = make_ild_record_json(biopsy_done=True, biopsy_result="   ")
     rec2 = parse_ild_record(CaseInput(case_id="c2", record_json=done_empty))
     assert rec2.pathology_facts == []
+    assert any("biopsy.biopsy_result" in item for item in rec2.missing_fields)
 
     done_valid = make_ild_record_json(biopsy_done=True, biopsy_result="TBLC 示非特异性间质性肺炎形态")
     rec3 = parse_ild_record(CaseInput(case_id="c3", record_json=done_valid))
@@ -123,3 +125,24 @@ def test_non_thoracic_biopsy_preserved_without_lung_pathology():
     record = parse_ild_record(CaseInput(case_id="case_X", record_json=payload))
     assert record.pathology_facts == []
     assert [f.fact_id for f in record.clinical_facts if "唾液腺" in f.content] == ["B1"]
+
+
+def test_missing_list_preserves_only_absent_measurements():
+    data = make_ild_record_json()
+    data["data"]["lung_function"].update(fvc_value=2.3, dlco_value=0)
+    data["data"]["lab"].update(ana=False)
+    data["missing"] += ["lab.ana", "lab.esr", "lung_function.fvc_value"]
+    rec = parse_ild_record(CaseInput(case_id="partial", record_json=data))
+    text = str(rec.missing_fields)
+    assert "lung_function.*" not in text and "fvc_value" not in text and "dlco_value" not in text
+    assert "tlc_value" in text and "lab.ana" not in text and "lab.esr" not in text
+    assert any("FVC 2.3" in f.content and "DLCO 0" in f.content for f in rec.clinical_facts)
+
+
+def test_pending_lab_and_age_with_unit_are_preserved():
+    payload = make_ild_record_json()
+    payload["data"]["demographics"]["age"] = "10个月"
+    payload["data"]["lab"]["pathogen"] = "痰培养已送检"
+    record = parse_ild_record(CaseInput(case_id="age", record_json=payload))
+    assert record.base_anchors.age == "10个月"
+    assert any(f.source_field == "lab.pathogen" and f.polarity == "pending" for f in record.clinical_facts)

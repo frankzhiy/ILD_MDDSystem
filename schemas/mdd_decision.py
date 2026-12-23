@@ -24,7 +24,7 @@ from schemas.radiology_reading import HRCTPattern, HRCTReadingRecord
 from schemas.specialist_opinion import SpecialistOpinion, Specialty
 from tools.ct_input import DicomSeriesInfo, research_series
 from tools.ct_quant.schema import CTQuantRecord
-from tools.ct_reader.cache import CTObservationRecord
+from schemas.ct_observation import VisualObservation
 from tools.ct_reader.dicom import CTSeriesInfo
 from tools.ragflow.retrieve import RetrievalResult
 
@@ -128,7 +128,7 @@ class MDDTrace(BaseModel):
     merged_evidence: MergedEvidenceSummary
     falsification_result: FalsificationResult | None = None
     gating_audit: GatingAuditResult | None = None
-    raw_ct_observations: list[CTObservationRecord] = Field(default_factory=list)
+    raw_ct_observations: list[VisualObservation] = Field(default_factory=list)
     retrieval_traces_by_role: dict[str, list[RetrievalResult]] = Field(default_factory=dict)
     decision: MDDDecision
     metrics: MDDRunMetrics

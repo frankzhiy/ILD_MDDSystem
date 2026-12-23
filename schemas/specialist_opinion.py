@@ -63,6 +63,7 @@ class EvidenceGap(BaseModel):
 
     item: str = Field(description="本专科职责范围内缺失或待回报的检查或病史项。")
     reason_needed: str = Field(description="补齐该项证据如何帮助区分当前候选鉴别诊断。")
+    pending_fact_id: str | None = Field(default=None, description="仅在途检查填写，须引用本次材料标记为待回报的事实编号。")
     is_pending: bool = Field(
         default=False,
         description="是否属于已送检待回报项；未查或未采集填 false。",
