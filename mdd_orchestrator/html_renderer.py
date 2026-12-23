@@ -87,6 +87,13 @@ def _render_falsification_audit(trace: MDDTrace) -> str:
     fr = trace.falsification_result
     if fr is None:
         return ""
+    before = "".join(
+        f"<p>{_esc(role)}　{_esc(op.clinical_summary)}</p>"
+        for role, op in fr.pre_review_opinions.items()
+    )
+    context = f"<strong>常规讨论结束时的专科意见</strong>{before}" if before else ""
+    if fr.skip_reason:
+        context += f"<p>未开展移除试验　{_esc(fr.skip_reason)}</p>"
     pivot_rows = "".join(
         f"<tr><td>{_esc(', '.join(p.removed_ids))}</td>"
         f"<td>{_esc(p.evidence.statement)}"
@@ -102,6 +109,7 @@ def _render_falsification_audit(trace: MDDTrace) -> str:
     return (
         '<details class="cite-item">'
         f"<summary>机制 B 证据移除与复核（探针 {fr.probes_used} 次）</summary>"
+        f"{context}"
         "<table><thead><tr><th>编号</th><th>移除观察</th><th>判断变化</th><th>原判断与疑点</th><th>审查结论与依据</th><th>实际复核</th><th>独立依据支持的备选</th></tr></thead>"
         f"<tbody>{pivot_rows}</tbody></table></details>"
     )
@@ -129,7 +137,10 @@ def _render_gating_audit(trace: MDDTrace) -> str:
     )
     gap_rows = "".join(
         f"<tr><td>{_esc(g.gap_id)}</td><td>{_esc(g.item)}</td><td>{_esc(g.bucket)}</td>"
-        f"<td>{_esc(g.worst_case_hypothesis or '-')}</td><td>{_esc(g.rationale)}</td></tr>"
+        f"<td>{_esc(g.worst_case_hypothesis or '-')}</td><td>{_esc(g.rationale)}"
+        + (f"<br>时效判断　{'紧急' if g.urgent else '非紧急'}　{_esc(g.delay_consequence)}"
+           if g.delay_consequence else "")
+        + "</td></tr>"
         for g in ga.partitioned_gaps
     )
     probe_rows = "".join(
@@ -731,7 +742,17 @@ def _render_lobe_hist_svg(quant: CTQuantRecord) -> str:
     )
 
 
-def _render_ct_quant_section(trace: MDDTrace) -> str:
+def qc_image_uris(trace: MDDTrace) -> dict[str, str]:
+    """读取发布时实际存在的质控图。图像只编码一次，用于校验和渲染。"""
+    if trace.ct_quant is None:
+        return {}
+    return {
+        name: uri for name, path in trace.ct_quant.qc_images.model_dump().items()
+        if (uri := _encode_png_data_uri(path))
+    }
+
+
+def _render_ct_quant_section(trace: MDDTrace, images: dict[str, str]) -> str:
     """科研审计视图中的三维定量和质控记录。"""
     quant = trace.ct_quant
     if quant is None:
@@ -782,18 +803,18 @@ def _render_ct_quant_section(trace: MDDTrace) -> str:
     hist_html = _render_lobe_hist_svg(quant)
 
     qc_specs = [
-        ("大血管测量图（MPA / AAo）", f"3D {v.mpa_diameter_3d_mm:.1f} mm / 2D {v.mpa_diameter_2d_mm:.1f} mm（z={v.slice_z}）", quant.qc_images.vessels_png),
-        ("胸段食管测量图", f"近膈肌段中位 {e.lower_third.inscribed_median_mm:.1f} mm / 最大 {e.lower_third.inscribed_max_mm:.1f} mm", quant.qc_images.esophagus_png),
-        ("五肺叶多平面分割图", "轴位 / 冠状位 / 矢状位半透明叠加核对", quant.qc_images.lobes_png),
+        ("大血管测量图（MPA / AAo）", f"3D {v.mpa_diameter_3d_mm:.1f} mm / 2D {v.mpa_diameter_2d_mm:.1f} mm（z={v.slice_z}）", "vessels_png"),
+        ("胸段食管测量图", f"近膈肌段中位 {e.lower_third.inscribed_median_mm:.1f} mm / 最大 {e.lower_third.inscribed_max_mm:.1f} mm", "esophagus_png"),
+        ("五肺叶多平面分割图", "轴位 / 冠状位 / 矢状位半透明叠加核对", "lobes_png"),
     ]
     qc_cards: list[str] = []
-    for title, caption, path_str in qc_specs:
-        data_uri = _encode_png_data_uri(path_str)
+    for title, caption, key in qc_specs:
+        data_uri = images.get(key)
         if data_uri is None:
             continue
         qc_cards.append(
             '<figure class="qc-card">'
-            f'<img src="{data_uri}" alt="{_esc(title)}">'
+            f'<img src="{_esc(data_uri)}" alt="{_esc(title)}">'
             f'<figcaption><strong>{_esc(title)}</strong><div class="muted">{_esc(caption)}</div></figcaption>'
             "</figure>"
         )
@@ -858,7 +879,7 @@ p, li {{ margin: .5rem 0; break-inside: avoid; }} ul {{ padding-left: 1.3em; }}
 <main><h1>间质性肺疾病多学科会诊纪要</h1>{_clinical_body(trace)}</main></html>"""
 
 
-def render_mdd_html(trace: MDDTrace) -> str:
+def render_mdd_html(trace: MDDTrace, *, images: dict[str, str] | None = None) -> str:
     """将完整 MDDTrace 渲染为单文件离线交互式 HTML 报告。"""
     decision = trace.decision
     stage_title, stage_cls, stage_desc = _STAGE_LABELS[decision.final_stage]
@@ -1014,7 +1035,7 @@ def render_mdd_html(trace: MDDTrace) -> str:
         + _esc(format_scan_metadata(trace.ct_series, trace.raw_ct_observations, trace.ct_quant))
         + "</pre>"
     )
-    ct_quant_section_html = _render_ct_quant_section(trace)
+    ct_quant_section_html = _render_ct_quant_section(trace, qc_image_uris(trace) if images is None else images)
     ct_quant_html = (
         f'<details class="cite-item"><summary><span class="code-pill">{_esc(trace.ct_quant.obs_id)}</span> '
         "3D CT 全分辨率定量测量清单</summary>"

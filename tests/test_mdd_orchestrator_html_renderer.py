@@ -7,7 +7,6 @@ from pathlib import Path
 from agents.radiology_agent.reading_sheet import finalize_reading_record
 from intake.project import build_case_views
 from mdd_orchestrator.html_renderer import render_mdd_html
-from schemas.case_views import CaseInput
 from schemas.mdd_decision import MDDDecision, MDDRunMetrics, MDDTrace
 from schemas.mdd_state import (
     ArbitrationRoundRecord,
@@ -19,7 +18,6 @@ from schemas.mdd_state import (
     RecommendedWorkup,
     ResolvedFalseGap,
     TargetedQuery,
-    TreatmentGuidance,
 )
 from schemas.radiology_reading import HRCTReadingAssessment
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion
@@ -368,7 +366,7 @@ def test_render_mdd_html_contains_required_sections_and_escapes_html() -> None:
     assert html_out.index("间质性肺疾病多学科会诊纪要") < html_out.index("二、结构化主次结论、检查建议与指南原文溯源")
 
 
-def test_render_mdd_html_embeds_qc_images_base64_without_path_leak(tmp_path: Path) -> None:
+def _trace_with_qc_images(tmp_path: Path) -> MDDTrace:
     png_bytes = b"\x89PNG\r\n\x1a\nfake"
     vessels_png = tmp_path / "qc_vessels.png"
     esoph_png = tmp_path / "qc_esophagus.png"
@@ -481,6 +479,11 @@ def test_render_mdd_html_embeds_qc_images_base64_without_path_leak(tmp_path: Pat
             arbitration_rounds_used=0,
         ),
     )
+    return trace
+
+
+def test_render_mdd_html_embeds_qc_images_base64_without_path_leak(tmp_path: Path) -> None:
+    trace = _trace_with_qc_images(tmp_path)
     html_out = render_mdd_html(trace)
     assert html_out.count("data:image/png;base64,") == 3
     assert str(tmp_path) not in html_out
@@ -559,7 +562,7 @@ def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
                     item="抗Scl-70抗体",
                     bucket="diagnostic",
                     source_items=["抗Scl-70抗体"],
-                    rationale="鉴别主病因",
+                    rationale="鉴别主病因", delay_consequence="复核可等候<报告>",
                     finding="抗Scl-70抗体", result="阳性", feasibility="可行",
                 )
             ],
@@ -587,8 +590,19 @@ def test_render_mdd_html_renders_mechanism_b_and_c_audit_only() -> None:
     audit_idx = html_out.index("六、科研评测指标与全链路审计留痕")
     assert html_out.index("机制 B 证据移除与复核") > audit_idx
     assert html_out.index("机制 C 诊断与安全解耦门控审计") > audit_idx
+    assert html_out.index("非紧急　复核可等候&lt;报告&gt;") > audit_idx
+    assert "复核可等候<报告>" not in html_out
     assert html_out.index("配对编号 paired-audit") > audit_idx
     assert html_out.index("独立评估　ASS") > audit_idx
+    trace.falsification_result = FalsificationResult(
+        triggered=False, skip_reason="未选择观察<script>", baseline_state=None,
+        pre_review_opinions={"pulmonology": opinion.model_copy(update={"clinical_summary": "提议<复核>"})},
+        pivots=[], dispatched_queries=[], responses=[], probes_used=0,
+    )
+    report = render_mdd_html(trace)
+    assert "未选择观察&lt;script&gt;" in report and "提议&lt;复核&gt;" in report
+    assert "未选择观察<script>" not in report
+    assert report.index("常规讨论结束时的专科意见") > report.index("六、科研评测指标与全链路审计留痕")
 
 
 def test_render_mdd_html_renders_real_case_id() -> None:
@@ -731,3 +745,51 @@ def test_markdown_to_html_handles_multiline_ol_and_safe_details_guidelines() -> 
     assert '<details class="cite-item"><summary><strong>《测试指南》</strong>（引用 2 条要点）</summary>' in out
     assert "<script>" not in out
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
+
+
+def test_published_qc_images_survive_a_move_but_not_tampering(tmp_path):
+    import pytest
+    from mdd_orchestrator.reporter import save_mdd_outputs, read_published_trace
+
+    trace = _trace_with_qc_images(tmp_path)
+    folder = save_mdd_outputs(trace, tmp_path / "run")
+    moved = folder.rename(tmp_path / folder.name)
+    for png in tmp_path.glob("qc_*.png"):
+        png.unlink()
+    saved = read_published_trace(moved, trace.case_id, "A")
+    assert len(saved.qc_uri_sha256) == 3
+    assert not trace.qc_uri_sha256
+    assert str(tmp_path) not in saved.model_dump_json()
+    html = moved / f"{moved.name}.html"
+    original = html.read_text()
+    for corrupted in (
+        original.replace("data:image/png;base64,", "data:image/png;base64,A", 1),
+        original.replace("大血管测量图", "被更改的标题"),
+        original.replace("qc-card", "extra", 1),
+    ):
+        html.write_text(corrupted)
+        with pytest.raises(ValueError):
+            read_published_trace(moved, trace.case_id, "A")
+
+
+def test_legacy_qc_requires_the_matching_task_and_measurements(tmp_path):
+    import pytest
+    from mdd_orchestrator.reporter import save_mdd_outputs, read_published_trace
+
+    trace = _trace_with_qc_images(tmp_path)
+    trace.pair_id = trace.decision.pair_id = "a" * 32
+    folder = save_mdd_outputs(trace, tmp_path)
+    audit = folder / f"{folder.name}_trace.json"
+    audit.write_text(trace.model_dump_json(exclude={"qc_uri_sha256"}))
+    path = tmp_path / ".imaging" / ("b" * 32) / "quant" / "cache"
+    path.mkdir(parents=True)
+    (path / "quant.json").write_text(trace.ct_quant.model_dump_json())
+    for png in tmp_path.glob("qc_*.png"):
+        png.rename(path / png.name)
+    with pytest.raises(ValueError, match="同一任务"):
+        read_published_trace(folder, trace.case_id, "A")
+    actual = path.parents[1].rename(tmp_path / ".imaging" / trace.pair_id) / "quant" / "cache"
+    assert read_published_trace(folder, trace.case_id, "A").run_id == trace.run_id
+    (actual / "quant.json").write_text("{}")
+    with pytest.raises(ValueError, match="同一任务"):
+        read_published_trace(folder, trace.case_id, "A")

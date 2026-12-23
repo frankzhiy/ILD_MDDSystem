@@ -888,6 +888,7 @@ def test_chair_receives_ct_quant_summary_and_allows_q1_fact_id() -> None:
     )
     assert seen_prompts
     assert "ct_quant_summary" in seen_prompts[0]
+    assert "定量只可核对已有 Q1" in seen_prompts[0]
     assert "极高衰减区(>-200HU) 5.50%" in seen_prompts[0]
     assert "2D 截面与 3D 空间内切径测量差异较大" in seen_prompts[0]
 
@@ -1361,7 +1362,40 @@ def test_recheck_materials_describe_only_accessible_records():
     state.visual_review_scope = "本次仅可查看吸气相。"
     materials = recheck_materials(state)
     assert "书面病理报告" in materials["pathology"]
-    assert materials["radiology"] == state.visual_review_scope
+    assert state.visual_review_scope in materials["radiology"]
+    assert "无可核对的定量" in materials["radiology"]
+    assert "无法新增" in materials["radiology"]
+    assert "百分比区间" in materials["radiology"]
+    assert "未记录不能推断未查" in materials["pulmonology"] == materials["rheumatology"]
+
+
+def test_missing_quant_blocks_only_measurement_queries_in_both_paths():
+    from pydantic_ai import ModelRetry
+    from mdd_orchestrator.mechanism_b import _validate_candidate_query
+    from schemas.mdd_state import TargetedQuery
+
+    state = _sample_state(has_hrct=True, with_fact_ids=True)
+    missing = TargetedQuery(query_id="q", target_specialty="radiology",
+                            question="复核实测数值", quantitative_only=True)
+    allowed = missing.model_copy(update={"question": "核实受累分布", "quantitative_only": False})
+    args = dict(state=state, active_set=set(state.active_specialties), clinical_ids=set())
+    with pytest.raises(ModelRetry, match="定量记录"):
+        _validate_candidate_query(missing, **args)
+    assert _validate_candidate_query(allowed, **args).question == allowed.question
+    attempts = []
+
+    def respond(messages, info):
+        query = allowed if attempts else missing
+        attempts.append(query)
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "dispatched_queries": [query.model_dump()],
+        })])
+
+    run_chair_arbitration(
+        state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert attempts == [missing, allowed]
 
 
 def test_merge_preserves_supported_pattern_when_no_etiology_was_proposed():
@@ -1505,3 +1539,48 @@ def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
     assert result.decision.final_stage == 3 and not result.decision.treatment_guidance.medications
     if constraint == "safety":
         assert "安全前提" in result.decision.treatment_guidance.pre_treatment_safety
+
+
+def test_chair_gets_exact_shared_records_in_all_three_tasks():
+    import json
+    from schemas.mdd_state import ArbitrationRoundRecord, QueryResponse, TargetedQuery
+
+    state = _sample_state(with_fact_ids=True)
+    state.latest_opinions["rheumatology"].differential_diagnoses[0].opposing_fact_ids = ["L1"]
+    state.arbitration_rounds = [ArbitrationRoundRecord(
+        round_index=1,
+        dispatched_queries=[TargetedQuery(query_id="q", target_specialty="pulmonology", question="复核？")],
+        responses=[QueryResponse(query_id="q", target_specialty="pulmonology", status="confirmed",
+                                 answer="有记录", supporting_fact_ids=["R1"])],
+    )]
+    shared = {"P1": "DLCO 42%", "S1": "原始病史", "L1": "读数低于检出限", "R1": "复核记录"}
+    state.source_facts = {**shared, "Z": "未共享内容"}
+    state.pending_facts = {"W": "另项待回报"}
+    seen = []
+
+    def respond(messages, info):
+        payload = json.loads(next(p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)))
+        assert payload["source_facts"] == shared
+        assert payload["pending_facts"] == state.pending_facts
+        assert "未共享内容" not in str(payload)
+        props = info.output_tools[0].parameters_json_schema["properties"]
+        if "dispatched_queries" in props:
+            seen.append("discuss")
+            args = {}
+        elif "resolved_false_gaps" in props:
+            seen.append("merge")
+            args = {"working_pattern": None, "established_phenotype": None}
+        else:
+            seen.append("final")
+            args = dict(final_stage=1, stage_rationale="资料不足", recommended_workups=[dict(
+                item="追问暴露史", priority="essential", purpose="核实", expected_impact="明确病因",
+                feasibility_note="床旁询问",
+            )])
+        return ModelResponse(parts=[ToolCallPart("final_result", args)])
+
+    kwargs = dict(model=FunctionModel(respond), config=LLMParams(max_steps=2))
+    retriever = _StubRetriever(_make_retrieval_result())
+    run_chair_arbitration(state, retriever=retriever, **kwargs)
+    state.merged_evidence = run_evidence_merge(state, **kwargs).merged
+    run_baseline_gating(state, retriever=retriever, **kwargs)
+    assert seen == ["discuss", "merge", "final"]

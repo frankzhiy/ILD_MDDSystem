@@ -320,3 +320,68 @@ def test_unselected_pending_results_are_visible_without_duplicate_actions():
                                    config=LLMParams(max_steps=3))
     assert md.count("病原学培养") == md.count("追加染色") == 1
     assert "## 待回报项目" in md
+
+
+def test_secondary_only_stage_two_keeps_cause_open_and_checks_sex_before_publication():
+    from schemas.case_views import BaseAnchors
+
+    decision = _decision_core()
+    decision.conclusions[0].priority = "secondary"
+    attempts = []
+
+    def respond(messages, info):
+        request = str(messages)
+        assert "尚无首选病因" in request and "倾向该病因" not in request
+        assert "待鉴别的病因" in request and "基本资料" in request
+        attempts.append(1)
+        sentence = "患者为男性，病因未定。" if len(attempts) == 1 else "已明确肺纤维化，病因尚待鉴别。"
+        return ModelResponse(parts=[ToolCallPart("final_result", {"assessment": sentence})])
+
+    md = generate_narrative_report(
+        decision, latest_opinions={}, base_anchors=BaseAnchors(sex="女"),
+        model=FunctionModel(respond), config=LLMParams(max_steps=4),
+    )
+    assert len(attempts) == 2
+    assert "病因尚待鉴别" in md and "男性" not in md
+    assert all(c.priority == "secondary" for c in decision.conclusions)
+
+
+def test_reporter_checks_only_new_explicit_readings_of_cited_neutral_labs():
+    from schemas.case_views import ClinicalFact, Measurement
+
+    decision = _decision_core()
+    item = ClinicalFact(
+        fact_id="P1", content="示例指标(ZZ)：3.7 mg/L", source_field="lab.example",
+        polarity="neutral", measurement=Measurement(value=3.7),
+    )
+    hidden = item.model_copy(update={"fact_id": "P2", "content": "未引用检查：2 ng/L"})
+    responses = iter(["ZZ 3.7 mg/L偏高，病因待鉴别。", "ZZ 3.7 mg/L，病因待鉴别。"])
+
+    def respond(messages, info):
+        assert "未引用检查" not in str(messages)
+        return ModelResponse(parts=[ToolCallPart("final_result", {"assessment": next(responses)})])
+
+    md = generate_narrative_report(
+        decision, latest_opinions={}, clinical_facts=[item, hidden],
+        source_facts={f.fact_id: f.content for f in (item, hidden)},
+        model=FunctionModel(respond), config=LLMParams(max_steps=4),
+    )
+    assert "偏高" not in md and "3.7 mg/L" in md
+
+
+def test_lab_check_honors_existing_interpretation_and_distinguishes_other_names():
+    import pytest
+    from pydantic_ai import ModelRetry
+    from mdd_orchestrator.reporter import _check_lab_interpretations
+    from schemas.case_views import ClinicalFact, Measurement
+
+    item = ClinicalFact(
+        fact_id="L1", content="示例值(QX)：1.5 mg/L", source_field="lab.example",
+        polarity="neutral", measurement=Measurement(value=1.5),
+    )
+    evidence = [item.content, "示例值 1.5 mg/L 升高"]
+    for allowed in ("QX升高", "AQX偏低", "示例值1.5 mg/L", "尚不能确定QX是否正常"):
+        _check_lab_interpretations([item], evidence, allowed)
+    for invented in ("QX偏低", "示例值：1.5 mg/L正常", "示例值(QX)：1.5 mg/L正常", "QX 临界"):
+        with pytest.raises(ModelRetry):
+            _check_lab_interpretations([item], evidence, invented)

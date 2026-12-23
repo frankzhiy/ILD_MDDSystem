@@ -8,11 +8,12 @@ from collections.abc import Sequence
 import json
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.specialist_runtime import (
+    validate_patient_description,
     GuidelineRetriever,
     SpecialistRagDeps,
     collect_valid_chunks_by_id,
@@ -42,6 +43,7 @@ from schemas.mdd_state import (
     DiagnosticConclusion,
     DiagnosticIndication,
     HypothesisReview,
+    NonBlank,
     GapFlipProbeRecord,
     GatingAuditResult,
     GatingDecision,
@@ -57,6 +59,19 @@ _PROMPT_PATH = Path(__file__).parent / "prompts/mechanism_c_partition.md"
 _MAX_DIAGNOSTIC_GAPS = 6
 
 
+class ReviewedGap(PartitionedGapItem):
+    """强制逐项核对时效，保留旧版审计记录的读取能力。"""
+
+    delay_consequence: NonBlank = Field(
+        description="若等到下次病因复评才处理，依据本例现有资料会漏掉什么需要当下处置的风险？"
+        "可等待时说明理由。区分急症时效、仅在未来启动治疗前需要和常规随访。"
+    )
+    urgent: StrictBool = Field(
+        description="延迟会影响本次急症处置或当下安全时填 true，即使不改变主要病因也须保留。"
+        "仅因检查现在可做或属于未来用药前提不能判为紧急。与延迟后果和建议时机一致。"
+    )
+
+
 class GapPartitionDraft(BaseModel):
     review: HypothesisReview | None = Field(
         description="审查后有正向实证的主要方向，沿用候选原名。无可靠方向时留空。"
@@ -66,7 +81,7 @@ class GapPartitionDraft(BaseModel):
         default_factory=list,
         description="只记录凭既有实证已能解释的核心分歧。保留仍需新资料核实的争议。假设结果不能用于消解分歧。",
     )
-    items: list[PartitionedGapItem] = Field(
+    items: list[ReviewedGap] = Field(
         description="按原始缺项的输入顺序逐项归组，同一问题的同状态来源可合并。诊断优先级由实际检查指征决定。"
     )
 
@@ -86,11 +101,14 @@ def determine_locked_stage(
     has_moderate_or_strong_candidate: bool,
     has_unresolved_core_conflict: bool,
     minimal_flipping_set: Sequence[str],
+    has_weak_candidate: bool = False,
 ) -> tuple[DecisionStage, str]:
-    if not has_moderate_or_strong_candidate:
+    if not has_moderate_or_strong_candidate and not has_weak_candidate:
         return 1, "缺乏有充分支持的初步病因方向。"
     if has_unresolved_core_conflict:
         return 2, "影响主诊断的分歧尚未解决。"
+    if not has_moderate_or_strong_candidate:
+        return 2, "仅能提出弱支持的工作方向，须进一步核实病因。"
     if not anchor_stable:
         return 2, "已有初步方向，现有依据尚不能充分区分主要病因。"
     if minimal_flipping_set:
@@ -129,6 +147,8 @@ def _review_evidence(
     if team:
         cited.update(c.chunk_id for c in team.cited_guidelines)
     payload = {
+        "base_anchors": state.base_anchors.model_dump(exclude_none=True),
+        "has_hrct": state.has_hrct,
         "guidelines": {
             key: chunks[key].content for key in sorted(cited.intersection(chunks))
             if policy and select_documents([chunks[key].meta], policy)
@@ -162,6 +182,10 @@ def _review_evidence(
     if state.ct_availability:
         payload["ct_availability"] = state.ct_availability
     imaging_ids = {k for k, e in index.items() if "radiology" in e.sources}
+
+    def visible_guidelines(current: SpecialistRagDeps) -> set[str]:
+        return set(payload["guidelines"]).union(collect_valid_chunks_by_id(current.retrieval_trace))
+
     with managed_specialist_model("chair", model, config) as (resolved, params):
         agent = Agent(
             model=resolved,
@@ -176,6 +200,7 @@ def _review_evidence(
                 reference_choices("imaging_ids", choices=imaging_ids),
                 reference_choices("diagnosis", choices=payload["eligible_hypotheses"]),
                 reference_choices("source_items", choices=raw),
+                reference_choices("chunk_id", choices=visible_guidelines),
             ],
             system_prompt=_PROMPT_PATH.read_text(),
             retries=params.max_retries,
@@ -186,13 +211,14 @@ def _review_evidence(
         @agent.output_validator
         def _bind(draft: GapPartitionDraft) -> GapPartitionDraft:
             traces = [*prior_retrieval_traces, *deps.retrieval_trace]
-            visible = set(payload["guidelines"]).union(collect_valid_chunks_by_id(deps.retrieval_trace))
+            visible = visible_guidelines(deps)
             r = draft.review
             for claim in [*draft.items, *([r] if r else [])]:
                 if any(c.chunk_id not in visible for c in claim.cited_guidelines):
                     raise ModelRetry("只能采用本轮可见的指南原文，缺少依据时先查证或留空。")
                 claim.cited_guidelines = validate_guideline_citation_items(claim.cited_guidelines, traces)
             if r:
+                validate_patient_description(state.base_anchors.sex, r.rationale, *r.limiting_points)
                 if (payload["guidelines"] or deps.retrieval_trace) and not r.guideline_review.strip():
                     raise ModelRetry("请说明已提供或新检索的指南依据是否适用于当前主张。")
                 if r.diagnosis not in hypotheses:
@@ -314,15 +340,26 @@ def _focused_gaps(
 
 
 def _workup(gap: PartitionedGapItem) -> RecommendedWorkup:
-    safety = gap.bucket == "treatment_safety"
+    name = workup_name(gap.item, is_pending=gap.is_pending)
+    note = gap.feasibility
+    if gap.bucket == "diagnostic":
+        category, impact = "diagnostic", "复评主要诊断"
+    elif gap.bucket == "treatment_safety":
+        category, impact = "safety_baseline", "决定处置时机"
+    else:
+        category, impact = "auxiliary_followup", "复评当前严重度和处置需求"
+        if gap.bucket == "infeasible" and not gap.is_pending:
+            name = f"复评{gap.item}的安全条件及替代办法"
+            note = f"暂缓原项目，优先复评。{note}"
+            impact = "明确可行的核查途径"
     return RecommendedWorkup(
-        item=workup_name(gap.item, is_pending=gap.is_pending),
-        category="safety_baseline" if safety else "diagnostic",
+        item=name,
+        category=category,
         priority="essential",
         urgent=gap.urgent,
         purpose=gap.rationale,
-        expected_impact="决定处置时机" if safety else "复评主要诊断",
-        feasibility_note=gap.feasibility,
+        expected_impact=impact,
+        feasibility_note=note,
         cited_guidelines=gap.cited_guidelines,
     )
 
@@ -412,7 +449,8 @@ def run_mechanism_c_gating(
             ),
             cited_guidelines=review.cited_guidelines,
         )
-    partition = draft.items
+    # 生成时采用严格契约，进入团队状态后统一为可兼容历史的审计类型。
+    partition = [PartitionedGapItem.model_validate(g.model_dump()) for g in draft.items]
     diagnostic = [g for g in partition if g.bucket == "diagnostic"]
     safety = [g for g in partition if g.bucket == "treatment_safety"]
     # 只把本次判断实际采用、且仍能追溯的依据用于消解。保留合并时的原始记录。
@@ -524,13 +562,13 @@ def run_mechanism_c_gating(
     conflict = bool(unresolved)
     stage, reason = determine_locked_stage(
         anchor_stable=sufficient,
-        has_moderate_or_strong_candidate=viable,
+        has_moderate_or_strong_candidate=anchor is not None and anchor.support_strength != "weak",
+        has_weak_candidate=anchor is not None and anchor.support_strength == "weak",
         has_unresolved_core_conflict=conflict,
         minimal_flipping_set=essential,
     )
-    # 兼有急症用途的检查即使不改变病因，也要保留其时效和执行条件。
-    urgent = [g for g in (*safety, *diagnostic) if g.urgent]
-    workups = [_workup(g) for g in urgent]
+    # 紧急性独立于病因鉴别价值。不可行时只复评条件，不要求执行原检查。
+    workups = [_workup(g) for g in partition if g.urgent]
     workups.extend(_workup(g) for g in decisive if not g.urgent)
     basic_options = {
         g.gap_id: _workup(g) for g in selected if stage == 1 and not g.urgent

@@ -258,3 +258,20 @@ def test_equivalent_names_compared_once_per_batch():
         )
     assert changes == [[], ["primary_etiology"], [], ["primary_etiology"], []]
     assert len(calls) == 1
+
+
+def test_full_probe_accepts_omitted_demographics_and_checks_known_sex():
+    attempts = []
+
+    def respond(messages, info):
+        attempts.append(1)
+        text = "患者为女性，资料不完整。" if len(attempts) < 3 else "资料不完整。"
+        return ModelResponse(parts=[ToolCallPart("final_result", {"rationale": text})])
+
+    kwargs = dict(model=FunctionModel(respond), config=LLMParams(max_steps=4))
+    snapshot = {"observations": {"X1": "影像记录"}, "has_hrct": True}
+    boundary_probe.run_boundary_probe(snapshot, **kwargs)
+    assert len(attempts) == 1
+    result = boundary_probe.run_boundary_probe({**snapshot, "base_anchors": {"sex": "男"}}, **kwargs)
+    assert len(attempts) == 3
+    assert result.rationale == "资料不完整。"

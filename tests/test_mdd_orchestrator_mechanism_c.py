@@ -6,9 +6,11 @@ import json
 
 import pytest
 
+from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from agents.specialist_runtime import validate_patient_description
 from configs.llm_config import LLMParams
 from mdd_orchestrator.mechanism_c import determine_locked_stage, run_mechanism_c_gating
 from schemas.mdd_state import (
@@ -141,6 +143,7 @@ def test_determine_locked_stage_rules() -> None:
 def _run(
     state, buckets, *, changes=lambda items: False, mismatch=False, missing_once=False, challenge=None, pattern_review=None,
     resolutions=(), conflict_check=None, indications=None, verify_guideline=False,
+    review_strength=None, wrong_sex_once=False,
 ):
     partition_calls = 0
     prior = make_guideline_result("old")
@@ -164,7 +167,14 @@ def _run(
             )
         )
         if "items" in props:
+            assert payload["base_anchors"] == state.base_anchors.model_dump(exclude_none=True)
+            assert payload["has_hrct"] == state.has_hrct
+            if verify_guideline:
+                schema = info.output_tools[0].parameters_json_schema["$defs"]["GuidelineCitation"]
+                choices = set(schema["properties"]["chunk_id"]["enum"])
+                assert "unseen" not in choices
             if verify_guideline and "new" not in str([p.content for m in messages for p in m.parts if p.part_kind == "tool-return"]):
+                assert choices == {"old"}
                 assert payload["guidelines"] == {"old": prior.chunks[0].content}
                 return ModelResponse(parts=[ToolCallPart("search_guidelines", {
                     "query": "跨学科诊断依据", "disease_domains": ["通用ILD"],
@@ -181,6 +191,7 @@ def _run(
                     "finding": name,
                     "result": "阳性",
                     "feasibility": "床旁评估。",
+                    "delay_consequence": "影响当下处置。" if name == "急症排查" else "可待常规复核。",
                     "urgent": name == "急症排查",
                     "rationale": "检查目的。",
                 })
@@ -192,7 +203,7 @@ def _run(
                 "resolutions": list(resolutions),
                 "review": {
                     "diagnosis": anchor.diagnosis,
-                    "support_strength": anchor.support_strength,
+                    "support_strength": review_strength or anchor.support_strength,
                     "supporting_ids": ["P1"],
                     "discriminating_ids": ["P1"],
                     "opposing_ids": [],
@@ -204,10 +215,15 @@ def _run(
                 else None,
                 "items": items[1:] if missing_once and partition_calls == 1 else items,
             }
+            if wrong_sex_once and partition_calls == 1:
+                out["review"]["rationale"] = "老年男性、既往有相关暴露。"
             if verify_guideline:
+                assert choices == {"old", "new"}
                 out["review"]["diagnosis"] = "抗合成酶综合征相关ILD"
                 out["review"]["guideline_review"] = "重新核对诊断适用范围，原文仅用于检查指征。"
-                out["review"]["cited_guidelines"] = [dict(chunk_id="new", key_point="诊断依据")]
+                # 伪造一个早先曾被召回、但此次未提供给主持人的引用。运行时校验仍须拒绝。
+                cid = "unseen" if partition_calls == 1 else "new"
+                out["review"]["cited_guidelines"] = [dict(chunk_id=cid, key_point="诊断依据")]
                 out["items"][0]["cited_guidelines"] = [dict(chunk_id="old", key_point="核查指征")]
         elif "indications" in props:
             assert set(payload) == {"base_anchors", "observations", "has_hrct", "candidates"}
@@ -266,10 +282,30 @@ def _run(
         independent_model=FunctionModel(respond),
         config=LLMParams(max_steps=5),
         retriever=ReviewRetriever() if verify_guideline else _StubRetriever(),
-        prior_retrieval_traces=[prior] if verify_guideline else [],
+        prior_retrieval_traces=[prior, make_guideline_result("unseen")] if verify_guideline else [],
     )
-    assert partition_calls == (2 if missing_once else 1)
+    assert partition_calls == (2 if missing_once or verify_guideline or wrong_sex_once else 1)
     return result
+
+
+def test_review_corrects_demographic_contradiction_and_keeps_weak_support():
+    state = _make_state_with_gaps(true_gaps=[])
+    state.base_anchors.sex = "女"
+    result = _run(state, {}, review_strength="weak", wrong_sex_once=True)
+    assert result.audit.review.support_strength == "weak"
+    assert "男性" not in result.audit.review.rationale
+    assert result.decision.conclusions[0].support_strength == "weak"
+    assert result.decision.final_stage == result.audit.locked_stage == 2
+    assert result.decision.treatment_guidance is None
+    assert result.decision.recommended_workups[0].priority == "targeted"
+
+
+def test_sex_check_does_not_infer_unknown_or_mistake_population_for_patient():
+    validate_patient_description(None, "老年男性，既往有相关暴露。")
+    validate_patient_description("女性", "该病多见于男性。女性患者也可出现。")
+    validate_patient_description("男", "本例为男性。")
+    with pytest.raises(ModelRetry):
+        validate_patient_description("男", "已调阅病历。患者为女性，既往无暴露。")
 
 
 def test_urgent_diagnostic_workup_is_preserved_once_independent_of_flip():
@@ -448,16 +484,17 @@ def test_no_feasible_diagnostic_gap_reviews_outstanding_question_without_new_tes
 
 
 @pytest.mark.parametrize(
-    "independent_ids,discriminating,opposing,expected",
+    "independent_ids,discriminating,opposing,strength,expected",
     [
-        ([], [], [], 1),
-        (["P1"], [], [], 2),
-        (["P1"], ["P1"], ["P2"], 2),
-        (["P1"], ["P1"], [], 3),
+        ([], [], [], "moderate", 1),
+        (["P1"], [], [], "moderate", 2),
+        (["P1"], ["P1"], ["P2"], "moderate", 2),
+        (["P1"], ["P1"], [], "moderate", 3),
+        (["P1"], ["P1"], [], "weak", 2),
     ],
 )
 def test_independent_candidate_without_initial_etiology(
-    independent_ids, discriminating, opposing, expected
+    independent_ids, discriminating, opposing, strength, expected
 ):
     state = _make_state_with_gaps(true_gaps=[])
     state.merged_evidence.working_diagnosis = None
@@ -514,7 +551,7 @@ def test_independent_candidate_without_initial_etiology(
                 "items": [],
                 "review": {
                     "diagnosis": "新方向",
-                    "support_strength": "moderate",
+                    "support_strength": strength,
                     "supporting_ids": ["P1"],
                     "discriminating_ids": discriminating,
                     "opposing_ids": opposing,
@@ -714,3 +751,51 @@ def test_pending_result_cannot_be_transferred_to_another_exam():
     decision = _review_indications({}, [candidate], model=FunctionModel(respond),
                                    config=LLMParams(max_steps=4), on_progress=None)
     assert len(calls) == 3 and decision[0].item == "病原学培养"
+
+
+@pytest.mark.parametrize("bucket", ["auxiliary", "infeasible"])
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_urgent_assessment_survives_c_even_with_direct_conflict_review(bucket, stage):
+    state = _make_state_with_gaps(
+        true_gaps=["急症排查", "常规随访", "查阅既往报告"],
+        strength="weak" if stage == 1 else "strong",
+    )
+    if stage == 2:
+        state.conflicts = [ConflictRecord(
+            conflict_id="C1", is_core=True, topic="病史", summary="两次记录不符", resolved=False,
+        )]
+    result = _run(
+        state, {"急症排查": bucket, "常规随访": "auxiliary", "查阅既往报告": "diagnostic"},
+        conflict_check="G3" if stage == 2 else None,
+    )
+    assert result.decision.final_stage == stage
+    workups = result.decision.recommended_workups
+    urgent, = [w for w in workups if w.urgent]
+    assert urgent.category == "auxiliary_followup"
+    assert "急症排查" in urgent.item and "床旁评估" in urgent.feasibility_note
+    if bucket == "infeasible":
+        assert urgent.item != "急症排查" and "暂缓" in urgent.feasibility_note
+    assert all(w.item != "常规随访" for w in workups)
+    if stage == 2:
+        assert [w.item for w in workups if not w.urgent] == ["查阅既往报告"]
+    assert all(p.gap_id == "G3" for p in result.audit.diagnostic_probes)
+
+
+def test_current_review_requires_explicit_urgency_and_consequence_but_history_stays_readable():
+    from pydantic import ValidationError
+    from mdd_orchestrator.mechanism_c import ReviewedGap
+    from schemas.mdd_state import PartitionedGapItem
+
+    prior = dict(source_items=["m1"], item="复评", bucket="treatment_safety",
+                 rationale="核查临床条件", feasibility="已有资料可供核对")
+    assert PartitionedGapItem.model_validate(prior).delay_consequence is None
+    assert {"urgent", "delay_consequence"} <= set(ReviewedGap.model_json_schema()["required"])
+    for omitted in ({}, {"urgent": False}, {"delay_consequence": "需要当下处置"},
+                    {"urgent": False, "delay_consequence": "  "},
+                    {"urgent": "false", "delay_consequence": "可等待"}):
+        with pytest.raises(ValidationError):
+            ReviewedGap.model_validate({**prior, **omitted})
+    for urgent in [False, True]:
+        recorded = ReviewedGap(**prior, urgent=urgent, delay_consequence="核对延迟的实际影响")
+        restored = PartitionedGapItem.model_validate_json(recorded.model_dump_json())
+        assert restored.urgent is urgent and restored.delay_consequence == recorded.delay_consequence

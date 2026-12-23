@@ -269,6 +269,11 @@ class FalsificationResult(BaseModel):
     """反事实敏感性和实际复核分开记录。"""
 
     triggered: bool
+    # 常规讨论后的真实截面，与最初的独立意见、机制执行后的最终署名分别保留。
+    pre_review_opinions: dict[Specialty, SpecialistOpinion] = Field(default_factory=dict)
+    skip_reason: str | None = None
+    # 完整评估和各移除副本实际读取的更正原文。未列条目沿用 observations。
+    baseline_corrections: dict[str, str] = Field(default_factory=dict)
     previous_summaries: dict[Specialty, str] = Field(default_factory=dict)
     baseline_state: DiagnosticAxisState | None
     pivots: list[ContrastivePivotRecord]
@@ -280,6 +285,16 @@ class FalsificationResult(BaseModel):
     @property
     def withdrawn_ids(self) -> set[str]:
         return {k for p in self.pivots if p.withdrawn for k in p.removed_ids}
+
+    def matches_baseline(self, current: list[ObservedEvidenceItem]) -> bool:
+        """核对完整输入，包括未入选移除试验的影像所见及其来源。"""
+        if self.baseline_state is None:
+            return False
+        return current == [
+            e.model_copy(update={"statement": self.baseline_corrections[e.evidence_id]})
+            if e.evidence_id in self.baseline_corrections else e
+            for e in self.observations
+        ]
 
 
 GapBucket = Literal["diagnostic", "treatment_safety", "auxiliary", "infeasible"]
@@ -315,6 +330,8 @@ class PartitionedGapItem(BaseModel):
         default=None, description="仅针对所选单项，给出与现有观察相容且最不利的合理结果。"
     )
     feasibility: NonBlank = Field(description="这项检查何时可做？只写建议的时机和改变执行方式的具体条件。单纯问诊或查阅资料只写时机。只有病历有明确记录才可写成已安排或已送检。")
+    # 历史记录未单独询问延迟后果，读取时保留未知。新审查在生成契约中要求两项均明确作答。
+    delay_consequence: NonBlank | None = None
     urgent: bool = Field(default=False, description="需当下优先处理的安全或急症问题。")
     gap_id: str = Field(default="", description="由程序分配。")
     is_pending: bool = Field(default=False, description="由程序按来源回填送检状态。")
@@ -355,9 +372,11 @@ class HypothesisReview(BaseModel):
     """主持人审查实际依据后，保留能够成立的病因判断。"""
 
     diagnosis: NonBlank = Field(description="有正向依据的初步或高置信度工作诊断。")
-    support_strength: Literal["moderate", "strong"]
+    support_strength: SupportStrength = Field(
+        description="按现有实证填写。只有初步倾向而鉴别依据有限时保留 weak，不能为了保留候选提高强度。"
+    )
     supporting_ids: list[NonBlank] = Field(min_length=1, description="经核对、直接支持该病因的客观观察编号。")
-    discriminating_ids: list[NonBlank] = Field(description="上述依据中具有鉴别价值的编号。")
+    discriminating_ids: list[NonBlank] = Field(description="上述依据中相较最强竞争解释更支持所选病因的编号。仅说明共同表型的依据不填，无法区分时留空。")
     opposing_ids: list[NonBlank] = Field(description="实际反驳这一方向的观察编号。")
     competing_ids: list[NonBlank] = Field(description="支持最有力的其他解释的客观观察编号。")
     cited_guidelines: list[GuidelineCitation] = Field(default_factory=list, description="逐条核对适用范围后，列出直接支持本次判断的真实片段及依据。")

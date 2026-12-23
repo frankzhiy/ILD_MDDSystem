@@ -38,6 +38,23 @@ _SUB_YEAR_RE = re.compile(
 )
 
 
+_PATIENT_SEX = re.compile(
+    r"(?:^|[。；\n])\s*(?:(?:本例|患者|该患)(?:为|系|是)?[，、： ]*)?"
+    r"(?:(?:\d{1,3}\s*岁|老年|中老年|中年|青年|年轻)[，、 ]*)?"
+    r"([男女])性(?=[，、。；：\s]|$)"
+)
+
+
+def validate_patient_description(sex: str | None, *texts: str) -> None:
+    """只核对病历式明确性别陈述。一般人群描述及未知值不作推断。"""
+    if sex not in {"男", "女", "男性", "女性"}:
+        return
+    if any(m[1] != sex[0] for text in texts for m in _PATIENT_SEX.finditer(text)):
+        raise ModelRetry(
+            f"本例登记性别为{sex[0]}。请核对病例陈述与支持理由，区分一般人群特征和本例事实。"
+        )
+
+
 class GuidelineRetriever(Protocol):
     """指南检索接口契约，供正式 RAGFlow 检索器与单测替身共用。"""
 

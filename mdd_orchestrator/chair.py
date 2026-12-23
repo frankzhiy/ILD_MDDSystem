@@ -14,6 +14,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.specialist_runtime import (
+    validate_patient_description,
     fact_choices,
     reference_choices,
     GuidelineRetriever,
@@ -283,6 +284,11 @@ def collect_board_fact_ids(state: SharedMDDState) -> set[str]:
 _collect_board_fact_ids = collect_board_fact_ids
 
 
+def _board_records(state: SharedMDDState, board_ids: set[str]) -> dict[str, str]:
+    """按当前共享权限回填 T0 原文。待回报、未引用与已撤回的资料不在此列。"""
+    return {fid: text for fid, text in state.source_facts.items() if fid in board_ids}
+
+
 def specialty_choices(state: SharedMDDState):
     return reference_choices(
         "source_specialties", "supporting_specialties", "involved_specialties",
@@ -292,15 +298,31 @@ def specialty_choices(state: SharedMDDState):
 
 def recheck_materials(state: SharedMDDState) -> dict[str, str]:
     """可派发对象与各科实际能复核的材料保持一致。"""
-    clinical = "本次已提供的临床记录与化验，其他病历需另行调阅。"
+    clinical = "只能核对本次提供的临床记录与化验。未记录不能推断未查。另调病历或新做检查属于后续安排。"
     materials = {
         "pulmonology": clinical,
         "rheumatology": clinical,
         "pathology": "仅能核对已回报的书面病理报告。原切片复阅和追加染色需另行安排。",
     }
     if state.has_hrct:
-        materials["radiology"] = state.visual_review_scope or "本次载入的 CT 图像。"
+        scope = state.visual_review_scope or "本次载入的 CT 图像。"
+        quant = "定量只可核对已有 Q1 清单中的值。" if state.ct_quant is not None else "本次无可核对的定量记录。"
+        materials["radiology"] = (
+            f"{scope}可追问形态和分布。{quant}无法新增径线、壁厚或比例测量。"
+            "可描述相对范围，不提供自定百分比区间的目测分档。需要实测时列为后续安排。"
+        )
     return {s: materials[s] for s in state.active_specialties if s in materials}
+
+
+def radiology_query_error(state: SharedMDDState, query: TargetedQuery) -> str | None:
+    """常规仲裁和 B 共用相同的影像与定量能力。"""
+    if query.target_specialty != "radiology":
+        return None
+    if not state.has_hrct:
+        return "当前病例缺失本次胸部 HRCT 影像，禁止向影像科派发影像复核请求。"
+    if query.quantitative_only and state.ct_quant is None:
+        return "没有可复核的定量记录。只询问能从图像核实的形态问题，另需测量时列为后续安排。"
+    return None
 
 
 def recheck_choices(state: SharedMDDState):
@@ -534,6 +556,7 @@ def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
         "active_specialties": list(state.active_specialties),
         "has_hrct": state.has_hrct,
         "base_anchors": state.base_anchors.model_dump(exclude_none=True),
+        "source_facts": _board_records(state, collect_board_fact_ids(state)),
         "latest_opinions": compact_opinions,
         "merged_evidence": state.merged_evidence.model_dump(exclude_none=True),
     }
@@ -643,10 +666,8 @@ def run_chair_arbitration(
                     errors.append(
                         f"目标专科 {query.target_specialty!r} 本次未参会（当前参会专科：{sorted(active_set)}），禁止向其派发核查。"
                     )
-                if query.target_specialty == "radiology" and not state.has_hrct:
-                    errors.append(
-                        "当前病例缺失本次胸部 HRCT 影像，禁止向影像科派发影像复核请求。"
-                    )
+                if error := radiology_query_error(state, query):
+                    errors.append(error)
                 try:
                     _validate_active_specialties(
                         query.source_specialties,
@@ -716,6 +737,7 @@ def run_chair_arbitration(
             "active_specialties": list(state.active_specialties),
             "has_hrct": state.has_hrct,
             "base_anchors": state.base_anchors.model_dump(exclude_none=True),
+            "source_facts": _board_records(state, board_ids),
             "pending_facts": state.pending_facts,
             "latest_opinions": _serialize_opinions(state),
             "prior_rounds": [
@@ -767,10 +789,11 @@ def run_evidence_merge(
         effective_max_steps = resolve_effective_max_steps("chair", params, max_steps)
         active_set = set(state.active_specialties)
 
+        board_ids = collect_board_fact_ids(state)
         agent: Agent[None, EvidenceMergeDraft] = Agent(
             model=resolved_model,
             output_type=EvidenceMergeDraft,
-            capabilities=[fact_choices(collect_board_fact_ids(state)), specialty_choices(state)],
+            capabilities=[fact_choices(board_ids), specialty_choices(state)],
             system_prompt=_load_chair_prompt("evidence_merge.md"),
             retries=params.max_retries,
         )
@@ -782,8 +805,9 @@ def run_evidence_merge(
             for label, working in (("肺部病变", merged.established_phenotype), ("主要病因", merged.working_diagnosis)):
                 if working is None:
                     continue
+                validate_patient_description(state.base_anchors.sex, working.rationale, *working.limiting_points)
                 working.cited_guidelines = [citations[c.chunk_id] for c in working.cited_guidelines if c.chunk_id in citations]
-                validate_fact_ids(working.supporting_fact_ids, collect_board_fact_ids(state), context_label="共享状态板")
+                validate_fact_ids(working.supporting_fact_ids, board_ids, context_label="共享状态板")
                 _validate_active_specialties(working.supporting_specialties, active_set, field_label=label)
             for fg in merged.resolved_false_gaps:
                 try:
@@ -835,6 +859,7 @@ def run_evidence_merge(
             "active_specialties": list(state.active_specialties),
             "has_hrct": state.has_hrct,
             "base_anchors": state.base_anchors.model_dump(exclude_none=True),
+            "source_facts": _board_records(state, board_ids),
             "pending_facts": state.pending_facts,
             "latest_opinions": _serialize_opinions(state),
             "arbitration_rounds": [
@@ -952,7 +977,7 @@ def synthesize_gating_decision(
                             raise ModelRetry("请从实际候选中为每个未解核心分歧至多选择一项。")
                         selected = [conflict_options[key] for key in keys]
                         if selected:
-                            workups = [w for w in workups if w.category != "auxiliary_followup"]
+                            workups = [w for w in workups if w.urgent or w.category != "auxiliary_followup"]
                             workups.extend(selected)
                 decision = GatingDecision(
                     final_stage=gating_constraints.locked_stage,
@@ -977,6 +1002,7 @@ def synthesize_gating_decision(
             aligned_stage_citations = _align_citations(decision.stage_cited_guidelines)
             aligned_conclusions = []
             for item in decision.conclusions:
+                validate_patient_description(state.base_anchors.sex, item.rationale, *item.limiting_points)
                 item_citations = _align_citations(item.cited_guidelines)
                 try:
                     validate_active_specialties(

@@ -15,6 +15,7 @@ from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.specialist_runtime import (
+    validate_patient_description,
     collect_opinion_fact_ids,
     managed_specialist_model,
     reference_choices,
@@ -211,6 +212,7 @@ def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
             index[eid] = ObservedEvidenceItem(
                 evidence_id=eid, statement=key, supporting_fact_ids=ids, sources=[spec]
             )
+    before_review: dict[str, str] = {}
     if state.falsification_result:
         # 复核可能增删同一 CT 段中的征象。按观察内容与来源匹配，避免序号偏移误删。
         result = state.falsification_result
@@ -242,11 +244,14 @@ def observation_index(state: SharedMDDState) -> dict[str, ObservedEvidenceItem]:
             if pivot.verified_observation and first is by_source.get(
                 (pivot.evidence.statement, tuple(pivot.evidence.supporting_fact_ids))
             ):
-                first.statement = pivot.verified_observation
+                before_review[first.evidence_id] = pivot.verified_observation
     for item in index.values():
         if "radiology" in item.sources:
             origin = item.statement, tuple(item.supporting_fact_ids)
-            item.statement = state.verified_imaging.get(origin, item.statement)
+            # 先用未替换的原句查最新核实表。未再次核实时才沿用 B 介入前的限制。
+            item.statement = state.verified_imaging.get(
+                origin, before_review.get(item.evidence_id, item.statement)
+            )
     return index
 
 
@@ -302,6 +307,8 @@ def run_boundary_probe(
         if full:
             @agent.output_validator
             def _bind(axis: DiagnosticAxisState) -> DiagnosticAxisState:
+                anchors = evidence_snapshot.get("base_anchors") or {}
+                validate_patient_description(anchors.get("sex"), axis.rationale)
                 validate_fact_ids(
                     [*axis.support_ids, *axis.opposing_ids, *axis.alternative_ids],
                     set(evidence_snapshot["observations"]),

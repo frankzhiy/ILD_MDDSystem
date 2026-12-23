@@ -113,3 +113,9 @@ def test_partial_scan_differentiates_missing_ambiguous_and_unusable_views():
     refusal = VisualObservation(**overview.model_dump(), series_ref=second.reference, usable=False)
     assert ct_view_status(catalog, "呼气相", [refusal])[0] == "limited"
     assert ct_view_status(catalog, "吸气相", [refusal])[0] == "annotated_present"
+    mislabeled = refusal.model_copy(update={
+        "usable": True, "text": "This image does not appear to be a valid CT.",
+    })
+    assert ct_view_status(catalog, "呼气相", [mislabeled])[0] == "limited"
+    mixed = [mislabeled, refusal.model_copy(update={"usable": True, "obs_id": "CT2"})]
+    assert ct_view_status(catalog, "呼气相", mixed)[0] == "reviewed"

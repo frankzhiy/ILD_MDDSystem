@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, get_args
 
 from pydantic import Field
-from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition, UsageLimits
 from pydantic_ai.models import Model
 
 from agents import load_shared_mental_model
@@ -48,7 +48,13 @@ from schemas.radiology_reading import HRCTReadingRecord, ScanPhaseAnnotation
 from schemas.specialist_opinion import EvidenceGap, SpecialistOpinion
 from schemas.ct_observation import VisualObservation
 from tools.ct_input import CTStudySession, DicomSeriesInfo, open_ct_session, research_series
-from tools.ct_metadata import ct_view_status, describe_ct_views, format_observations, format_scan_metadata_for_agent
+from tools.ct_metadata import (
+    ct_view_status,
+    describe_ct_views,
+    format_observations,
+    format_scan_metadata_for_agent,
+    is_usable_observation,
+)
 from tools.ct_quant import CTQuantRecord, format_quant_for_prompt, run_ct_quant
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
@@ -104,10 +110,11 @@ def probe_question(
 ) -> str:
     """视觉工具只接收由解剖位置与客观观察目标组成的英文中立问题（支持互斥对比式核查）。"""
     if detail:
-        target = f"{finding} and {contrast_finding}" if contrast_finding else finding
+        target = f"{finding} and {contrast_finding}" if contrast_finding and contrast_finding != finding else finding
         return (
-            f"Describe {detail} for {target} in the {region}. "
-            "Specify what is directly visible and which requested details cannot be assessed."
+            f"In complete sentences, evaluate {target} in {region} on this chest CT, "
+            f"focusing specifically on {detail}. "
+            "Describe what is directly visible, including location, and state what is absent or cannot be assessed."
         )
     if contrast_finding is not None and contrast_finding != finding:
         return (
@@ -214,7 +221,7 @@ def build_system_prompt(
 
 
 def _ct_ids(trace, quant_record):
-    ids = {record.obs_id for record in trace if getattr(record, "usable", True)}
+    ids = {record.obs_id for record in trace if is_usable_observation(record)}
     if quant_record is not None:
         ids.add(quant_record.obs_id)
     return ids
@@ -249,6 +256,20 @@ def _validate_ct_citations(
     return output
 
 
+async def _prepare_inspect_ct(ctx: RunContext[RadiologyDeps], tool: ToolDefinition) -> ToolDefinition:
+    """初阅没有会诊编号。复核只列本批可答问题，单个问题可由程序绑定。"""
+    schema = tool.parameters_json_schema.copy()
+    properties = schema["properties"] = schema["properties"].copy()
+    ids = ctx.deps.query_ids
+    if not ids:
+        properties.pop("query_id", None)
+    else:
+        properties["query_id"] = {"type": "string", "enum": list(ids)}
+        if len(ids) > 1:
+            schema["required"] = [*schema.get("required", []), "query_id"]
+    return replace(tool, parameters_json_schema=schema)
+
+
 def _register_radiology_tools(
     agent: Agent[RadiologyDeps, SpecialistOpinion] | Agent[RadiologyDeps, SpecialistRecheckResult],
     *,
@@ -257,7 +278,7 @@ def _register_radiology_tools(
     if allow_ct_probe:
 
         # 一个 CT 会话按顺序分配编号。首次加载失败时不再调度后续原生调用。
-        @agent.tool(sequential=True)
+        @agent.tool(sequential=True, prepare=_prepare_inspect_ct)
         def inspect_ct(
             ctx: RunContext[RadiologyDeps],
             region: CTRegion,
@@ -297,6 +318,8 @@ def _register_radiology_tools(
                 ctx.deps.ct_session, history, clean_question, series_ref=series_ref, query_id=query_id
             )
             if any(item.obs_id == record.obs_id for item in history):
+                if not is_usable_observation(record):
+                    return format_observations([record])
                 return f"同一观察已记录为 [{record.obs_id}]，沿用原回答。"
             ctx.deps.ct_probe_count += 1
             ctx.deps.ct_trace.append(record)
@@ -439,7 +462,7 @@ def _build_recheck_agent(
             ctx.deps.quant_record,
         )
         new_ct_ids = {
-            rec.obs_id: rec.query_id for rec in ctx.deps.ct_trace if rec.usable
+            rec.obs_id: rec.query_id for rec in ctx.deps.ct_trace if is_usable_observation(rec)
         }
         covered = {
             fid for finding in validated.updated_opinion.objective_findings

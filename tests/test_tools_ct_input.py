@@ -525,3 +525,77 @@ def test_switch_series_opens_only_requested_volume_and_keeps_observation_identit
         with pytest.raises(ValueError):
             session.reader("unknown")
     assert events[-3:] == [("close", second), ("open", first), ("close", first)]
+
+
+def test_spatial_conflict_isolated_only_for_supplemental_image(tmp_path, monkeypatch):
+    from mlx_reason_ct.errors import InvalidInputError
+    from agents.radiology_agent.agent import _ct_ids
+    from agents.radiology_agent.observations import observe
+    from schemas.ct_observation import VisualObservation
+    from tools.ct_metadata import ct_view_status, format_observations, visual_review_scope
+    from tools.ct_reader.cache import CTObservationRecord
+
+    for n in (1, 2):
+        for z in range(3):
+            _write_synthetic_slice(
+                tmp_path / f"{n}-{z}.dcm", sop_uid=f"1.2.4.{n}.{z}", series_uid=f"1.2.4.{n}",
+                series_number=n, z_mm=z * 80.0, description="CHEST",
+            )
+    error = "NIfTI qform and sform encode different spatial grids"
+    events = []
+
+    class Reader:
+        def __init__(self, *, series_stack, **kwargs):
+            self.ref = series_stack.info.parameters.reference
+            events.append(("open", self.ref))
+
+        def read_overview(self, *, prompt):
+            if prompt == "fail":
+                raise InvalidInputError(error)
+            return CTObservationRecord(obs_id="CT1", kind="overview", prompt=prompt, text="Lungs visible.")
+
+        def ask(self, question):
+            if question == "other":
+                raise InvalidInputError("other")
+            raise InvalidInputError(error)
+
+        def close(self):
+            events.append(("close", self.ref))
+
+    monkeypatch.setattr("tools.ct_input.CTReadSession", Reader)
+    with open_ct_session(tmp_path) as session:
+        primary = session.series_info.parameters.reference
+        other, = session.series_info.alternatives
+        session.series_info.parameters.acquisition = "吸气"
+        other.acquisition = "呼气"
+        with pytest.raises(InvalidInputError, match="spatial grids"):
+            observe(session, [], "fail", overview=True)
+        history = [observe(session, [], "overview", overview=True)]
+        with pytest.raises(InvalidInputError, match="spatial grids"):
+            observe(session, history, "primary probe")
+        session.release_reader()
+        session.release_reader()
+        assert events == [("open", primary), ("close", primary)]
+        with pytest.raises(RuntimeError):
+            session.select_primary(other.reference)
+        with pytest.raises(InvalidInputError, match="other"):
+            observe(session, history, "other", series_ref=other.reference)
+        with pytest.raises(InvalidInputError, match="spatial grids"):
+            observe(session, [], "no baseline", series_ref=other.reference)
+        failed = observe(session, history, "probe", series_ref=other.reference, query_id="R1")
+        assert failed.failure_code == "grid_mismatch" and not failed.usable
+        assert failed.query_id == "R1" and failed.obs_id == "CT2"
+        with pytest.raises(ValueError):
+            VisualObservation.model_validate({**failed.model_dump(), "usable": True})
+        history.append(VisualObservation.model_validate_json(failed.model_dump_json()))
+        assert observe(session, history, "different probe", series_ref=other.reference) == failed
+        assert events[-2:] == [("open", other.reference), ("close", other.reference)]
+        assert _ct_ids(history, None) == {"CT1"}
+        assert ct_view_status(session.series_info, "呼气相", history)[0] == "annotated_present"
+        assert "调阅失败" in format_observations(history)
+        scope = visual_review_scope(session.series_info, history)
+        assert "空间坐标" in scope and "可另行调阅" not in scope
+        assert observe(session, history, "reopen", overview=True).obs_id == "CT3"
+        assert events[-1] == ("open", primary)
+    with pytest.raises(RuntimeError):
+        session.reader()

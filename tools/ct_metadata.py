@@ -6,11 +6,32 @@ from typing import get_args
 
 import numpy as np
 
+from schemas.ct_observation import GRID_MISMATCH
 from schemas.radiology_reading import CTView, ScanPhaseAnnotation
 from tools.ct_input import DicomSeriesInfo, SeriesParameters
 from tools.ct_quant.schema import CTQuantRecord
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
+
+
+_REFUSAL = re.compile(
+    r"\b(?:i (?:can(?:not|'t) answer|am unable to answer)|non-imaging request|"
+    r"please provide a ct|does not include sufficient chest anatomy|"
+    r"(?:image|input) (?:does not appear to be|is not) a valid (?:chest )?ct"
+    r"(?: (?:image|scan))?(?=[.!?]|$))\b",
+    re.IGNORECASE,
+)
+
+
+def is_usable_observation(record: CTObservationRecord) -> bool:
+    """拒答与空白不可作证。旧缓存缺少标志时仍核对正文，保留已有的不可用判定。"""
+    if getattr(record, "failure_code", None) or not getattr(record, "usable", True):
+        return False
+    text = " ".join(record.text.replace("’", "'").split())
+    # 开放式细节问题没有可供单独“是/否”判断的命题。保留普通封闭式问答。
+    if "focusing specifically on " in record.prompt and text.casefold().rstrip(".!") in {"yes", "no"}:
+        return False
+    return bool(text) and not _REFUSAL.search(text)
 
 
 def record_visual_geometry(overview: CTObservationRecord) -> CTObservationRecord:
@@ -103,10 +124,13 @@ def ct_view_status(
             return "not_annotated", possible
         return "not_provided", set()
 
-    seen = [r for r in observations if getattr(r, "series_ref", None) in matches]
+    seen = [
+        r for r in observations
+        if getattr(r, "series_ref", None) in matches and not getattr(r, "failure_code", None)
+    ]
     if not seen:
         return "annotated_present", matches
-    return ("reviewed" if any(getattr(r, "usable", True) for r in seen) else "limited"), matches
+    return ("reviewed" if any(is_usable_observation(r) for r in seen) else "limited"), matches
 
 
 def describe_ct_views(
@@ -114,10 +138,19 @@ def describe_ct_views(
 ) -> str:
     if series is None and not observations:
         return "本次未提供胸部 CT。"
-    return "，".join(
+    status = "，".join(
         f"{target}（{VIEW_LABELS[ct_view_status(series, target, observations)[0]]}）"
         for target in get_args(CTView)
     )
+    for ref in _failed_series(observations):
+        status += f"。{ref} {GRID_MISMATCH}"
+    return status
+
+
+def _failed_series(observations: Sequence[CTObservationRecord]) -> list[str]:
+    return list(dict.fromkeys(
+        r.series_ref for r in observations if getattr(r, "failure_code", None) == "grid_mismatch"
+    ))
 
 
 def visual_review_scope(
@@ -126,7 +159,10 @@ def visual_review_scope(
     """仅列出本次可直接调阅的图像，不把目录当成已阅证据。"""
     scope = f"本次主序列（{_selected(series)}）。未载入既往图像。"
     if isinstance(series, DicomSeriesInfo) and series.alternatives:
-        scope += "本次可另行调阅：" + "；".join(_describe(p) for p in series.alternatives)
+        failed = _failed_series(observations)
+        available = [_describe(p) for p in series.alternatives if p.reference not in failed]
+        if available:
+            scope += "本次可另行调阅：" + "；".join(available)
     return (
         scope.rstrip("。") + "。" + describe_ct_views(series, observations)
         + "。仅说明本次可用资料，不推断患者是否做过检查。不能新建重建或完成同层配准。"
@@ -238,13 +274,21 @@ def format_scan_metadata_for_agent(
 
 def format_observations(records: Sequence[CTObservationRecord]) -> str:
     """按图像保留问题和回答，长的几何信息每套仅列一次。"""
-    blocks = []
+    blocks = [
+        "只可引用回答直接描述的客观所见。工具附带的诊断推断不作证据。"
+        "答复未涉及所问细节时保留该疑点，不得凭提问补全。"
+    ] if records else []
     seen = set()
     for rec in records:
         ref = getattr(rec, "series_ref", None) or "单套图像或旧记录"
+        if getattr(rec, "failure_code", None) == "grid_mismatch":
+            blocks.append(f"[{rec.obs_id}] {ref} 调阅失败。{GRID_MISMATCH}不可引用或据此排除征象。")
+            continue
         if ref not in seen:
             blocks.append(f"{ref} {_visual_preprocessing_line([rec])}")
             seen.add(ref)
-        flag = "，无有效观察" if not getattr(rec, "usable", True) else ""
-        blocks.append(f"[{rec.obs_id}] {ref}{flag}\nQ: {rec.prompt}\nA: {rec.text}")
+        usable = is_usable_observation(rec)
+        flag = "" if usable else "，无有效观察"
+        answer = rec.text if usable else "未得到有效回答，不可作为支持或排除依据。"
+        blocks.append(f"[{rec.obs_id}] {ref}{flag}\nQ: {rec.prompt}\nA: {answer}")
     return "\n\n".join(blocks)

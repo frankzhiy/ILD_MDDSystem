@@ -451,6 +451,7 @@ def test_tool_schema_allows_all_eleven_domains_and_optional_initial_ct_probes() 
     assert result.reading_record is not None
     assert result.reading_record.pattern_synthesis.primary_pattern == "可能UIP型"
     assert "inspect_ct" in seen_tools
+    assert "query_id" not in seen_tools["inspect_ct"]["properties"]
     assert "search_guidelines" in seen_tools
 
     rag_schema = seen_tools["search_guidelines"]
@@ -551,6 +552,11 @@ def test_probe_question_supports_single_and_contrastive_neutral_wording() -> Non
     contrast = probe_question("lower lobes", "honeycombing", contrast_finding="traction bronchiectasis")
     assert "Compare honeycombing versus traction bronchiectasis" in contrast
     assert "either, both, or neither" in contrast
+
+    detail = probe_question("lung bases", "cysts", "emphysema", "wall thickness and shape")
+    assert "cysts and emphysema in lung bases on this chest CT" in detail
+    assert "wall thickness and shape" in detail and "cannot be assessed" in detail
+    assert probe_question("hila", "nodules", "nodules", "size, count and morphology").count("nodules") == 1
 
 
 def test_pass1_probes_split_fibrosis_triad_into_five_questions() -> None:
@@ -830,6 +836,9 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
             return ModelResponse(
                 parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1", "CT2"]))]
             )
+        schema = next(t for t in info.function_tools if t.name == "inspect_ct").parameters_json_schema
+        assert "query_id" not in schema["required"]
+        assert schema["properties"]["query_id"]["enum"] == ["Q1"]
         attempts += 1
         if attempts == 1:
             return ModelResponse(
@@ -900,6 +909,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
     )
     assert attempts == 3
     assert [r.obs_id for r in res_ct.ct_trace] == ["CT2"]
+    assert res_ct.ct_trace[0].query_id == "Q1"
 
     # 2) consult 常规咨询可凭内部结构化阅片记录中的 CT1 直接作答，或回 limited_by_exam，不强制调 inspect_ct
     consult_prompts: list[str] = []
@@ -932,6 +942,9 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
             return ModelResponse(
                 parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1"]))]
             )
+        schema = next(t for t in info.function_tools if t.name == "inspect_ct").parameters_json_schema
+        assert "query_id" in schema["required"]
+        assert schema["properties"]["query_id"]["enum"] == ["Q1", "Q2", "Q3"]
         consult_prompts.append(_collect_user_prompt(messages))
         return ModelResponse(
             parts=[
@@ -1604,7 +1617,7 @@ def test_new_ct_probes_stop_on_first_native_failure():
 
 
 @pytest.fixture
-def study_with_alternatives(monkeypatch):
+def study_with_alternatives(monkeypatch, request):
     from tools.ct_input import DicomSeriesInfo, SeriesParameters
     from tools.ct_reader.dicom import CTSeriesStack
 
@@ -1623,7 +1636,7 @@ def study_with_alternatives(monkeypatch):
     class Reader(_StubCTSession):
         def __init__(self, *, series_stack, **kwargs):
             opened.append(series_stack.info.parameters.reference)
-            super().__init__(probe_texts=["No"])
+            super().__init__(probe_texts=[getattr(request, "param", "No")])
 
         def close(self):
             pass
@@ -1632,8 +1645,12 @@ def study_with_alternatives(monkeypatch):
     return stacks, opened
 
 
-@pytest.mark.parametrize("budget", [0, 1])
-def test_primary_selection_and_optional_probe_on_another_series(study_with_alternatives, budget, tmp_path):
+@pytest.mark.parametrize(
+    "budget,study_with_alternatives,expected",
+    [(0, "No", "annotated_present"), (1, "No", "limited"), (1, "No spatial overlap.", "reviewed")],
+    indirect=["study_with_alternatives"],
+)
+def test_primary_selection_and_optional_probe_on_another_series(study_with_alternatives, budget, expected, tmp_path):
     from llm.checkpoint import checkpoint_calls
     from agents.radiology_agent.reading_sheet import build_scan_info
     from tools.ct_input import CTStudySession
@@ -1674,7 +1691,7 @@ def test_primary_selection_and_optional_probe_on_another_series(study_with_alter
     assert result.model_dump()["series"]["parameters"]["reference"] == chosen
     assert [r.series_ref for r in result.ct_trace] == [chosen] * 6 + [extra] * budget
     scan = result.reading_record.scan_info
-    assert scan.expiratory_phase == scan.prone_scan == ("reviewed" if budget else "annotated_present")
+    assert scan.expiratory_phase == scan.prone_scan == expected
     if budget:
         last = result.ct_trace[-1]
         assert all(word in last.prompt for word in ("cysts", "consolidation", "spatial overlap"))
@@ -1742,3 +1759,106 @@ def test_requested_view_uses_the_candidate_and_verifies_evidence(study_with_alte
                    for item in observation_index(shared).values())
     else:
         assert answer.status == "limited_by_exam" and "未提供" not in answer.answer
+
+
+@pytest.mark.parametrize("text,expected", [
+    (" \t ", False),
+    ("I can’t answer this request.", False),
+    ("This image does not appear to be a valid CT. Please retry.", False),
+    ("The input is not a valid\nchest CT image.", False),
+    ("This image is not a valid CT angiogram. Bilateral reticulation is present.", True),
+    ("No evidence of honeycombing. Expiratory views not available.", True),
+])
+def test_ct_availability_matches_cached_and_repeated_answers(text, expected):
+    from agents.radiology_agent.observations import observe
+    from tools.ct_metadata import format_observations, is_usable_observation
+
+    session = _StubCTSession(probe_texts=[text])
+    new = observe(session, [], "distribution")
+    assert new.usable is expected
+    legacy = new.model_copy(update={"usable": True, "cached": True})
+    repeated = observe(session, [legacy], "distribution")
+    assert repeated.obs_id == new.obs_id and repeated.usable is expected
+    assert session.asked_questions == ["distribution"] and legacy.usable
+    assert is_usable_observation(session.observations[0]) is expected
+    assert not is_usable_observation(new.model_copy(update={"usable": False}))
+    rendered = format_observations([legacy])
+    assert (text in rendered) is expected and repeated.text == text
+
+
+def test_refused_ct_id_cannot_support_either_opinion_or_hrct_sheet():
+    invalid = "This image does not appear to be a valid CT."
+    session = _StubCTSession(probe_texts=[invalid, "No honeycombing."])
+    attempts = {False: 0, True: 0}
+
+    def respond(messages, info):
+        sheet = _is_backfill_schema(info)
+        attempts[sheet] += 1
+        if attempts[sheet] == 1:
+            prompt = str(messages)
+            assert invalid not in prompt and "无有效观察" in prompt
+        refs = ["CT2" if attempts[sheet] == 1 else "CT1"]
+        payload = _reading_payload(fact_ids=refs) if sheet else _opinion_payload(
+            fact_ids=refs, include_citation=False,
+        )
+        return ModelResponse(parts=[ToolCallPart("final_result", payload)])
+
+    result = run_radiology_review(
+        "case_03", RadiologyView(base_anchors=BaseAnchors(age="67岁"), hrct_dicom_path="/fake"),
+        model=FunctionModel(respond), config=LLMParams(max_steps=5),
+        retriever=_StubRetriever(_make_retrieval_result()), ct_session=session,
+    )
+    assert attempts == {False: 2, True: 2}
+    assert not result.ct_trace[1].usable and result.ct_trace[1].text == invalid
+    assert result.opinion.objective_findings[0].supporting_fact_ids == ["CT1"]
+
+
+@pytest.mark.parametrize("status", ["confirmed", "excluded", "limited_by_exam"])
+def test_refused_probe_is_auditable_but_never_supports_a_recheck(status):
+    session = _StubCTSession(probe_texts=["This image does not appear to be a valid CT."])
+    prior = _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
+    attempts = 0
+
+    def respond(messages, info):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return ModelResponse(parts=[ToolCallPart("inspect_ct", {
+                "region": "upper lobes", "finding": "air trapping",
+            })])
+        assert "无有效观察" in str(messages)
+        response = {
+            "query_id": "check", "target_specialty": "radiology",
+            "status": status if attempts == 2 else "limited_by_exam",
+            "answer": "此次补阅未取得有效观察。",
+            "supporting_fact_ids": ["CT2"] if attempts == 2 else [],
+        }
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "responses": [response], "updated_opinion": prior,
+        })])
+
+    result = run_radiology_recheck(
+        "case_03", RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
+        prior_opinion=SpecialistOpinion.model_validate(prior), prior_ct_trace=[session.read_overview()],
+        queries=[TargetedQuery(
+            query_id="check", target_specialty="radiology", intent="verify_conflict", question="复核气体陷闭。",
+        )],
+        model=FunctionModel(respond), config=LLMParams(max_steps=5),
+        retriever=_StubRetriever(_make_retrieval_result()), ct_session=session, run_backfill=False,
+    )
+    assert attempts == 3 and len(result.ct_trace) == 1
+    assert not result.ct_trace[0].usable and result.ct_trace[0].query_id == "check"
+    assert result.result.responses[0].status == "limited_by_exam"
+    assert not result.result.responses[0].supporting_fact_ids
+
+
+@pytest.mark.parametrize("answer", ["Yes", "No."])
+def test_bare_yes_no_cannot_resolve_a_request_for_morphology(answer):
+    from agents.radiology_agent.agent import probe_question
+    from agents.radiology_agent.observations import observe
+
+    session = _StubCTSession(probe_texts=[answer])
+    question = probe_question("both lungs", "cysts", detail="wall thickness and shape")
+    record = observe(session, [], question)
+    assert not record.usable
+    assert observe(session, [record], "Are cysts visible?").usable

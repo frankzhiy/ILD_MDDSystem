@@ -30,6 +30,7 @@ from mdd_orchestrator.chair import (
     _raise_collected_retries,
     collect_board_fact_ids,
     normalize_non_radiology_query,
+    radiology_query_error,
     recheck_choices,
     recheck_materials,
     specialty_choices,
@@ -75,6 +76,8 @@ class MechanismBPlanDraft(BaseModel):
 
 class MechanismBPlan(BaseModel):
     baseline_state: DiagnosticAxisState | None
+    skip_reason: str | None = None
+    baseline_corrections: dict[str, str] = Field(default_factory=dict)
     observations: list[ObservedEvidenceItem] = Field(default_factory=list)
     alternatives: dict[str, SupportedAlternative] = Field(default_factory=dict)
     pivots: list[ContrastivePivotRecord] = Field(default_factory=list)
@@ -96,8 +99,8 @@ def _validate_candidate_query(
         errors.append(
             f"机制 B 核查目标专科 {query.target_specialty!r} 未参会（参会：{sorted(active_set)}）。"
         )
-    if query.target_specialty == "radiology" and not state.has_hrct:
-        errors.append("当前病例缺图，禁止向影像科派发机制 B 核查。")
+    if error := radiology_query_error(state, query):
+        errors.append(error)
     try:
         validate_active_specialties(
             query.source_specialties,
@@ -224,9 +227,13 @@ def plan_mechanism_b_falsification(
     max_queries: int = 2,
     on_progress: ProgressCallback | None = None,
 ) -> MechanismBPlan:
+    if max_pivots < 0 or max_queries < 0:
+        raise ValueError("机制 B 的观察和核查上限不能为负数")
     index = observation_index(state)
     if not index:
-        return MechanismBPlan(baseline_state=None)
+        return MechanismBPlan(baseline_state=None, skip_reason="无可供审查的已引用观察")
+    if not max_pivots:
+        return MechanismBPlan(baseline_state=None, observations=list(index.values()), skip_reason="观察上限为零")
     clinical_ids = collect_board_fact_ids(state) & state.source_facts.keys()
     payload = {
         "base_anchors": state.base_anchors.model_dump(exclude_none=True),
@@ -306,7 +313,9 @@ def plan_mechanism_b_falsification(
             label="chair:mechanism_b:plan",
         ).output
     if not draft.candidates:
-        return MechanismBPlan(baseline_state=None)
+        return MechanismBPlan(
+            baseline_state=None, observations=list(index.values()), skip_reason="主持人未选出需核查的关键观察",
+        )
 
     blind_index = {
         k: v.model_copy(update={"statement": clarifications[k].observed}) if k in clarifications else v
@@ -446,6 +455,7 @@ def plan_mechanism_b_falsification(
             alternatives[pivot.evidence.evidence_id] = alt
     return MechanismBPlan(
         baseline_state=baseline,
+        baseline_corrections={k: note.observed for k, note in clarifications.items()},
         observations=list(index.values()),
         alternatives=alternatives,
         pivots=pivots,
@@ -485,7 +495,9 @@ def finalize_mechanism_b_falsification(
         ):
             p.suggested_alternative = alt
     return FalsificationResult(
-        triggered=bool(dispatched)
+        skip_reason=plan.skip_reason,
+        baseline_corrections=plan.baseline_corrections,
+        triggered=bool(dispatched or withdrawn)
         or any(
             p.assessment.action in ("correct", "limit", "withdraw", "conflict")
             for p in pivots

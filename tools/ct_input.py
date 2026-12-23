@@ -891,10 +891,11 @@ class CTStudySession:
         self.series_info = research_series(selected.info)
         self._reader: CTReadSession | None = None
         self._active: str | None = None
+        self._started = False
         self._closed = False
 
     def select_primary(self, reference: str) -> None:
-        if self._closed or self._reader is not None:
+        if self._closed or self._started:
             raise RuntimeError("开始阅片后不能重新选择主序列")
         if reference not in self._stacks:
             raise ValueError("主序列不在本次目录中")
@@ -910,13 +911,12 @@ class CTStudySession:
         if key not in self._stacks:
             raise ValueError("序列不在本次目录中")
         if self._reader is None or key != self._active:
-            if self._reader is not None:
-                self._reader.close()
-                self._reader = None
+            self.release_reader()
             self._reader = CTReadSession(
                 series_stack=self._stacks[key], config=self.config, use_cache=self._use_cache,
             )
             self._active = key
+            self._started = True
         return self._reader
 
     def read_overview(self, *, prompt: str | None = None):
@@ -925,10 +925,15 @@ class CTStudySession:
     def ask(self, question: str):
         return self.reader().ask(question)
 
-    def close(self) -> None:
+    def release_reader(self) -> None:
+        """释放活动卷的模型与临时文件，仍保留本次主序列选择和调阅目录。"""
         if self._reader is not None:
             self._reader.close()
             self._reader = None
+            self._active = None
+
+    def close(self) -> None:
+        self.release_reader()
         self._closed = True
 
     def __enter__(self):

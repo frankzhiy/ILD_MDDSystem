@@ -9,6 +9,7 @@ from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from contextvars import copy_context
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 import time
 from typing import Any, TypedDict
@@ -115,15 +116,22 @@ class PairedRun(ExitStack):
         super().__init__()
         self.pair_id = pair_id
         self._inputs: tuple[Any, ...] | None = None
+        self._independent: dict[str, Any] | None = None
         self.ct_session: CTReadSession | CTStudySession | None = None
         self.branches: dict[str, tuple[_GraphState, list[LLMCallMetrics]]] = {}
 
-    def check_inputs(self, *inputs: Any) -> None:
+    def check_inputs(self, *inputs: Any, independent: dict[str, Any] | None = None) -> None:
         """同一配对只允许改变消融模式，失败后也不能换病例沿用已打开的影像。"""
         if self._inputs is None:
             self._inputs = deepcopy(inputs)
         elif inputs != self._inputs:
             raise ValueError("同一配对必须使用一致的病例、模型配置和预算")
+        # A 无需加载独立模型。在首次开启 B 或 C 时固定独立评估条件。
+        if independent is not None:
+            if self._independent is None:
+                self._independent = deepcopy(independent)
+            elif independent != self._independent:
+                raise ValueError("同一配对必须使用一致的独立评估配置")
 
     def run_id(self, mode: AblationMode) -> str:
         return uuid5(UUID(self.pair_id), mode).hex[:12]
@@ -164,6 +172,17 @@ def _collect_llm_metadata(
     return metadata
 
 
+def _trace_ct_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """只在导出时隐藏本机目录。位置摘要用于比较配置，不校验权重内容。"""
+    result = dict(settings)
+    for name in ("weights_path", "totalseg_python"):
+        if name in result:
+            location = result.pop(name)
+            result[f"{name}_id"] = sha256(location.encode()).hexdigest() if location else None
+    result["cache_enabled"] = result.pop("cache_dir", None) is not None
+    return result
+
+
 def _collect_tool_metadata(
     *,
     active_retriever: GuidelineRetriever,
@@ -190,7 +209,8 @@ def _collect_tool_metadata(
             metadata["ct_reader"] = load_ct_reader_config().safe_metadata()
 
         active_quant_cfg = ct_quant_config if ct_quant_config is not None else load_ct_quant_config()
-        metadata["ct_quant"] = active_quant_cfg.safe_metadata()
+        metadata["ct_reader"] = _trace_ct_settings(metadata["ct_reader"])
+        metadata["ct_quant"] = _trace_ct_settings(active_quant_cfg.safe_metadata())
     return metadata
 
 
@@ -379,6 +399,7 @@ def run_mdd_workflow(
         paired.check_inputs(
             case_input, case_views, max_rounds, max_ct_probes, ct_config, ct_quant_config,
             ct_quant_record, id(ct_session), {r: llm_metadata[r] for r in _ALL_ROLES},
+            independent=llm_metadata.get("independent"),
         )
 
     run_start = time.perf_counter()
@@ -901,6 +922,7 @@ def run_mdd_workflow(
                 falsification_result = finalize_mechanism_b_falsification(
                     b_plan, responses=b_responses, dispatched=b_dispatched,
                 )
+                falsification_result.pre_review_opinions = deepcopy(shared.latest_opinions)
                 signed = revise_affected_summaries(
                     latest_opinions, falsification_result,
                     models=models_map, configs=configs_map, on_progress=on_progress,
@@ -948,7 +970,7 @@ def run_mdd_workflow(
 
         def _reusable_assessment(shared: SharedMDDState) -> DiagnosticAxisState | None:
             previous = shared.falsification_result
-            if previous and previous.observations == list(observation_index(shared).values()):
+            if previous and previous.matches_baseline(list(observation_index(shared).values())):
                 return previous.baseline_state
             return None
 
@@ -985,7 +1007,9 @@ def run_mdd_workflow(
             # 同步阅片后，独立评估与主持人合并仍可并行。
             with ThreadPoolExecutor(max_workers=2) as pool:
                 blind = None
-                if use_c and _reusable_assessment(shared) is None:
+                # 配对时合并节点仍属共享分支。C 的评估在分支之后执行，
+                # 否则先运行 A+C 会把独立判断及其用量带进 A。
+                if use_c and paired is None and _reusable_assessment(shared) is None:
                     blind = pool.submit(
                         copy_context().run, run_boundary_probe,
                         build_anchor_free_evidence_snapshot(shared, observation_index(shared)),
@@ -1095,6 +1119,10 @@ def run_mdd_workflow(
             narrative_md = generate_narrative_report(
                 decision_core,
                 latest_opinions=shared.latest_opinions,
+                base_anchors=shared.base_anchors,
+                clinical_facts=(
+                    *views.pulmonology_view.clinical_facts, *views.rheumatology_view.clinical_facts,
+                ),
                 source_facts=shared.source_facts,
                 model=models_map.get("reporter"),
                 config=configs_map.get("reporter"),

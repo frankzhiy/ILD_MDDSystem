@@ -26,7 +26,13 @@ from schemas.radiology_reading import (
 from schemas.mdd_state import QueryResponse, TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_input import DicomSeriesInfo
-from tools.ct_metadata import VIEW_LABELS, ct_view_status, format_observations, format_scan_metadata_for_agent
+from tools.ct_metadata import (
+    VIEW_LABELS,
+    ct_view_status,
+    format_observations,
+    format_scan_metadata_for_agent,
+    is_usable_observation,
+)
 from tools.ct_quant.schema import (
     CTQuantRecord,
     format_quant_for_prompt,
@@ -399,7 +405,7 @@ def finalize_reading_record(
     if trapping.expiratory_confirmed == "yes":
         _, exp_refs = ct_view_status(series, "呼气相", ct_trace)
         if scan_info.expiratory_phase != "reviewed" or not any(
-            getattr(r, "series_ref", None) in exp_refs and getattr(r, "usable", True)
+            getattr(r, "series_ref", None) in exp_refs and is_usable_observation(r)
             and r.obs_id in trapping.supporting_fact_ids for r in ct_trace
         ):
             # 保留原征象判断，撤去没有对应影像依据的时相确认。
@@ -437,7 +443,7 @@ def backfill_hrct_reading(
     on_progress: ProgressCallback | None = None,
 ) -> HRCTReadingRecord:
     """独立后置表单回填：仅将实际观察、定量测量、复核答复与影像结论客观映射到医生审阅表单。"""
-    valid_ids = {rec.obs_id for rec in ct_trace if getattr(rec, "usable", True)}
+    valid_ids = {rec.obs_id for rec in ct_trace if is_usable_observation(rec)}
     if quant_record is not None:
         valid_ids.add(quant_record.obs_id)
 

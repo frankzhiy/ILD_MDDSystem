@@ -10,7 +10,6 @@ import pytest
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
-    TextPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -21,7 +20,7 @@ from intake.project import build_case_views
 from intake.run import case_from_payload
 from llm.checkpoint import checkpoint_calls
 from mdd_orchestrator.workflow import run_mdd_workflow
-from schemas.case_views import CaseInput, CaseViews
+from schemas.case_views import CaseViews
 from schemas.mdd_state import AblationMode
 from tests.factories import make_case_input, make_ild_record_json
 from tools.ct_quant import (
@@ -841,6 +840,7 @@ def _ablation_models():
                                         "item": "抗Scl-70抗体",
                                         "bucket": "diagnostic",
                                         "source_items": ["m1"],
+                                        "delay_consequence": "常规病因复核，可等候报告。", "urgent": False,
                                         "rationale": "核心鉴别",
                                         "finding": "抗Scl-70抗体", "result": "阳性", "feasibility": "可行",
                                     }
@@ -1020,6 +1020,9 @@ def test_workflow_supports_all_four_ablation_modes_decoupled(mode: AblationMode,
         assert any(o.evidence_id == "S1" for o in trace.gating_audit.observations)
     if expect_b:
         assert trace.falsification_result.pivots[0].review == "confirmed"
+        before = trace.falsification_result.pre_review_opinions
+        assert before["pulmonology"].clinical_summary == "pulmonology 初评结论"
+        assert trace.latest_opinions["pulmonology"].clinical_summary == "病程已经核实。"
 
 
 def test_workflow_propagates_tool_errors_without_swallowing() -> None:
@@ -1122,8 +1125,11 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
     assert trace.ct_quant is quant
     assert set(trace.tool_metadata.keys()) == {"ragflow", "ct_reader", "ct_quant"}
     assert "dataset_id" in trace.tool_metadata["ragflow"]
-    assert "weights_path" in trace.tool_metadata["ct_reader"]
-    assert "totalseg_python" in trace.tool_metadata["ct_quant"]
+    for role, key in (("ct_reader", "weights_path"), ("ct_quant", "totalseg_python")):
+        settings = trace.tool_metadata[role]
+        assert key not in settings and "cache_dir" not in settings
+        assert len(settings[f"{key}_id"]) == 64
+        assert settings["cache_enabled"] is True
     assert trace.radiology_reading_latest is not None
     assert trace.radiology_reading_latest.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
     assert "31.8 mm" in (trace.radiology_reading_latest.other_findings.pulmonary_artery.mpa_measured_note or "")
@@ -1417,6 +1423,7 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
                         bucket=bucket,
                         gap_id="temp",
                         rationale="鉴别病因。",
+                        delay_consequence="可在复评时核实。", urgent=False,
                         feasibility="核对原始资料。",
                         finding="暴露",
                         result="存在",
@@ -1777,3 +1784,92 @@ def test_paired_workflow_rejects_changed_inputs_or_budget():
         for change in ({"case_views": _make_views()}, {"max_rounds": 2}, {"max_ct_probes": 2}):
             with pytest.raises(ValueError, match="同一配对"):
                 run_mdd_workflow(**{**kwargs, **change}, ablation_mode="A+B")
+
+
+@pytest.mark.parametrize("with_b", [False, True])
+def test_paired_c_first_keeps_c_state_and_cost_out_of_other_arms(with_b):
+    from uuid import uuid4
+    from mdd_orchestrator.workflow import PairedRun
+
+    base = "A+B" if with_b else "A"
+    with PairedRun(uuid4().hex) as paired:
+        opts = dict(
+            paired=paired, case_views=_make_views(has_hrct=False), max_rounds=1, save_outputs=False,
+            retriever=_StubRetriever(), role_configs=_role_configs(), role_models=_ablation_models(),
+        )
+        with_c, _ = run_mdd_workflow(**opts, ablation_mode=base + "+C")
+        assert with_c.gating_audit
+        for branch, _ in paired.branches.values():
+            assert branch.get("independent_assessment") is None
+            assert branch["shared_state"].gating_audit is None
+        other, _ = run_mdd_workflow(**opts, ablation_mode=base)
+        assert other.gating_audit is None and other.merged_evidence == with_c.merged_evidence
+        assert (other.falsification_result is not None) == with_b
+        assert all("mechanism_c" not in call.label for call in other.metrics.llm_calls)
+        if not with_b:
+            assert not any(c.label.startswith("independent:") for c in other.metrics.llm_calls)
+        altered = {**opts["role_configs"], "independent": LLMParams(model="different")}
+        with pytest.raises(ValueError, match="独立评估配置"):
+            run_mdd_workflow(**{**opts, "role_configs": altered}, ablation_mode="A+B+C")
+
+
+@pytest.mark.parametrize("order", [
+    ("A", "A+B", "A+C", "A+B+C"),
+    ("A+B+C", "A+C", "A+B", "A"),
+])
+def test_paired_all_arms_share_only_equivalent_work_and_restore_without_resampling(tmp_path, order):
+    from uuid import uuid4
+    from mdd_orchestrator.workflow import PairedRun
+    from mdd_orchestrator.reporter import read_published_trace
+
+    pair_id = uuid4().hex
+    journal = tmp_path / "calls"
+    inputs = dict(
+        case_views=_make_views(has_hrct=False), max_rounds=1,
+        retriever=_StubRetriever(), role_configs=_role_configs(), role_models=_ablation_models(),
+    )
+    traces = {}
+    for restore in (False, True):
+        with PairedRun(pair_id) as paired:
+            for mode in order:
+                with checkpoint_calls(journal, mode=mode, private_labels=frozenset({"chair:evidence_gating", "reporter"})):
+                    trace, folder = run_mdd_workflow(
+                        **inputs, paired=paired, ablation_mode=mode,
+                        output_dir=tmp_path / "results", save_outputs=not restore,
+                    )
+                if restore:
+                    assert trace.metrics.new_llm_requests == 0
+                    assert trace.decision.model_dump(exclude={"metrics"}) == traces[mode].decision.model_dump(exclude={"metrics"})
+                    continue
+                assert read_published_trace(folder, trace.case_id, mode) == trace
+                assert trace.run_id == paired.run_id(mode)
+                calls = trace.metrics.llm_calls
+                private = [c for c in calls if c.label in ("chair:evidence_gating", "reporter")]
+                assert len(private) == 2 and all(not c.shared_from for c in private)
+                assert ("B" in mode) == bool(trace.falsification_result)
+                assert ("C" in mode) == bool(trace.gating_audit)
+                assert all("mechanism_b" not in c.label or "B" in mode for c in calls)
+                assert all("mechanism_c" not in c.label or "C" in mode for c in calls)
+                if mode == "A":
+                    assert not any(c.label.startswith("independent:") for c in calls)
+                traces[mode] = trace
+    assert len({t.run_id for t in traces.values()}) == 4
+    for t in traces.values():
+        assert t.initial_opinions == traces["A"].initial_opinions
+        assert [r for r in t.arbitration_rounds if r.round_source == "chair"] == traces["A"].arbitration_rounds
+    for base in ("A", "A+B"):
+        assert traces[base].merged_evidence == traces[base + "+C"].merged_evidence
+        assert traces[base].falsification_result == traces[base + "+C"].falsification_result
+    assert traces["A+B"].falsification_result.pre_review_opinions == traces["A"].latest_opinions
+
+def test_ct_trace_export_removes_local_paths_without_changing_runtime_config():
+    from mdd_orchestrator.workflow import _trace_ct_settings
+
+    local = {"cache_dir": None, "weights_path": "/private/demo/model", "precision": "standard"}
+    public = _trace_ct_settings(local)
+    assert "private" not in str(public)
+    assert public["cache_enabled"] is False
+    assert public["precision"] == local["precision"]
+    assert local["weights_path"] == "/private/demo/model"
+    assert public == _trace_ct_settings(local)
+    assert public["weights_path_id"] != _trace_ct_settings({**local, "weights_path": "/other"})["weights_path_id"]

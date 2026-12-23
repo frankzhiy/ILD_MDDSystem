@@ -341,7 +341,17 @@ def test_verified_imaging_detail_replaces_the_old_observation_only_after_review(
     assert observation_index(state)[key].statement == "双肺可见"
     assert observation_index(state)[key].supporting_fact_ids == ["CT2"]
     assert "特定区域" in state.falsification_result.pivots[0].evidence.statement
+    result = state.falsification_result
+    assert result.baseline_corrections == {key: "双肺可见"}
+    assert result.matches_baseline(list(observation_index(state).values()))
+    assert not result.matches_baseline(result.observations)
+    # 复核后正文与编号可能不变，但新的回填纠正了所见范围。
+    state.verified_imaging = {(original.statement, ("CT2",)): "补阅后仅一侧可确认"}
+    revised = observation_index(state)
+    assert revised[key].statement == "补阅后仅一侧可确认"
+    assert not result.matches_baseline(list(revised.values()))
     original.finding = "补阅后的新记录"
+    assert not result.matches_baseline(list(observation_index(state).values()))
     assert "补阅后的新记录" in observation_index(state)[key].statement
 
 
@@ -425,3 +435,23 @@ def test_two_claims_share_one_actual_reply_at_the_query_limit():
     assert len(result.pivots) == 2
     assert all(p.query_id == query.query_id and p.review == "not_recorded" and not p.withdrawn
                for p in result.pivots)
+
+
+def test_no_selection_preserves_inventory_and_distinguishes_budget_and_no_observations():
+    state = SharedMDDState(case_id="03")
+    empty = plan_mechanism_b_falsification(state, reading=None)
+    assert empty.skip_reason and empty.observations == []
+    state.source_facts = {"X": "已回报"}
+    state.latest_opinions = {"pulmonology": SpecialistOpinion(
+        case_id="03", specialty="pulmonology", clinical_summary="有所见",
+        objective_findings=[ObjectiveFinding(dimension="化验", finding="已回报", supporting_fact_ids=["X"])],
+    )}
+    zero = plan_mechanism_b_falsification(state, reading=None, max_pivots=0)
+    assert zero.skip_reason and not zero.probes_used
+    def respond(messages, info):
+        return ModelResponse(parts=[ToolCallPart("final_result", {"candidates": []})])
+    plan = plan_mechanism_b_falsification(state, reading=None, model=FunctionModel(respond))
+    result = finalize_mechanism_b_falsification(plan, dispatched=[], responses=[])
+    assert len({zero.skip_reason, empty.skip_reason, result.skip_reason}) == 3
+    assert result.skip_reason and not result.triggered and result.baseline_state is None
+    assert result.observations == zero.observations == list(observation_index(state).values())

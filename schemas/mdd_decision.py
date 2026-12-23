@@ -118,6 +118,8 @@ class MDDTrace(BaseModel):
     tool_metadata: dict[str, dict[str, Any]] = Field(default_factory=dict)
     ct_series: DicomSeriesInfo | CTSeriesInfo | None = None
     ct_quant: CTQuantRecord | None = None
+    # 仅记录已内嵌的图像及其校验值，不存储质控图路径或额外图像副本。
+    qc_uri_sha256: dict[str, str] = Field(default_factory=dict)
     case_views: CaseViews
     initial_opinions: dict[Specialty, SpecialistOpinion]
     latest_opinions: dict[Specialty, SpecialistOpinion]
