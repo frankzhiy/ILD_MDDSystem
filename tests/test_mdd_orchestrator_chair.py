@@ -1369,19 +1369,13 @@ def test_recheck_materials_describe_only_accessible_records():
     assert "未记录不能推断未查" in materials["pulmonology"] == materials["rheumatology"]
 
 
-def test_missing_quant_blocks_only_measurement_queries_in_both_paths():
-    from pydantic_ai import ModelRetry
-    from mdd_orchestrator.mechanism_b import _validate_candidate_query
+def test_missing_quant_blocks_only_measurement_queries():
     from schemas.mdd_state import TargetedQuery
 
     state = _sample_state(has_hrct=True, with_fact_ids=True)
     missing = TargetedQuery(query_id="q", target_specialty="radiology",
                             question="复核实测数值", quantitative_only=True)
     allowed = missing.model_copy(update={"question": "核实受累分布", "quantitative_only": False})
-    args = dict(state=state, active_set=set(state.active_specialties), clinical_ids=set())
-    with pytest.raises(ModelRetry, match="定量记录"):
-        _validate_candidate_query(missing, **args)
-    assert _validate_candidate_query(allowed, **args).question == allowed.question
     attempts = []
 
     def respond(messages, info):
@@ -1499,7 +1493,7 @@ def test_pending_workup_is_tracked_once_by_baseline():
 
 @pytest.mark.parametrize("constraint", ["safety", "age", "population"])
 def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
-    from mdd_orchestrator.chair import GatingConstraints, synthesize_gating_decision
+    from mdd_orchestrator.chair import run_baseline_gating
     from schemas.mdd_state import DiagnosticConclusion
     state = _sample_state(with_fact_ids=True)
     state.base_anchors.age = {"safety": "65岁", "age": None, "population": "8岁"}[constraint]
@@ -1510,8 +1504,7 @@ def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
     ))
     tx = _make_retrieval_result("tx")
     tx.chunks[0].meta = tx.chunks[0].meta.model_copy(update={"clinical_stages": ("治疗与干预",), "population": "成人"})
-    constraints = GatingConstraints(locked_stage=3, locking_rationale="依据充分",
-                                    safety_handoff_gaps=["安全前提"] if constraint == "safety" else [])
+    state.merged_evidence.safety_holds = ["安全前提"] if constraint == "safety" else []
     calls = []
 
     def respond(messages, info):
@@ -1523,17 +1516,20 @@ def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
         if len(calls) == 1:
             treatment["medications"] = [dict(
                 drug="模拟药", scope="individualized", dose="模拟剂量", route="模拟途径", frequency="模拟频次",
-                duration="复评", adjustment="暂缓", rationale="模拟理由", chunk_id="tx",
+                duration="复评", adjustment="暂缓", rationale="模拟理由", chunk_id="tx", missing_inputs=[],
                 safety_assessment="自称已核查", supporting_fact_ids=["P1"],
             )]
         else:
             treatment["medications"] = []
             treatment["withholding_reason"] = "安全依据不足，复核后再评估。"
-        return ModelResponse(parts=[ToolCallPart("final_result", {"treatment_guidance": treatment})])
+        return ModelResponse(parts=[ToolCallPart("final_result", {
+            "treatment_guidance": treatment, "final_stage": 3, "stage_rationale": "模拟依据",
+            "conclusions": [state.merged_evidence.working_diagnosis.model_dump()],
+        })])
 
-    result = synthesize_gating_decision(
+    result = run_baseline_gating(
         state, model=FunctionModel(respond), config=LLMParams(max_steps=4),
-        prior_retrieval_traces=[tx], retriever=_StubRetriever(tx), gating_constraints=constraints,
+        prior_retrieval_traces=[tx], retriever=_StubRetriever(tx),
     )
     assert len(calls) == 2
     assert result.decision.final_stage == 3 and not result.decision.treatment_guidance.medications

@@ -1,594 +1,336 @@
-"""团队证伪：按来源移除观察，优先复核有影响、有疑点且可核实的事实。"""
+"""B 在两次综合时按事实组织署名主张，核对主持人选择的来源。"""
 
-from __future__ import annotations
-
-from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from collections import defaultdict
 import json
 from pathlib import Path
+import re
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+
 from pydantic_ai import Agent, ModelRetry, UsageLimits
-from pydantic_ai.models import Model
 
-from agents.specialist_runtime import managed_specialist_model, reference_choices, validate_fact_ids
-from configs.llm_config import LLMConfig, LLMParams
-from llm.client import ProgressCallback, run_agent_sync
-from mdd_orchestrator.boundary_probe import (
-    BASELINE_LABEL,
-    PRIMARY_AXES,
-    build_anchor_free_evidence_snapshot,
-    observation_index,
-    run_boundary_probes_batch,
-    normalize_etiology_label,
-    compare_states,
-    without_observations,
-)
-from mdd_orchestrator.chair import (
-    DEBIAS_QUERY_RE,
-    _raise_collected_retries,
-    collect_board_fact_ids,
-    normalize_non_radiology_query,
-    radiology_query_error,
-    recheck_choices,
-    recheck_materials,
-    specialty_choices,
-    validate_active_specialties,
+from agents.specialist_runtime import managed_specialist_model, reference_choices
+from llm.client import run_agent_sync
+
+from mdd_orchestrator.discussion import replies
+from schemas.deliberation import (
+    Attribution, EvidenceMap, EvidenceSelection, LocatedClaim, ScopeSelection, SignedClaims, StatedPosition, Statement,
 )
 from schemas.mdd_state import (
-    ConflictRecord,
-    ContrastivePivotRecord,
-    DiagnosticAxisState,
-    EvidenceReview,
-    FalsificationResult,
-    ObservedEvidenceItem,
-    QueryResponse,
+    ClinicalConclusion,
+    ClinicalJudgment,
+    ConclusionPriority,
+    DiagnosticConclusion,
+    EstablishedPhenotype,
     SharedMDDState,
-    SupportedAlternative,
-    TargetedQuery,
 )
-from schemas.radiology_reading import HRCTReadingRecord
-from schemas.specialist_opinion import SpecialistOpinion, Specialty
-
-_PROMPT_PATH = Path(__file__).parent / "prompts/mechanism_b_plan.md"
 
 
-class CandidatePivotDraft(BaseModel):
-    evidence_id: str = Field(description="只选一条既有观察编号。")
-    same_observation_ids: list[str] = Field(
-        default_factory=list, description="同一观察的其它转述编号，独立证据不得列入。"
-    )
-    claim: str = Field(description="提取被临床结论采用的具体说法，保留影响判断的性质、部位、时间和确定程度。")
+def build_evidence_map(state: SharedMDDState) -> EvidenceMap:
+    statements = {}
+    by_fact = defaultdict(list)
+    by_answer = defaultdict(list)
 
+    def add(key: str, item: Statement) -> None:
+        statements[key] = item
+        for fid in dict.fromkeys(item.facts + item.opposing):
+            if fid not in state.pending_facts:
+                by_fact[fid].append(key)
+        if item.origin:
+            by_answer[item.origin].append(key)
 
-class ReliabilityReview(BaseModel):
-    assessments: list[EvidenceReview] = Field(
-        description="对各项关键观察及其推断分别给出核实结论。"
-    )
-
-
-class MechanismBPlanDraft(BaseModel):
-    candidates: list[CandidatePivotDraft] = Field(
-        description="按临床重要性排序，不必用满名额。"
-    )
-
-
-class MechanismBPlan(BaseModel):
-    baseline_state: DiagnosticAxisState | None
-    skip_reason: str | None = None
-    baseline_corrections: dict[str, str] = Field(default_factory=dict)
-    observations: list[ObservedEvidenceItem] = Field(default_factory=list)
-    alternatives: dict[str, SupportedAlternative] = Field(default_factory=dict)
-    pivots: list[ContrastivePivotRecord] = Field(default_factory=list)
-    dispatched_queries: list[TargetedQuery] = Field(default_factory=list)
-    probes_used: int = 0
-
-
-def _validate_candidate_query(
-    query: TargetedQuery,
-    *,
-    state: SharedMDDState,
-    active_set: set[str],
-    clinical_ids: set[str],
-) -> TargetedQuery:
-    errors: list[str] = []
-    if query.additional_questions or query.reassess_by:
-        errors.append("一项观察只核查一个具体目标，专科意见由核实后的修订环节处理。")
-    if query.target_specialty not in active_set:
-        errors.append(
-            f"机制 B 核查目标专科 {query.target_specialty!r} 未参会（参会：{sorted(active_set)}）。"
-        )
-    if error := radiology_query_error(state, query):
-        errors.append(error)
-    try:
-        validate_active_specialties(
-            query.source_specialties,
-            active_set,
-            field_label=f"机制 B 核查 {query.query_id} 的 source_specialties ",
-        )
-    except ModelRetry as exc:
-        errors.append(exc.message)
-    if query.target_specialty == "radiology":
-        try:
-            validate_fact_ids(
-                query.context_fact_ids,
-                clinical_ids,
-                context_label="已引用的临床及病理事实",
-            )
-        except ModelRetry as exc:
-            errors.append(exc.message)
-        for text in (query.question, query.clinical_hypothesis or ""):
-            if DEBIAS_QUERY_RE.search(text):
-                errors.append(
-                    "机制 B 影像核查问题须保持中立，去除他科判断、置信度或要求改判的措辞。"
-                )
-                break
-        if query.clinical_hypothesis and not query.context_fact_ids:
-            errors.append("请为影像复核的鉴别假设提供直接相关的临床事实编号。")
-        _raise_collected_retries(errors)
-        return query.model_copy(
-            update={"intent": "verify_conflict", "objective_context": ""}
-        )
-    _raise_collected_retries(errors)
-    return normalize_non_radiology_query(query).model_copy(
-        update={"intent": "verify_conflict"}
-    )
-
-
-def _independent_basis(
-    pivot: ContrastivePivotRecord,
-    evidence_ids: list[str],
-    index: dict[str, ObservedEvidenceItem],
-) -> bool:
-    removed = {
-        fid for eid in pivot.removed_ids for fid in index[eid].supporting_fact_ids
-    }
-    return any(
-        removed.isdisjoint(index[eid].supporting_fact_ids) for eid in evidence_ids
-    )
-
-
-def _review_claims(
-    payload: dict,
-    *,
-    state: SharedMDDState,
-    pivots: list[ContrastivePivotRecord],
-    index: dict[str, ObservedEvidenceItem],
-    clinical_ids: set[str],
-    model,
-    config,
-    on_progress,
-) -> dict[str, EvidenceReview]:
-    """集中核实原始观察与临床解释，不向复核者透露扰动后的诊断。"""
-    with managed_specialist_model("independent", model, config) as (resolved, params):
-        agent = Agent(
-            model=resolved,
-            output_type=ReliabilityReview,
-            capabilities=[
-                reference_choices("evidence_id", choices=[p.evidence.evidence_id for p in pivots]),
-                reference_choices("basis_ids", "evidence_ids", choices=index),
-                reference_choices("context_fact_ids", choices=clinical_ids),
-                reference_choices("affected_summaries", choices=state.active_specialties),
-                recheck_choices(state),
-                specialty_choices(state),
-            ],
-            system_prompt=_PROMPT_PATH.with_name("mechanism_b_review.md").read_text(),
-            retries=params.max_retries,
-        )
-
-        @agent.output_validator
-        def _bind_reviews(review: ReliabilityReview) -> ReliabilityReview:
-            selected = {p.evidence.evidence_id for p in pivots}
-            if {a.evidence_id for a in review.assessments} != selected or len(
-                review.assessments
-            ) != len(selected):
-                raise ModelRetry("请逐项覆盖所给关键观察，每项只核实一次。")
-            for a in review.assessments:
-                refs = a.basis_ids + (
-                    a.alternative.evidence_ids if a.alternative else []
-                )
-                validate_fact_ids(refs, set(index), context_label="客观观察")
-                if set(a.affected_answer_ids) - {r["query_id"] for r in payload["previous_answers"]}:
-                    raise ModelRetry("仅可纠正当前已提供的答复。")
-                if {(d.specialty, d.diagnosis) for d in a.affected_diagnoses} - {
-                    (spec, d.diagnosis) for spec, op in state.latest_opinions.items() for d in op.differential_diagnoses
-                }:
-                    raise ModelRetry("受影响的候选必须使用专科给出的原诊断名称。")
-                if a.query:
-                    a.query = _validate_candidate_query(
-                        a.query,
-                        state=state,
-                        active_set=set(state.active_specialties),
-                        clinical_ids=clinical_ids,
-                    )
-            return review
-
-        review = run_agent_sync(
-            agent,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=max(2, params.max_retries + 2)),
-            on_progress=on_progress,
-            label="independent:mechanism_b:review",
-        ).output
-    return {a.evidence_id: a for a in review.assessments}
-
-
-def plan_mechanism_b_falsification(
-    state: SharedMDDState,
-    *,
-    reading: HRCTReadingRecord | None,
-    model: Model | None = None,
-    config: LLMConfig | LLMParams | None = None,
-    independent_model: Model | None = None,
-    independent_config: LLMConfig | LLMParams | None = None,
-    max_pivots: int = 5,
-    max_queries: int = 2,
-    on_progress: ProgressCallback | None = None,
-) -> MechanismBPlan:
-    if max_pivots < 0 or max_queries < 0:
-        raise ValueError("机制 B 的观察和核查上限不能为负数")
-    index = observation_index(state)
-    if not index:
-        return MechanismBPlan(baseline_state=None, skip_reason="无可供审查的已引用观察")
-    if not max_pivots:
-        return MechanismBPlan(baseline_state=None, observations=list(index.values()), skip_reason="观察上限为零")
-    clinical_ids = collect_board_fact_ids(state) & state.source_facts.keys()
-    payload = {
-        "base_anchors": state.base_anchors.model_dump(exclude_none=True),
-        "observations": [item.model_dump(exclude={"supporting_fact_ids"}) for item in index.values()],
-        "opinions": {
-            spec: {
-                "clinical_summary": op.clinical_summary,
-                "differential_diagnoses": [
-                    d.model_dump(include={"diagnosis", "support_strength", "rationale", "against_or_limiting_points"})
-                    for d in op.differential_diagnoses
-                ],
-            }
-            for spec, op in state.latest_opinions.items()
-        },
-        "active_specialties": state.active_specialties,
-        "max_pivots": max_pivots,
-        "has_hrct": state.has_hrct,
-        "recheck_materials": recheck_materials(state),
-        "board_clinical_fact_ids": sorted(clinical_ids),
-        "previous_answers": [
-            {"question": q.question, **r.model_dump(exclude={"supporting_fact_ids"}, exclude_defaults=True)}
-            for rnd in state.arbitration_rounds for q in rnd.dispatched_queries
-            for r in rnd.responses if r.query_id == q.query_id
-        ],
-    }
-    clarifications = {}
-    if reading is not None:
-        if reading.clarifications:
-            by_number = {
-                str(i): (f.statement, tuple(sorted(set(f.supporting_fact_ids))))
-                for i, f in enumerate(state.latest_opinions["radiology"].objective_findings, 1)
-            }
-            by_source = {by_number[n.finding_number]: n for n in reading.clarifications}
-            clarifications = {
-                key: by_source[origin]
-                for key, obs in index.items()
-                if "radiology" in obs.sources and (origin := (obs.statement, tuple(obs.supporting_fact_ids))) in by_source
-            }
-        if clarifications:
-            payload["影像科逐项核对所见"] = {
-                key: {"实见": note.observed, "未获证实的细节": note.unspecified}
-                for key, note in clarifications.items()
-            }
-        payload["阅片中尚未明确的征象属性"] = reading.unreported_attributes
-        payload["hrct_reading_record"] = reading.pattern_synthesis.model_dump(exclude={"supporting_fact_ids"}, exclude_defaults=True)
-    with managed_specialist_model("chair", model, config) as (resolved, params):
-        agent = Agent(
-            model=resolved,
-            output_type=MechanismBPlanDraft,
-            capabilities=[reference_choices("evidence_id", "same_observation_ids", choices=index)],
-            system_prompt=_PROMPT_PATH.read_text(),
-            retries=params.max_retries,
-        )
-
-        @agent.output_validator
-        def _bind(draft: MechanismBPlanDraft) -> MechanismBPlanDraft:
-            seen: set[str] = set()
-            chosen = []
-            for item in draft.candidates:
-                ids = {item.evidence_id, *item.same_observation_ids}
-                validate_fact_ids(ids, set(index), context_label="客观发现")
-                if seen.intersection(ids):
-                    continue
-                seen.update(ids)
-                item.same_observation_ids = sorted(ids - {item.evidence_id})
-                chosen.append(item)
-                if len(chosen) >= max_pivots:
-                    break
-            return MechanismBPlanDraft(candidates=chosen)
-
-        draft = run_agent_sync(
-            agent,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=max(2, params.max_retries + 2)),
-            on_progress=on_progress,
-            label="chair:mechanism_b:plan",
-        ).output
-    if not draft.candidates:
-        return MechanismBPlan(
-            baseline_state=None, observations=list(index.values()), skip_reason="主持人未选出需核查的关键观察",
-        )
-
-    blind_index = {
-        k: v.model_copy(update={"statement": clarifications[k].observed}) if k in clarifications else v
-        for k, v in index.items()
-    }
-    snapshot = build_anchor_free_evidence_snapshot(state, blind_index)
-    probes = [(snapshot, BASELINE_LABEL)]
-    for item in draft.candidates:
-        masked = without_observations(
-            snapshot, {item.evidence_id, *item.same_observation_ids}
-        )
-        probes.append((masked, f"independent:mechanism_b:probe_{item.evidence_id}"))
-    baseline, *others = run_boundary_probes_batch(
-        probes,
-        model=independent_model,
-        config=independent_config,
-        on_progress=on_progress,
-    )
-    pivots = []
-    eligible = []
-    comparisons = compare_states(
-        baseline, others, check_pattern=state.has_hrct,
-        model=independent_model, config=independent_config, on_progress=on_progress,
-    )
-    for item, after, axes in zip(draft.candidates, others, comparisons, strict=True):
-        pivot = ContrastivePivotRecord(
-            evidence=index[item.evidence_id],
-            removed_ids=[item.evidence_id, *item.same_observation_ids],
-            flipped_axes=axes,
-            perturbed_state=after,
-            claim=item.claim,
-            concerns=[],
-            alternative_changed=normalize_etiology_label(baseline.leading_alternative)
-            != normalize_etiology_label(after.leading_alternative),
-        )
-        pivots.append(pivot)
-    # 只给出依赖关系，避免用移除后的临时病因引导实证审查。
-    payload.pop("hrct_reading_record", None)
-    payload["claims"] = [
-        {
-            **c.model_dump(),
-            "sensitive_axes": p.flipped_axes,
-            "alternative_changed": p.alternative_changed,
-        }
-        for c, p in zip(draft.candidates, pivots, strict=True)
-    ]
-    by_id = _review_claims(
-        payload,
-        state=state,
-        pivots=pivots,
-        index=index,
-        clinical_ids=clinical_ids,
-        model=independent_model,
-        config=independent_config,
-        on_progress=on_progress,
-    )
-    for pivot in pivots:
-        a = by_id[pivot.evidence.evidence_id]
-        if a.action in ("withdraw", "conflict") and not _independent_basis(
-            pivot, a.basis_ids, index
-        ):
-            # 同源记录足以纠正误引，不能自证这项观察已被推翻。
-            a = a.model_copy(update={"action": "uncertain"})
-        pivot.assessment = a
-        # 临床判断可以保留，但实际观察的范围始终以影像科核对结果为准。
-        if note := clarifications.get(pivot.evidence.evidence_id):
-            pivot.verified_observation = note.observed
-        if a.action != "retain":
-            pivot.concerns.append(a.finding)
-        if not a.query:
-            pivot.dispatch_reason = "未提出新增核查"
-        elif not (pivot.flipped or a.affects_primary):
-            pivot.dispatch_reason = "不影响主要判断"
-        elif reply := next((
-            r for rnd in reversed(state.arbitration_rounds) for q in rnd.dispatched_queries
-            for r in rnd.responses if r.query_id == q.query_id and r.target_specialty == q.target_specialty
-            and a.query.can_reuse(q, r)
-        ), None):
-            pivot.dispatch_reason = f"相同材料已有答复 {reply.query_id}"
-            pivot.review = reply.status
-            if reply.status == "excluded":
-                pivot.exclusion_ids = reply.supporting_fact_ids
-        else:
-            eligible.append((pivot, a.query))
-
-    # 优先覆盖不同的诊断问题。同等影响时沿用主持人的排序。
-    covered: set[str] = set()
-    queries = []
-    while eligible and len(queries) < max_queries:
-        best = max(
-            range(len(eligible)),
-            key=lambda i: (
-                bool(PRIMARY_AXES.intersection(eligible[i][0].flipped_axes) - covered),
-                len(set(eligible[i][0].flipped_axes) - covered),
-                len(eligible[i][0].flipped_axes),
-                eligible[i][0].alternative_changed,
-            ),
-        )
-        pivot, query = eligible.pop(best)
-        pivot.dispatch_reason = "可核查且影响主要判断"
-        covered.update(pivot.flipped_axes)
-        pivot.query_id = f"B-{pivot.evidence.evidence_id}"
-        queries.append(query.model_copy(update={"query_id": pivot.query_id}))
-        # 同批重复的核查共享一次真实答复，即使刚好用完名额也不能丢失关联。
-        others = []
-        for related, candidate in eligible:
-            if candidate.identity() == query.identity():
-                related.query_id = pivot.query_id
-                related.dispatch_reason = "同批相同问题已派发"
-                covered.update(related.flipped_axes)
-            else:
-                others.append((related, candidate))
-        eligible = others
-    for pivot, _ in eligible:
-        pivot.dispatch_reason = "本次核查预算已用尽"
-    # 仅允许引用扰动前确有专科支持的替代判断。按原始事实排除同源转述。
-    alternatives = {}
-    for pivot in pivots:
-        a = pivot.assessment
-        alt = a.alternative
-        if not alt or not a.affects_primary:
-            continue
-        removed = {
-            fid for eid in pivot.removed_ids for fid in index[eid].supporting_fact_ids
-        }
-        support = {
-            fid for eid in alt.evidence_ids for fid in index[eid].supporting_fact_ids
-        }
-        if removed.isdisjoint(support) and any(
-            c.diagnosis == alt.diagnosis
-            and c.support_strength != "weak"
-            and support <= set(c.supporting_fact_ids)
-            and removed.isdisjoint(c.supporting_fact_ids)
-            for op in state.latest_opinions.values()
-            for c in op.differential_diagnoses
-        ):
-            alternatives[pivot.evidence.evidence_id] = alt
-    return MechanismBPlan(
-        baseline_state=baseline,
-        baseline_corrections={k: note.observed for k, note in clarifications.items()},
-        observations=list(index.values()),
-        alternatives=alternatives,
-        pivots=pivots,
-        dispatched_queries=queries,
-        probes_used=len(probes),
-    )
-
-
-def finalize_mechanism_b_falsification(
-    plan: MechanismBPlan,
-    *,
-    responses: Sequence[QueryResponse],
-    dispatched: list[TargetedQuery],
-) -> FalsificationResult:
-    """只接受对应核查的实际结论。反事实备选不进入主持人输入。"""
-    replies = {r.query_id: r for r in responses}
-    pivots = []
-    for pivot in plan.pivots:
-        if pivot.query_id:
-            answer = replies[pivot.query_id]
-            pivot = pivot.model_copy(
-                update={
-                    "review": answer.status,
-                    "exclusion_ids": answer.supporting_fact_ids
-                    if answer.status == "excluded"
-                    else [],
-                }
-            )
-        pivots.append(pivot)
-    withdrawn = {k for p in pivots if p.withdrawn for k in p.removed_ids}
-    for p in pivots:
-        alt = plan.alternatives.get(p.evidence.evidence_id)
-        if (
-            alt
-            and withdrawn.isdisjoint(alt.evidence_ids)
-            and (p.withdrawn or p.assessment.action in ("correct", "limit"))
-        ):
-            p.suggested_alternative = alt
-    return FalsificationResult(
-        skip_reason=plan.skip_reason,
-        baseline_corrections=plan.baseline_corrections,
-        triggered=bool(dispatched or withdrawn)
-        or any(
-            p.assessment.action in ("correct", "limit", "withdraw", "conflict")
-            for p in pivots
-        ),
-        baseline_state=plan.baseline_state,
-        observations=plan.observations,
-        pivots=pivots,
-        dispatched_queries=dispatched,
-        responses=list(responses),
-        probes_used=plan.probes_used,
-    )
-
-
-class SignedOpinion(BaseModel):
-    clinical_summary: str = Field(
-        min_length=1, description="一句约四十字的本科意见。保留仍成立的病因倾向和要点，篇幅以原句为限。"
-    )
-
-
-def revise_affected_summaries(
-    opinions: dict[Specialty, SpecialistOpinion],
-    result: FalsificationResult,
-    *,
-    models: Mapping[str, Model],
-    configs: Mapping[str, LLMConfig | LLMParams],
-    on_progress: ProgressCallback | None = None,
-) -> dict[Specialty, SpecialistOpinion]:
-    """只由原专科修订实际受影响的署名意见。原始证据与讨论记录保持不变。"""
-    changes: dict[Specialty, list[str]] = {}
-    for pivot in result.pivots:
-        review = pivot.assessment
-        if not review or not (pivot.withdrawn or review.action in ("limit", "correct", "withdraw")):
-            continue
-        reply = next((r for r in result.responses if r.query_id == pivot.query_id), None)
-        basis = reply.answer if reply and pivot.withdrawn else review.finding
-        for role in opinions:
-            if role in review.affected_summaries:
-                changes.setdefault(role, []).append(basis)
-    if not changes:
-        return opinions
-
-    def sign(role: Specialty) -> SpecialistOpinion:
-        original = opinions[role]
-        with managed_specialist_model(role, models.get(role), configs.get(role)) as (model, params):
-            agent = Agent(
-                model=model, output_type=SignedOpinion, retries=params.max_retries,
-                system_prompt=(
-                    "你是原署名医师。在原句上做最小删改，供接诊医生直接阅读。"
-                    "对照核实记录，删去超出证据的修饰语，必要时换成一句中能容纳的客观所见。"
-                    "其余发现、诊断倾向和当前要处理的问题照原意保留。只有直接受到反证的判断才改。"
-                    "校对经过、额外数据和局限说明留在复核记录中。原句已准确时照录。"
+    for role, op in sorted(state.latest_opinions.items()):
+        for n, finding in enumerate(op.objective_findings, 1):
+            add(
+                f"{role}.f{n}",
+                Statement(
+                    role=role,
+                    kind="finding",
+                    text=finding.statement,
+                    facts=finding.supporting_fact_ids,
                 ),
             )
-            signed = run_agent_sync(
-                agent,
-                json.dumps({"专科": role, "原意见": original.clinical_summary, "已核实的事实": changes[role]}, ensure_ascii=False),
-                model_settings=params.model_settings(),
-                usage_limits=UsageLimits(request_limit=params.max_retries + 1),
-                label=f"{role}:clinical_summary", on_progress=on_progress,
-            ).output
-        return original.model_copy(update={"clinical_summary": signed.clinical_summary})
-
-    with ThreadPoolExecutor(max_workers=len(changes)) as pool:
-        jobs = {role: pool.submit(copy_context().run, sign, role) for role in changes}
-        revised = {role: job.result() for role, job in jobs.items()}
-    result.previous_summaries = {role: opinions[role].clinical_summary for role in revised}
-    return {**opinions, **revised}
-
-
-def review_conflicts(result: FalsificationResult) -> list[ConflictRecord]:
-    """未核实、缺少佐证、移除后改变判断都不产生分歧。"""
-    index = {e.evidence_id: e for e in result.observations}
-    removed = result.withdrawn_ids
-    records = []
-    for p in result.pivots:
-        a = p.assessment
-        if a and a.action == "conflict" and removed.isdisjoint(a.basis_ids):
-            records.append(
-                ConflictRecord(
-                    conflict_id=f"review-{a.evidence_id}",
-                    is_core=a.affects_primary,
-                    topic=p.evidence.statement,
-                    summary=f"{a.finding} {a.affected_claim}",
-                    involved_specialties=list(
-                        dict.fromkeys(
-                            spec
-                            for eid in [a.evidence_id, *a.basis_ids]
-                            for spec in index[eid].sources
-                        )
-                    ),
-                    resolved=False,
-                )
+        for n, diagnosis in enumerate(op.differential_diagnoses, 1):
+            add(
+                f"{role}.d{n}",
+                Statement(
+                    role=role,
+                    kind="candidate",
+                    text=diagnosis.rationale or diagnosis.diagnosis,
+                    candidate=diagnosis.diagnosis,
+                    status=diagnosis.support_strength,
+                    facts=diagnosis.supporting_fact_ids,
+                    opposing=diagnosis.opposing_fact_ids,
+                    qualifications=[
+                        *diagnosis.against_or_limiting_points,
+                        *diagnosis.cross_specialty_dependencies,
+                    ],
+                ),
             )
-    return records
+    for key, query, answer, origin in replies(state):
+        add(
+            key,
+            Statement(
+                role=answer.target_specialty,
+                kind="answer",
+                status=answer.status,
+                text=f"{query.question} {answer.answer}",
+                facts=answer.supporting_fact_ids,
+                origin=origin or key,
+            ),
+        )
+    if state.ct_quant and "radiology" in state.latest_opinions:
+        add(
+            "radiology.quant",
+            Statement(
+                role="radiology",
+                kind="measurement",
+                text="定量测量，具体数值见定量记录",
+                facts=[state.ct_quant.obs_id],
+            ),
+        )
+    return EvidenceMap(statements=statements, by_fact=by_fact, by_answer=by_answer)
+
+
+def candidate_keys(graph: EvidenceMap) -> list[str]:
+    """只接受末次专科的鉴别条目。答复、所见和定量均不能代替署名候选。"""
+    return [key for key, item in graph.statements.items() if item.kind == "candidate" and item.candidate]
+
+
+def verify_positions(state: SharedMDDState, graph: EvidenceMap, use: Attribution) -> None:
+    """候选只证明被提出过。更强的署名须能逐字定位到本科表述，不接受问题中的引导语。"""
+    if not use.positions:
+        return
+    answers = defaultdict(list)
+    for _, _, reply, _ in replies(state):
+        answers[reply.target_specialty].append(reply.answer)
+    seen = set()
+    for pos in use.positions:
+        item = graph.statements.get(pos.candidate_id)
+        key = (pos.candidate_id, pos.stance)
+        if not item or item.kind != "candidate" or pos.candidate_id not in (use.same_claim or []) or key in seen:
+            raise ModelRetry("positions 仅填写本项 same_claim 中明确表态的候选，每种表态一次。")
+        seen.add(key)
+        texts = [item.candidate, item.text, state.latest_opinions[item.role].clinical_summary, *answers[item.role]]
+        if not any(text and pos.quote in text for text in texts):
+            raise ModelRetry(
+                f"{pos.candidate_id} 的表态须逐字出自本科末次候选名、理由、临床摘要或真实答复。"
+                "无法核实的首选或升降请从归属与临床文字中撤去，仍可保留候选和独立推断。"
+            )
+
+
+def evidence_index(graph: EvidenceMap) -> dict:
+    """意见及问答已另送全文。索引保留候选原名、强度、事实方向和共同来源。"""
+    return graph.model_dump(
+        exclude_defaults=True,
+        exclude={"statements": {"__all__": {"text", "qualifications"}}},
+    )
+
+
+class SourcedDiagnosis(ClinicalJudgment, extra="forbid"):
+    priority: ConclusionPriority
+    evidence: EvidenceSelection
+
+
+class SourcedPhenotype(ClinicalJudgment, extra="forbid"):
+    support_strength: Literal["moderate", "strong"]
+    priority: Literal["phenotype"] = "phenotype"
+    evidence: EvidenceSelection = Field(description="仅选择直接支持已确认肺部病变的来源。")
+
+
+def supporting_links(graph: EvidenceMap) -> dict[str, tuple[str, str]]:
+    """把可引用的事实与原陈述绑定。模型无需重复抄录事实、条目和专科。"""
+    result = {}
+    for fid, keys in graph.by_fact.items():
+        for key in keys:
+            item = graph.statements[key]
+            if fid in item.facts and item.status not in ("limited_by_exam", "not_recorded"):
+                link = f"{fid}@{key}"
+                if link in result:
+                    raise ValueError("重复或歧义的来源编号")
+                result[link] = (fid, key)
+    return result
+
+
+def resolve_selection(graph: EvidenceMap, draft: SourcedDiagnosis | SourcedPhenotype):
+    index = supporting_links(graph)
+    selected = draft.evidence
+    links = list(dict.fromkeys(selected.links))
+    if unknown := set(links) - index.keys():
+        raise ModelRetry(f"请从 links 可选列表选择完整的事实@陈述，不能引用 {sorted(unknown)}。")
+    facts, keys = zip(*(index[link] for link in links), strict=True)
+    refs = selected.reinterpretations
+    providers = [*keys, *(r.source for r in refs)]
+    if set(providers) - graph.statements.keys():
+        raise ModelRetry("反证须来自已有条目。")
+    conclusion_type = EstablishedPhenotype if isinstance(draft, SourcedPhenotype) else DiagnosticConclusion
+    conclusion = conclusion_type(
+        **draft.model_dump(exclude={"evidence"}),
+        supporting_fact_ids=list(dict.fromkeys([*facts, *(r.fact for r in refs)])),
+        supporting_specialties=list(dict.fromkeys(graph.statements[k].role for k in providers)),
+    )
+    attribution = Attribution(
+        **selected.model_dump(exclude={"links"}),
+        sources=list(dict.fromkeys(keys)),
+        links=links,
+    )
+    verify_attributions(graph, [conclusion], [attribution])
+    return conclusion, attribution
+
+
+def verify_attributions(
+    evidence: EvidenceMap,
+    conclusions: list[ClinicalConclusion],
+    attributions: list[Attribution],
+) -> None:
+    """逐条核对事实和署名的连接。是否存在语义蕴含仍需另评。"""
+    if len(conclusions) != len(attributions):
+        raise ModelRetry("按结论顺序逐项提交来源归属，省略空结论。")
+    for conclusion, use in zip(conclusions, attributions, strict=True):
+        items = evidence.statements
+        if use.same_claim is not None:
+            if len(use.same_claim) != len(set(use.same_claim)) or set(use.same_claim) - set(candidate_keys(evidence)):
+                raise ModelRetry("same_claim 只能列本组真实的末次署名候选编号，每条一次。没有同层次候选时填空列表。")
+        keys = set(use.sources + use.reservations)
+        if keys - items.keys():
+            raise ModelRetry(f"请核对条目号 {sorted(keys - items.keys())}")
+        facts = set(conclusion.supporting_fact_ids)
+        if use.links:
+            index = supporting_links(evidence)
+            if set(use.links) - index.keys():
+                raise ModelRetry("所选事实和陈述不匹配。")
+            linked = {index[link] for link in use.links}
+            if {key for _, key in linked} != set(use.sources) or (
+                {fid for fid, _ in linked} | {r.fact for r in use.reinterpretations} != facts
+            ):
+                raise ModelRetry("逐条来源与事实或署名记录不一致。")
+        covered, roles = set(), set()
+        for key in dict.fromkeys(use.sources):
+            item = items[key]
+            eligible = facts.intersection(item.facts, evidence.by_fact)
+            if not eligible or item.status in ("not_recorded", "limited_by_exam"):
+                raise ModelRetry(f"{key} 不能提供所列支持事实。请核实事实方向和局限。")
+            roles.add(item.role)
+            covered.update(eligible)
+        for ref in use.reinterpretations:
+            item = items.get(ref.source)
+            if (
+                not item
+                or item.kind != "candidate"
+                or item.candidate == conclusion.diagnosis
+                or ref.fact not in facts
+                or ref.fact not in item.opposing
+                or ref.fact not in evidence.by_fact
+            ):
+                raise ModelRetry("反证须来自另一个候选的原始反对依据，注明所引事实及重新解释的理由。")
+            roles.add(item.role)
+            covered.add(ref.fact)
+        if missing := facts - covered:
+            raise ModelRetry(f"请补充实际使用以下事实的来源条目 {sorted(missing)}。")
+        if roles != set(conclusion.supporting_specialties):
+            raise ModelRetry(
+                f"{conclusion.diagnosis} 所选依据的实际提供科室为 {sorted(roles)}，核对来源及科室。"
+            )
+        conclusion.supporting_fact_ids = list(dict.fromkeys(conclusion.supporting_fact_ids))
+        conclusion.supporting_specialties = list(dict.fromkeys(conclusion.supporting_specialties))
+
+
+class AlignedDiagnosis(ClinicalJudgment, extra="forbid"):
+    priority: ConclusionPriority
+    evidence: ScopeSelection
+
+
+def speaker_record(state: SharedMDDState, role: str) -> dict:
+    """本次末次署名和本人的回答。切分用于定位，整段按原顺序提供，问题不作表态。"""
+    op = state.latest_opinions[role]
+    passages, candidates = {}, {}
+
+    def add(prefix, text):
+        for i, part in enumerate(re.split(r"(?<=[。！？])", text or ""), 1):
+            if part.strip():
+                passages[f"{prefix}:{i}"] = part.strip()
+
+    for n, candidate in enumerate(op.differential_diagnoses, 1):
+        key = f"{role}.d{n}"
+        candidates[key] = candidate.support_strength
+        add(key, candidate.diagnosis)
+        add(f"{key}.reason", candidate.rationale)
+    add("summary", op.clinical_summary)
+    for key, _, answer, _ in replies(state):
+        if answer.target_specialty == role:
+            add(f"reply.{key}", answer.answer)
+    return {"candidates": candidates, "passages": passages}
+
+
+def locate_claims(record: dict, extracted: SignedClaims) -> list[LocatedClaim]:
+    if {c.candidate_id for c in extracted.claims} != set(record["candidates"]):
+        raise ModelRetry("仅覆盖所给 candidates，每个候选至少一行。")
+    located = []
+    for c in extracted.claims:
+        source = c.passage.rsplit(":", 1)[0]
+        quote = record["passages"].get(c.passage, "")
+        if not quote or (c.stance != "mentioned" and len(quote) < 2) or not (
+            source in (c.candidate_id, f"{c.candidate_id}.reason", "summary") or source.startswith("reply.")
+        ):
+            raise ModelRetry(f"{c.candidate_id} 的 passage 只能指向该候选本身、本科摘要或实际答复。")
+        located.append(LocatedClaim(**c.model_dump(), quote=quote))
+    return located
+
+
+def extract_scopes(state: SharedMDDState, *, model=None, config=None, on_progress=None) -> dict[str, LocatedClaim]:
+    scopes = {}
+    for role in sorted(state.latest_opinions):
+        record = speaker_record(state, role)
+        if not record["candidates"]:
+            continue
+        with managed_specialist_model("independent", model, config) as (resolved, params):
+            agent = Agent(
+                resolved, output_type=SignedClaims, retries=params.max_retries,
+                system_prompt=Path(__file__).with_name("prompts").joinpath("signed_claims.md").read_text(),
+                capabilities=[
+                    reference_choices("candidate_id", choices=record["candidates"]),
+                    reference_choices("passage", choices=record["passages"]),
+                ],
+            )
+
+            @agent.output_validator
+            def check(result: SignedClaims) -> SignedClaims:
+                locate_claims(record, result)
+                return result
+
+            result = run_agent_sync(
+                agent, json.dumps(record, ensure_ascii=False), model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=params.max_retries + 1),
+                label=f"independent:scope:{role}", on_progress=on_progress,
+            ).output
+        for claim in locate_claims(record, result):
+            scopes[f"b{len(scopes) + 1}"] = claim
+    return scopes
+
+
+def resolve_scopes(graph: EvidenceMap, draft: AlignedDiagnosis, scopes: dict[str, LocatedClaim]):
+    """主持人只能引用实际抽取的同层表态。原句与署名由索引还原，不给来源计票。"""
+    ids = draft.evidence.scope_ids
+    if len(set(ids)) != len(ids) or set(ids) - scopes.keys():
+        raise ModelRetry("只能引用本组有效的 scope_ids，每条一次。")
+    rows = [scopes[k] for k in ids]
+    if len({row.level for row in rows}) > 1:
+        raise ModelRetry(f"{ids} 的表态不在同一层次。只保留与 proposition 相符的同层主张。")
+    positions = []
+    seen = set()
+    for row in rows:
+        if row.stance != "mentioned":
+            key = row.candidate_id, row.stance
+            if key in seen:
+                raise ModelRetry("同一候选的同种表态只选一条最切题的原句。")
+            seen.add(key)
+            positions.append(StatedPosition(candidate_id=row.candidate_id, stance=row.stance, quote=row.quote))
+    selection = EvidenceSelection(
+        **draft.evidence.model_dump(exclude={"scope_ids"}),
+        same_claim=list(dict.fromkeys(row.candidate_id for row in rows)), positions=positions,
+    )
+    conclusion, use = resolve_selection(
+        graph, SourcedDiagnosis(**draft.model_dump(exclude={"evidence"}), evidence=selection),
+    )
+    return conclusion, use.model_copy(update={"scope_ids": ids})

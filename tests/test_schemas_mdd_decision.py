@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from intake.project import build_case_views
-from schemas.case_views import CaseInput
 from schemas.mdd_decision import MDDDecision, MDDRunMetrics, MDDTrace
 from schemas.mdd_state import (
     ConflictRecord,
@@ -109,10 +108,8 @@ def test_mdd_decision_and_trace_round_trip() -> None:
     restored = MDDTrace.model_validate_json(trace.model_dump_json())
     assert restored.decision.conclusions[0].diagnosis == "抗合成酶综合征相关 ILD"
     assert restored.metrics.false_gaps_resolved == 1
-    assert restored.metrics.falsification_rounds_used == 0
-    assert restored.metrics.boundary_probes_used == 0
-    assert restored.falsification_result is None
-    assert restored.gating_audit is None
+    assert restored.integration is None
+    assert restored.revision is None
 
 
 def test_mdd_decision_requires_medication_chunk_in_cited_guidelines() -> None:

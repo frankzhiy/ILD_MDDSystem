@@ -83,105 +83,132 @@ def _esc(text: object) -> str:
     return html.escape(str(text), quote=True)
 
 
-def _render_falsification_audit(trace: MDDTrace) -> str:
-    fr = trace.falsification_result
-    if fr is None:
-        return ""
-    before = "".join(
-        f"<p>{_esc(role)}　{_esc(op.clinical_summary)}</p>"
-        for role, op in fr.pre_review_opinions.items()
-    )
-    context = f"<strong>常规讨论结束时的专科意见</strong>{before}" if before else ""
-    if fr.skip_reason:
-        context += f"<p>未开展移除试验　{_esc(fr.skip_reason)}</p>"
-    pivot_rows = "".join(
-        f"<tr><td>{_esc(', '.join(p.removed_ids))}</td>"
-        f"<td>{_esc(p.evidence.statement)}"
-        f"{'<br>核实所见　' + _esc(p.verified_observation) if p.verified_observation else ''}</td>"
-        f"<td>{'是 (' + ', '.join(p.flipped_axes) + ')' if p.flipped else '否'}</td>"
-        f"<td>{_esc(p.claim)}<br>{_esc('、'.join(p.concerns))}</td>"
-        f"<td>{_esc(p.assessment.affected_claim if p.assessment else '—')}<br>"
-        f"{_esc('、'.join(p.assessment.basis_ids) if p.assessment else '')}</td>"
-        f"<td>{_esc(p.review)}{' · 已撤销' if p.withdrawn else ''}<br>{_esc(p.dispatch_reason)}</td>"
-        f"<td>{_esc(p.suggested_alternative.diagnosis if p.suggested_alternative else '—')}</td></tr>"
-        for p in fr.pivots
-    )
-    return (
-        '<details class="cite-item">'
-        f"<summary>机制 B 证据移除与复核（探针 {fr.probes_used} 次）</summary>"
-        f"{context}"
-        "<table><thead><tr><th>编号</th><th>移除观察</th><th>判断变化</th><th>原判断与疑点</th><th>审查结论与依据</th><th>实际复核</th><th>独立依据支持的备选</th></tr></thead>"
-        f"<tbody>{pivot_rows}</tbody></table></details>"
-    )
-
-
-def _render_gating_audit(trace: MDDTrace) -> str:
-    ga = trace.gating_audit
-    if ga is None:
-        return ""
-    initial = trace.merged_evidence.working_diagnosis
-    review = ga.review
-    supporting = "、".join(review.discriminating_ids) if review else ""
-    opposing = "、".join([*review.opposing_ids, *review.competing_ids]) if review else ""
-    pattern = ga.pattern_review
-    review_text = {
-        "resolved": "可由已有资料解释", "unresolved": "仍有实质影响", "refuted": "原方向已被推翻",
-    }.get(review.challenge if review else None, "—")
-    resolutions = "".join(
-        f"<p>分歧复核　{_esc(r.conflict_id)}　{_esc(r.resolution_note)}"
-        f"（{_esc('、'.join(r.evidence_ids))}）</p>"
-        for r in ga.resolutions
-    )
-    indications = "".join(
-        f"<p>{_esc(i.gap_id)}　{_esc(i.item)}　{_esc(i.reason)}</p>" for i in ga.indications or []
-    )
-    gap_rows = "".join(
-        f"<tr><td>{_esc(g.gap_id)}</td><td>{_esc(g.item)}</td><td>{_esc(g.bucket)}</td>"
-        f"<td>{_esc(g.worst_case_hypothesis or '-')}</td><td>{_esc(g.rationale)}"
-        + (f"<br>时效判断　{'紧急' if g.urgent else '非紧急'}　{_esc(g.delay_consequence)}"
-           if g.delay_consequence else "")
-        + "</td></tr>"
-        for g in ga.partitioned_gaps
-    )
-    probe_rows = "".join(
-        f"<tr><td>{_esc(p.gap_id)}</td><td>{_esc(p.item)}</td>"
-        f"<td>{'翻转' + (' (' + ', '.join(p.flipped_axes) + ')' if p.flipped_axes else '') if p.flipped else '不变'}</td>"
-        f"<td>{_esc(p.baseline_etiology)} → {_esc(p.perturbed_etiology)}"
-        + (
-            f"<br><span class=\"muted\">模式：{_esc(p.baseline_pattern or '-')} → {_esc(p.perturbed_pattern or '-')}</span>"
-            if p.baseline_pattern or p.perturbed_pattern
-            else ""
-        )
-        + "</td></tr>"
-        for p in [*ga.diagnostic_probes, *ga.joint_probes]
-    )
-    mfs = "、".join(ga.minimal_flipping_set) if ga.minimal_flipping_set else "空"
-    return (
-        "<details class=\"cite-item\">"
-        f"<summary>机制 C 诊断与安全解耦门控审计（锁定 Stage {ga.locked_stage}，探针 {ga.probes_used} 次）</summary>"
-        f"<p>合并时病因判断　{_esc(initial.diagnosis if initial else '未定')}<br>"
-        f"独立评估　{_esc(ga.baseline_state.primary_etiology or '未定')}"
-        f"{'（复用同一份完整观察）' if ga.reused_baseline else ''}<br>"
-        f"审查后病因判断　{_esc(review.diagnosis if review else '未定')}<br>"
-        f"有鉴别价值的观察　{_esc(supporting or '—')}　反证或竞争依据　{_esc(opposing or '—')}</p>"
-        f"<p>反证或竞争解释的影响　{review_text}</p>{resolutions}"
-        + (f"<p>影像复议　{_esc(pattern.pattern)}　{_esc(pattern.rationale)}"
-           f"（{_esc('、'.join(pattern.imaging_ids))}）</p>" if pattern else "")
-        + f"<p><strong>锁定依据：</strong>{_esc(ga.locking_rationale)}</p>"
-        f"<p><strong>决定性缺口：</strong>{_esc(mfs)} | <strong>联合最坏兜底：</strong>"
-        f"{'已测·翻转' if ga.joint_worst_case_flipped else ('已测·不变' if ga.joint_worst_case_checked else '未触发')}</p>"
-        "<table><thead><tr><th>编号</th><th>缺口项</th><th>分桶</th><th>最坏假设</th><th>依据</th></tr></thead>"
-        f"<tbody>{gap_rows or '<tr><td colspan=\"5\" class=\"muted\">无全局缺口</td></tr>'}</tbody></table>"
-        + (f"<p><strong>独立核对检查指征</strong></p>{indications or '未选出具有病因鉴别指征的项目'}"
-           if ga.indications is not None else "")
-        + (
-            "<table><thead><tr><th>编号</th><th>诊断缺口</th><th>结果</th><th>主病因变化</th></tr></thead>"
-            f"<tbody>{probe_rows}</tbody></table>"
-            if probe_rows
-            else ""
-        )
-        + "</details>"
-    )
+def _render_deliberation(trace: MDDTrace) -> str:
+    sections = []
+    if trace.replayed_from:
+        sections.append("<p>复用已脱敏的常规讨论。模型用量和耗时仅计讨论结束之后，影像、复核与检索记录含复用内容。</p>")
+    if trace.decision_review:
+        review = trace.decision_review
+        sections.append("<h3>共同初稿与终判复审</h3>")
+        sections.append(f"<p>初稿决策深度 {_esc(review.draft.final_stage)}　{_esc(review.draft.stage_rationale)}</p>")
+        for i, d in enumerate(review.draft.conclusions, 1):
+            sections.append(f"<p>D{i}　{_esc(d.diagnosis)}　{_esc(d.rationale)}</p>")
+        for i, w in enumerate(review.draft.recommended_workups, 1):
+            sections.append(f"<p>W{i}　{_esc(w.item)}　{_esc(w.expected_impact)}　{_esc(w.feasibility_note)}</p>")
+        for name, task in (("集体判断", review.attribution), ("依据与行动", review.update)):
+            if task:
+                sections.append(f"<p>{name}　{_esc(task.limits)}</p>")
+        replies = {a.point: a for a in review.answers}
+        for code, row in review.points().items():
+            sections.append(f"<h4>{code} · {_esc(row.target)}　{_esc(row.proposition)}</h4>")
+            sections.append(f"<p>{_esc(row.status)}　{_esc(row.appraisal)}　{_esc(row.test)}</p>")
+            for key in row.sources:
+                sections.append(f"<p>{_esc(key)}　{_esc(review.sources[key])}</p>")
+            reply = replies[code]
+            sections.append(f"<p>终判　{_esc(reply.outcome)}　{_esc(reply.reason)}</p>")
+    if trace.revision:
+        audit = trace.revision
+        sections.append(f"<h3>判断更新与复议</h3><p>{_esc(audit.plan.stop_reason)}</p>")
+        if audit.fresh_review:
+            probe = audit.fresh_review
+            sections.append(f"<h4>撤去依据后的独立核对</h4><p>{_esc(probe.limits)}</p>")
+            for test in probe.withdrawals:
+                sections.append(
+                    f"<p>{_esc(test.review_id)}　{_esc(test.target)}　{_esc(test.residual)}　"
+                    f"{_esc('、'.join(test.grounds))}　{_esc(test.implication)}</p>"
+                )
+            if probe.forecast:
+                pair = probe.forecast
+                sections.append(f"<p>假设分流　{_esc(pair.question)}　{_esc(pair.favor_one)}　"
+                                f"{_esc(pair.favor_other)}　{_esc(pair.inconclusive)}</p>")
+        if audit.impact_audit:
+            if audit.impact_audit.no_fork_reason:
+                sections.append(f"<p>未作条件分流　{_esc(audit.impact_audit.no_fork_reason)}</p>")
+            for n, branch in enumerate(audit.impact_audit.branches, 1):
+                if branch:
+                    sections.append(f"<p>安排 {n} 的条件　{_esc(branch.describe())}</p>")
+        for check in audit.checks:
+            sections.append(f"<details><summary>复议前提核对　{_esc(check.query_id)}</summary>")
+            if check.concern is None:
+                sections.append("<p>未提出可由两处原文定位的疑点。</p>")
+            else:
+                issue = check.concern
+                sections.append(
+                    f"<p>复议原话　{_esc(issue.statement)}</p><p>原始依据　{_esc(issue.source)}</p>"
+                    f"<p>待核对　{_esc(issue.reason)}</p>"
+                )
+                for stage, resolutions in (("合并", audit.merge_resolutions), ("终判", audit.decision_resolutions)):
+                    for result in resolutions:
+                        if result.review_id == check.query_id:
+                            status = result.finding
+                            if result.overall is not None:
+                                status = f"局部 {result.finding}　整体 {result.overall}　行动 {result.action_effect}"
+                            sections.append(f"<p>{stage}　{_esc(status)}　{_esc(result.impact)}</p>")
+            sections.append("</details>")
+        for dep in audit.plan.dependencies:
+            event = audit.events[dep.event]
+            sections.append(
+                f"<details><summary>{_esc(dep.event)} · {_esc(dep.claim)} · {_esc(dep.action)}</summary>"
+                f"<p>原判断　{_esc(audit.claims[dep.claim])}</p>"
+                f"<p>事件　{_esc(event.status or event.kind)}　{_esc(event.content)}</p>"
+                f"<p>影响　{_esc(dep.reason)}　{_esc(dep.consequence)}</p>"
+            )
+            for title, changes in (("合并", audit.merge), ("终判", audit.decision)):
+                for change in changes:
+                    if (change.event, change.claim) == (dep.event, dep.claim):
+                        sections.append(f"<p>{title}　{_esc(change.change)}　{_esc(change.reason)}　{_esc(change.action)}</p>")
+            sections.append("</details>")
+    if trace.integration:
+        audit = trace.integration
+        sections.append("<h3>专科意见与证据归属</h3>")
+        if audit.scopes:
+            sections.append("<details><summary>分科表态与原句</summary>")
+            for key, claim in audit.scopes.items():
+                sections.append(f"<p>{_esc(key)}　{_esc(claim.candidate_id)}　{_esc(claim.level)}　{_esc(claim.target)}　"
+                                f"{_esc(claim.stance)}　{_esc(claim.passage)}　{_esc(claim.quote)}</p>")
+            sections.append("</details>")
+        merged = trace.merged_evidence
+        for title, conclusions, uses in (
+            ("合并", [c for c in (merged.established_phenotype, merged.working_diagnosis) if c], audit.merge),
+            ("终判", [c for c in trace.decision.conclusions if c.priority != "phenotype"], audit.decision),
+        ):
+            for conclusion, use in zip(conclusions, uses, strict=True):
+                sections.append(f"<details><summary>{title}　{_esc(conclusion.diagnosis)}</summary><p>{_esc(use.interpretation)}</p>")
+                if use.scope_ids is not None:
+                    sections.append(f"<p>同层引用　{_esc('、'.join(use.scope_ids) or '无')}</p>")
+                    for key in use.scope_ids:
+                        row = audit.scopes[key]
+                        sections.append(f"<p>{_esc(row.candidate_id)} 内的 {_esc(row.level)}　"
+                                        f"{_esc(row.target)}　{_esc(row.stance)}　{_esc(row.quote)}</p>")
+                if use.proposition:
+                    sections.append(f"<p>核对的主张　{_esc(use.proposition)}</p>")
+                    for position in use.positions if use.scope_ids is None else []:
+                        sections.append(
+                            f"<p>表态原话　{_esc(position.candidate_id)}　{_esc(position.stance)}　"
+                            f"{_esc(position.quote)}</p>"
+                        )
+                if use.same_claim is not None and use.scope_ids is None:
+                    matches = []
+                    for key in use.same_claim:
+                        entry = audit.evidence.statements[key]
+                        matches.append(f"{key}　{entry.candidate}（{entry.status}）")
+                    sections.append(
+                        "<p>主持人判为同一命题的末次候选（d 后数字为本科表内次序，括号为原支持度）　"
+                        f"{_esc('、'.join(matches) or '未匹配到同一命题')}</p>"
+                    )
+                if use.links:
+                    sections.append(f"<p>事实与原陈述　{_esc('、'.join(use.links))}</p>")
+                for ref in use.reinterpretations:
+                    sections.append(f"<p>重新解释　{_esc(ref.source)}　{_esc(ref.fact)}　{_esc(ref.reason)}</p>")
+                for label, entries in (("依据", use.sources), ("保留意见", use.reservations)):
+                    for key in entries:
+                        item = audit.evidence.statements[key]
+                        sections.append(
+                            f"<p>{label}　{_esc(key)}　{_esc(item.candidate or '')}　{_esc(item.text)}"
+                            f"　{_esc('、'.join(item.qualifications))}　{_esc('、'.join(item.facts))}</p>"
+                        )
+                sections.append("</details>")
+    return "".join(sections)
 
 
 def _format_inline_md(text: str) -> str:
@@ -466,7 +493,7 @@ def _render_conclusion_card(
         '<div class="card-head">'
         f'<div><span class="pill {priority_cls}">{priority_label}</span> '
         f'<span class="pill pill-gray">{_esc(strength_label)}</span></div>'
-        f'<div class="muted">支持专科：{_esc(specs)}</div>'
+        f'<div class="muted">依据提供科室：{_esc(specs)}</div>'
         "</div>"
         f'<h4>{_esc(item.diagnosis)}</h4>'
         f'<p>{_esc(item.rationale)}</p>'
@@ -758,7 +785,7 @@ def _render_ct_quant_section(trace: MDDTrace, images: dict[str, str]) -> str:
     if quant is None:
         return ""
     v = quant.vessels
-    l = quant.lung
+    lung = quant.lung
     e = quant.esophagus
 
     meta_bits = [
@@ -797,7 +824,7 @@ def _render_ct_quant_section(trace: MDDTrace, images: dict[str, str]) -> str:
         f"<td>{item.high_attenuation_pct:.2f}%</td>"
         f"<td>{item.very_high_attenuation_pct:.2f}%</td>"
         "</tr>"
-        for item in l.lobes
+        for item in lung.lobes
     )
 
     hist_html = _render_lobe_hist_svg(quant)
@@ -829,8 +856,8 @@ def _render_ct_quant_section(trace: MDDTrace, images: dict[str, str]) -> str:
         '<h2>三维定量影像分析</h2>'
         f'<p class="muted" style="margin-top:-6px;">{_esc(" · ".join(meta_bits))}{audit_meta}</p>'
         '<div class="quant-kpi-grid">'
-        f'<div class="metric-card"><div class="metric-val">{l.total_volume_ml:.1f} mL</div><div class="metric-label">全肺总容积（右 {l.right_volume_ml:.0f} / 左 {l.left_volume_ml:.0f}）</div></div>'
-        f'<div class="metric-card"><div class="metric-val">{l.lower_lobes_ratio_pct:.1f}%</div><div class="metric-label">双下叶容积占比（{l.lower_lobes_volume_ml:.1f} mL）</div></div>'
+        f'<div class="metric-card"><div class="metric-val">{lung.total_volume_ml:.1f} mL</div><div class="metric-label">全肺总容积（右 {lung.right_volume_ml:.0f} / 左 {lung.left_volume_ml:.0f}）</div></div>'
+        f'<div class="metric-card"><div class="metric-val">{lung.lower_lobes_ratio_pct:.1f}%</div><div class="metric-label">双下叶容积占比（{lung.lower_lobes_volume_ml:.1f} mL）</div></div>'
         f'<div class="metric-card"><div class="metric-val">{v.mpa_diameter_3d_mm:.1f} / {v.mpa_diameter_2d_mm:.1f} mm</div><div class="metric-label">主肺动脉内切径（3D / 2D，z={v.slice_z}）</div></div>'
         f'<div class="metric-card"><div class="metric-val">{v.pa_ao_ratio_3d:.2f} / {v.pa_ao_ratio_2d:.2f}</div><div class="metric-label">PA/Ao 比值（3D / 2D）</div></div>'
         f'<div class="metric-card"><div class="metric-val">{e.lower_third.inscribed_median_mm:.1f} / {e.lower_third.inscribed_max_mm:.1f} mm</div><div class="metric-label">近膈肌食管短轴径（中位 / 最大）</div></div>'
@@ -1469,8 +1496,8 @@ def render_mdd_html(trace: MDDTrace, *, images: dict[str, str] | None = None) ->
     <h2>六、科研评测指标与全链路审计留痕</h2>
     <div class="metrics-grid">
       <div class="metric-card"><div class="metric-val">{metrics.arbitration_rounds_used}</div><div class="metric-label">讨论仲裁轮次</div></div>
-      <div class="metric-card"><div class="metric-val">{metrics.falsification_rounds_used}</div><div class="metric-label">机制 B 证伪轮次</div></div>
-      <div class="metric-card"><div class="metric-val">{metrics.boundary_probes_used}</div><div class="metric-label">边界探针调用数</div></div>
+      <div class="metric-card"><div class="metric-val">{len(trace.integration.evidence.statements) if trace.integration else "—"}</div><div class="metric-label">可溯源条目</div></div>
+      <div class="metric-card"><div class="metric-val">{len(trace.revision.dispatched) if trace.revision else "—"}</div><div class="metric-label">新增复议问题</div></div>
       <div class="metric-card"><div class="metric-val">{sum(metrics.recheck_calls_by_specialty.values())}</div><div class="metric-label">专科复核总次数</div></div>
       <div class="metric-card"><div class="metric-val">{metrics.ct_probes_pass1} / {metrics.ct_probes_pass2}</div><div class="metric-label">CT 追问（Pass 1 / Pass 2）</div></div>
       <div class="metric-card"><div class="metric-val">{sum(metrics.rag_calls_by_role.values())}</div><div class="metric-label">指南检索总次数</div></div>
@@ -1503,8 +1530,7 @@ def render_mdd_html(trace: MDDTrace, *, images: dict[str, str] | None = None) ->
       {radiology_reading_html}
     </details>
 
-    {_render_falsification_audit(trace)}
-    {_render_gating_audit(trace)}
+    {_render_deliberation(trace)}
 
     <details class="cite-item">
       <summary>各角色完整 RAG 指南检索召回原文</summary>

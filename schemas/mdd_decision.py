@@ -6,6 +6,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from schemas.decision_review import DecisionReview
+from schemas.deliberation import IntegrationAudit, RevisionAudit
 from schemas.case_views import CaseId, CaseViews
 from schemas.mdd_state import (
     AblationMode,
@@ -13,8 +15,6 @@ from schemas.mdd_state import (
     ConflictRecord,
     DiagnosticConclusion,
     EstablishedPhenotype,
-    FalsificationResult,
-    GatingAuditResult,
     GatingDecision,
     GlobalEvidenceGap,
     MergedEvidenceSummary,
@@ -53,8 +53,6 @@ class MDDRunMetrics(BaseModel):
     active_specialties: list[Specialty]
     has_hrct: bool
     arbitration_rounds_used: int
-    falsification_rounds_used: int = 0
-    boundary_probes_used: int = 0
     recheck_calls_by_specialty: dict[Specialty, int] = Field(default_factory=dict)
     ct_probes_pass1: int = 0
     ct_probes_pass2: int = 0
@@ -128,8 +126,12 @@ class MDDTrace(BaseModel):
     arbitration_rounds: list[ArbitrationRoundRecord] = Field(default_factory=list)
     conflicts: list[ConflictRecord] = Field(default_factory=list)
     merged_evidence: MergedEvidenceSummary
-    falsification_result: FalsificationResult | None = None
-    gating_audit: GatingAuditResult | None = None
+    protocol: str | None = None
+    replayed_from: str | None = Field(default=None, pattern="^[0-9a-f]{64}$", description="常规讨论来源文件摘要")
+    discussion_opinions: dict[Specialty, SpecialistOpinion] | None = None
+    integration: IntegrationAudit | None = None
+    revision: RevisionAudit | None = None
+    decision_review: DecisionReview | None = None
     raw_ct_observations: list[VisualObservation] = Field(default_factory=list)
     retrieval_traces_by_role: dict[str, list[RetrievalResult]] = Field(default_factory=dict)
     decision: MDDDecision
@@ -142,5 +144,22 @@ class MDDTrace(BaseModel):
 
     @model_validator(mode="after")
     def _attach_metrics(self) -> MDDTrace:
+        if self.protocol:
+            review = self.decision_review
+            if self.protocol == "deliberation-8":
+                if not review or self.integration or self.revision:
+                    raise ValueError("同稿复审必须独立留痕，不可混用其他干预记录")
+                if sorted(x.point for x in review.answers) != sorted(review.points()):
+                    raise ValueError("核查项与主持人回应不对应")
+                if set(review.sources) != {key for p in review.points().values() for key in p.sources}:
+                    raise ValueError("核查引用的材料与记录不对应")
+            elif review is not None:
+                raise ValueError("仅同稿复审使用 decision_review")
+            if ("B" in self.ablation_mode) != bool(review.attribution if review else self.integration) or (
+                ("C" in self.ablation_mode) != bool(review.update if review else self.revision)
+            ):
+                raise ValueError("分组与实际机制记录不一致")
+            if self.decision.ablation_mode != self.ablation_mode or self.metrics.ablation_mode != self.ablation_mode:
+                raise ValueError("决策、指标和记录的分组不一致")
         self.decision = self.decision.model_copy(update={"metrics": self.metrics, "pair_id": self.pair_id})
         return self

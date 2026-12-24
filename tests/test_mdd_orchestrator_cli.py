@@ -454,13 +454,12 @@ def test_paired_resume_preserves_branches_and_reports(
         c.restored or c.shared_from for c in by_arm[failed_arm].metrics.llm_calls
     )
     assert by_arm["A"].merged_evidence == by_arm["A+C"].merged_evidence
-    assert by_arm["A+B"].falsification_result == by_arm["A+B+C"].falsification_result
+    assert by_arm["A+B"].integration == by_arm["A+B+C"].integration
     assert all(t.initial_opinions == by_arm["A"].initial_opinions for t in traces)
     for arm, trace in by_arm.items():
         assert trace.decision.pair_id == trace.pair_id
-        assert (trace.falsification_result is not None) == ("B" in arm)
-        assert (trace.gating_audit is not None) == ("C" in arm)
-        assert ("病程已经核实。" in trace.decision.narrative_report_md) == ("B" in arm)
+        assert (trace.integration is not None) == ("B" in arm)
+        assert (trace.revision is not None) == ("C" in arm)
         assert trace.metrics.llm_calls[-1].label == "reporter"
         assert not trace.metrics.llm_calls[-1].shared_from
         assert all(
@@ -469,13 +468,9 @@ def test_paired_resume_preserves_branches_and_reports(
             if c.label == "chair:evidence_gating"
         )
     owners = [c.label for t in traces for c in t.metrics.llm_calls if not c.shared_from]
-    assert (
-        owners.count("chair:arbitration:R1")
-        == owners.count("chair:mechanism_b:plan")
-        == 1
-    )
-    assert owners.count("independent:full_evidence") == 1
-    assert owners.count("chair:evidence_merge") == 2
+    assert owners.count("chair:arbitration:R1") == 1
+    assert owners.count("independent:revision") == int(bool(by_arm["A+C"].revision.events))
+    assert owners.count("chair:evidence_merge") == 4
     assert owners.count("reporter") == owners.count("chair:evidence_gating") == 4
     with (tmp_path / "case_run_index.csv").open(encoding="utf-8-sig") as fp:
         assert [r["ablation_mode"] for r in csv.DictReader(fp)] == list(

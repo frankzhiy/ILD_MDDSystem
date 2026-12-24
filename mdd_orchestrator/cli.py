@@ -26,7 +26,7 @@ from intake.run import case_from_payload
 from llm.checkpoint import checkpoint_calls
 from mdd_orchestrator.treatment import treatment_lines
 from mdd_orchestrator.reporter import read_published_trace
-from mdd_orchestrator.workflow import PairedRun, run_mdd_workflow
+from mdd_orchestrator.workflow import PRIVATE_CALLS, PairedRun, run_mdd_workflow
 from schemas.case_views import CaseInput, CaseViews, normalize_case_id
 from schemas.mdd_decision import MDDTrace
 from schemas.mdd_state import AblationMode
@@ -430,7 +430,7 @@ def main(argv: list[str] | None = None) -> None:
                 with checkpoint_calls(
                     directory,
                     mode=arm if paired else None,
-                    private_labels=frozenset({"chair:evidence_gating", "reporter"}),
+                    private_labels=PRIVATE_CALLS,
                 ):
                     trace, saved_dir = run_mdd_workflow(
                         case_input=case_input,

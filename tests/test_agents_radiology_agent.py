@@ -1752,11 +1752,15 @@ def test_requested_view_uses_the_candidate_and_verifies_evidence(study_with_alte
     answer = result.result.responses[0]
     if acquisition == "呼气、俯卧":
         assert answer.status == "excluded" and answer.supporting_fact_ids == ["CT2"]
-        from mdd_orchestrator.boundary_probe import observation_index
+        from mdd_orchestrator.mechanism_b import build_evidence_map
         from schemas.mdd_state import SharedMDDState
         shared = SharedMDDState(case_id="03", latest_opinions={"radiology": result.result.updated_opinion})
-        assert any("未见网状影" in item.statement and item.supporting_fact_ids == ["CT2"]
-                   for item in observation_index(shared).values())
+        evidence = build_evidence_map(shared)
+        assert any(
+            item.kind == "finding" and item.role == "radiology"
+            and "未见网状影" in item.text and item.facts == ["CT2"]
+            for item in (evidence.statements[k] for k in evidence.by_fact["CT2"])
+        )
     else:
         assert answer.status == "limited_by_exam" and "未提供" not in answer.answer
 

@@ -211,41 +211,9 @@ def test_stage1_workup_requires_nonblank_feasibility() -> None:
 
 
 def test_ablation_audit_contracts_default_none_on_shared_state() -> None:
-    from schemas.mdd_state import (
-        ArbitrationRoundRecord,
-        DiagnosticAxisState,
-        FalsificationResult,
-        GatingAuditResult,
-        ObservedEvidenceItem,
-    )
-
-    state = SharedMDDState(case_id="03", active_specialties=["pulmonology"])
-    assert state.falsification_result is None
-    assert state.gating_audit is None
-    rnd = ArbitrationRoundRecord(round_index=1)
-    assert rnd.round_source == "chair"
-
-    # 权威 HRCTPattern 闭集覆盖全部 14 项模式，拒绝任意自由文本
-    for valid_pat in ("NSIP型", "结节病模式", "LAM模式", "无法归类"):
-        assert DiagnosticAxisState(imaging_pattern=valid_pat, primary_etiology="结节病").imaging_pattern == valid_pat
-    with pytest.raises(ValidationError):
-        DiagnosticAxisState(imaging_pattern="典型UIP模式", primary_etiology="未知")  # type: ignore[arg-type]
-
-    with pytest.raises(ValidationError):
-        ObservedEvidenceItem(evidence_id="E1", statement="无来源", sources=["radiology"], supporting_fact_ids=[])
-
-    fr = FalsificationResult(
-        pivots=[], dispatched_queries=[], responses=[], probes_used=0,
-        triggered=False,
-        baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="结节病"),
-    )
-    ga = GatingAuditResult(
-        baseline_state=DiagnosticAxisState(imaging_pattern="NSIP型", primary_etiology="结节病"),
-        locked_stage=3,
-        locking_rationale="无翻转项",
-    )
-    assert fr.probes_used == 0
-    assert ga.locked_stage == 3
+    state = SharedMDDState(case_id="03")
+    assert state.evidence_map is None
+    assert state.revision is None
 
 
 def test_individualized_dose_requires_patient_evidence_and_no_unknown_inputs() -> None:

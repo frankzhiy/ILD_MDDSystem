@@ -1,648 +1,368 @@
-"""按主诊断的证据充分性选择必要补查与决策深度。"""
+"""C 根据真实答复和未决问题，决定是否把受影响的判断交还原专科。"""
 
-from __future__ import annotations
-
-from collections import Counter
-from contextlib import nullcontext
-from collections.abc import Sequence
+from collections import defaultdict
 import json
 from pathlib import Path
 
-from pydantic import BaseModel, Field, StrictBool
 from pydantic_ai import Agent, ModelRetry, UsageLimits
-from pydantic_ai.models import Model
 
-from agents.specialist_runtime import (
-    validate_patient_description,
-    GuidelineRetriever,
-    SpecialistRagDeps,
-    collect_valid_chunks_by_id,
-    infer_population_group,
-    resolve_effective_max_steps,
-    validate_guideline_citation_items,
-    managed_specialist_model,
-    reference_choices,
-    validate_fact_ids,
+from agents.specialist_runtime import collect_opinion_fact_ids, managed_specialist_model, reference_choices
+from llm.client import run_agent_sync
+from mdd_orchestrator.discussion import replies
+from schemas.case_views import CaseViews
+from schemas.deliberation import (
+    Disposition, Event, FreshReview, PremiseCheck, PremiseChecks, PremiseResolution, RevisionAudit, RevisionPlan,
 )
-from configs.llm_config import LLMConfig, LLMParams
-from llm.client import ProgressCallback, run_agent_sync
-from mdd_orchestrator.boundary_probe import (
-    PRIMARY_AXES,
-    build_anchor_free_evidence_snapshot,
-    observation_index,
-    run_boundary_probe,
-    run_boundary_probes_batch,
-    compare_states,
-)
-from mdd_orchestrator.chair import GatingConstraints, _register_chair_rag_tool, synthesize_gating_decision
-from schemas.mdd_state import (
-    ConflictRecord,
-    ConflictResolution,
-    DecisionStage,
-    DiagnosticAxisState,
-    DiagnosticConclusion,
-    DiagnosticIndication,
-    HypothesisReview,
-    NonBlank,
-    GapFlipProbeRecord,
-    GatingAuditResult,
-    GatingDecision,
-    PartitionedGapItem,
-    workup_name,
-    PatternReview,
-    RecommendedWorkup,
-    SharedMDDState,
-)
-from tools.ragflow.retrieve import RagFlowRetriever, RetrievalFilter, RetrievalResult, select_documents
-
-_PROMPT_PATH = Path(__file__).parent / "prompts/mechanism_c_partition.md"
-_MAX_DIAGNOSTIC_GAPS = 6
+from schemas.mdd_state import QueryResponse, SharedMDDState, TargetedQuery
+from schemas.specialist_opinion import DifferentialCandidate
 
 
-class ReviewedGap(PartitionedGapItem):
-    """强制逐项核对时效，保留旧版审计记录的读取能力。"""
-
-    delay_consequence: NonBlank = Field(
-        description="若等到下次病因复评才处理，依据本例现有资料会漏掉什么需要当下处置的风险？"
-        "可等待时说明理由。区分急症时效、仅在未来启动治疗前需要和常规随访。"
-    )
-    urgent: StrictBool = Field(
-        description="延迟会影响本次急症处置或当下安全时填 true，即使不改变主要病因也须保留。"
-        "仅因检查现在可做或属于未来用药前提不能判为紧急。与延迟后果和建议时机一致。"
-    )
-
-
-class GapPartitionDraft(BaseModel):
-    review: HypothesisReview | None = Field(
-        description="审查后有正向实证的主要方向，沿用候选原名。无可靠方向时留空。"
-    )
-    pattern_review: PatternReview | None = Field(default=None, description="影像判断需修订且有直接影像依据时填写。")
-    resolutions: list[ConflictResolution] = Field(
-        default_factory=list,
-        description="只记录凭既有实证已能解释的核心分歧。保留仍需新资料核实的争议。假设结果不能用于消解分歧。",
-    )
-    items: list[ReviewedGap] = Field(
-        description="按原始缺项的输入顺序逐项归组，同一问题的同状态来源可合并。诊断优先级由实际检查指征决定。"
-    )
-
-
-class MechanismCGatingRunResult(BaseModel):
-    """机制 C 门控裁决产出、检索留痕与完整审计记录。"""
-
-    decision: GatingDecision
-    retrieval_trace: list[RetrievalResult] = Field(default_factory=list)
-    audit: GatingAuditResult
-    conflicts: list[ConflictRecord]
-
-
-def determine_locked_stage(
-    *,
-    anchor_stable: bool,
-    has_moderate_or_strong_candidate: bool,
-    has_unresolved_core_conflict: bool,
-    minimal_flipping_set: Sequence[str],
-    has_weak_candidate: bool = False,
-) -> tuple[DecisionStage, str]:
-    if not has_moderate_or_strong_candidate and not has_weak_candidate:
-        return 1, "缺乏有充分支持的初步病因方向。"
-    if has_unresolved_core_conflict:
-        return 2, "影响主诊断的分歧尚未解决。"
-    if not has_moderate_or_strong_candidate:
-        return 2, "仅能提出弱支持的工作方向，须进一步核实病因。"
-    if not anchor_stable:
-        return 2, "已有初步方向，现有依据尚不能充分区分主要病因。"
-    if minimal_flipping_set:
-        return 2, "仍有检查结果可能改变主诊断或削弱其依据。"
-    return 3, "主诊断有充分支持，现有关键缺口未动摇该判断。"
-
-
-def _review_evidence(
-    state: SharedMDDState,
-    baseline: DiagnosticAxisState,
-    index,
-    unresolved,
-    *,
-    deps: SpecialistRagDeps,
-    prior_retrieval_traces: Sequence[RetrievalResult],
-    max_steps: int | None,
-    model,
-    config,
-    on_progress,
-) -> GapPartitionDraft:
-    merged = state.merged_evidence
-    assert merged is not None
-    raw = {f"m{i}": gap for i, gap in enumerate((*merged.true_gaps, *merged.pending_gaps), 1)}
-    hypotheses = []
-    if baseline.primary_etiology and baseline.support_ids:
-        hypotheses.append(baseline.primary_etiology)
-    if baseline.leading_alternative and baseline.alternative_ids:
-        hypotheses.append(baseline.leading_alternative)
-    # 弱支持方向仍可由独立评估凭实际观察重新提出。
-    team = merged.working_diagnosis
-    if team and team.support_strength != "weak":
-        hypotheses.append(team.diagnosis)
-    chunks = collect_valid_chunks_by_id(prior_retrieval_traces)
-    policy = RetrievalFilter(population_group=deps.population_group) if deps.population_group else None
-    cited = {c.chunk_id for op in state.latest_opinions.values() for c in op.cited_guidelines}
-    if team:
-        cited.update(c.chunk_id for c in team.cited_guidelines)
-    payload = {
-        "base_anchors": state.base_anchors.model_dump(exclude_none=True),
-        "has_hrct": state.has_hrct,
-        "guidelines": {
-            key: chunks[key].content for key in sorted(cited.intersection(chunks))
-            if policy and select_documents([chunks[key].meta], policy)
-        },
-        "observations": [item.model_dump(exclude={"supporting_fact_ids"}) for item in index.values()],
-        "independent_assessment": baseline.model_dump(exclude_defaults=True),
-        "eligible_hypotheses": list(dict.fromkeys(h for h in hypotheses if h)),
-        "current_evidence": merged.working_diagnosis.model_dump(include={"rationale", "limiting_points", "support_strength"})
-        if merged.working_diagnosis
-        else merged.etiology_limitation,
-        "reviewed_claims": [
-            {"claim": p.assessment.affected_claim, "finding": p.assessment.finding}
-            for p in state.falsification_result.pivots
-            if p.assessment and not p.withdrawn
-            and p.assessment.action in ("limit", "correct", "conflict")
-        ] if state.falsification_result else [],
-        "unresolved": {
-            key: c.model_dump(include={"topic", "summary", "resolution_note", "current_impact"})
-            for key, c in unresolved.items()
-        },
-        "working_diagnosis": team.diagnosis if team and team.diagnosis in hypotheses else None,
-        "established_phenotype": merged.established_phenotype.diagnosis
-        if merged.established_phenotype
-        else None,
-        "working_pattern": merged.working_pattern,
-        "pattern_components": merged.pattern_components,
-        "confirmed_key_findings": merged.confirmed_key_findings,
-        "raw_gaps": {key: gap.model_dump() for key, gap in raw.items()},
-        "max_diagnostic_gaps": _MAX_DIAGNOSTIC_GAPS,
-    }
-    if state.ct_availability:
-        payload["ct_availability"] = state.ct_availability
-    imaging_ids = {k for k, e in index.items() if "radiology" in e.sources}
-
-    def visible_guidelines(current: SpecialistRagDeps) -> set[str]:
-        return set(payload["guidelines"]).union(collect_valid_chunks_by_id(current.retrieval_trace))
-
-    with managed_specialist_model("chair", model, config) as (resolved, params):
-        agent = Agent(
-            model=resolved,
-            deps_type=SpecialistRagDeps,
-            output_type=GapPartitionDraft,
-            capabilities=[
-                reference_choices(
-                    "supporting_ids", "discriminating_ids", "opposing_ids", "competing_ids",
-                    "evidence_ids", choices=index,
-                ),
-                reference_choices("conflict_id", choices=unresolved),
-                reference_choices("imaging_ids", choices=imaging_ids),
-                reference_choices("diagnosis", choices=payload["eligible_hypotheses"]),
-                reference_choices("source_items", choices=raw),
-                reference_choices("chunk_id", choices=visible_guidelines),
-            ],
-            system_prompt=_PROMPT_PATH.read_text(),
-            retries=params.max_retries,
+def discussion_inputs(state: SharedMDDState) -> tuple[dict[str, Event], dict[str, str]]:
+    """答复按真实来源去重。受限或未记载仍可限制先前推断。"""
+    events, claims = {}, {}
+    for key, q, answer, origin in replies(state):
+        if origin:
+            if q.target_specialty not in events[origin].delivered:
+                events[origin].delivered.append(q.target_specialty)
+            events[origin].feedback[q.target_specialty] = answer.model_dump_json(exclude_defaults=True)
+            continue
+        events[key] = Event(
+            kind="reply",
+            query_id=q.query_id,
+            role=q.target_specialty,
+            question=q.question,
+            status=answer.status,
+            content=answer.answer or "无答复正文",
+            facts=answer.supporting_fact_ids,
+            requested=q.reassess_by,
         )
-
-        _register_chair_rag_tool(agent)
-
-        @agent.output_validator
-        def _bind(draft: GapPartitionDraft) -> GapPartitionDraft:
-            traces = [*prior_retrieval_traces, *deps.retrieval_trace]
-            visible = visible_guidelines(deps)
-            r = draft.review
-            for claim in [*draft.items, *([r] if r else [])]:
-                if any(c.chunk_id not in visible for c in claim.cited_guidelines):
-                    raise ModelRetry("只能采用本轮可见的指南原文，缺少依据时先查证或留空。")
-                claim.cited_guidelines = validate_guideline_citation_items(claim.cited_guidelines, traces)
-            if r:
-                validate_patient_description(state.base_anchors.sex, r.rationale, *r.limiting_points)
-                if (payload["guidelines"] or deps.retrieval_trace) and not r.guideline_review.strip():
-                    raise ModelRetry("请说明已提供或新检索的指南依据是否适用于当前主张。")
-                if r.diagnosis not in hypotheses:
-                    raise ModelRetry("请沿用有依据的候选病因原名，均不能成立时留空。")
-                validate_fact_ids(
-                    [*r.supporting_ids, *r.opposing_ids, *r.competing_ids],
-                    set(index),
-                    context_label="实际观察",
+    for event in events.values():
+        if event.role in ("radiology", "pathology") and (
+            event.status in ("limited_by_exam", "not_recorded") or event.facts
+        ):
+            event.eligible = [
+                r
+                for r in ("pulmonology", "rheumatology")
+                if r in state.active_specialties and r in state.latest_opinions and r not in event.delivered
+            ]
+    for conflict in state.conflicts:
+        if not conflict.resolved:
+            events[f"conflict.{conflict.conflict_id}"] = Event(
+                kind="conflict", content=conflict.model_dump_json(exclude_defaults=True)
+            )
+    for fid, description in state.pending_facts.items():
+        events[f"pending.{fid}"] = Event(kind="pending", content=description)
+    for role, op in sorted(state.latest_opinions.items()):
+        for index, gap in enumerate(op.evidence_gaps, 1):
+            if not gap.is_pending:
+                events[f"gap.{role}.{index}"] = Event(
+                    kind="gap",
+                    role=role,
+                    content=f"{gap.item}　{gap.reason_needed}",
                 )
-                validate_fact_ids(
-                    r.discriminating_ids,
-                    set(r.supporting_ids),
-                    context_label="已核实的正向依据",
-                )
-            actual = Counter(src for i in draft.items for src in i.source_items)
-            if actual != Counter(raw.keys()):
-                missing = [key for key in raw if key not in actual]
-                extra = [key for key, count in actual.items() if key not in raw or count > 1]
-                raise ModelRetry(f"请按原始缺项逐一归组。遗漏编号 {missing}，多余或重复编号 {extra}。")
-            if (
-                sum(i.bucket == "diagnostic" for i in draft.items)
-                > _MAX_DIAGNOSTIC_GAPS
-            ):
-                raise ModelRetry("请按诊断目的归并缺口并遵守输入规定的候选上限。")
-            for n, item in enumerate(draft.items, 1):
-                item.gap_id = f"G{n}"
-                sources = [raw[key] for key in item.source_items]
-                item.source_items = [gap.item for gap in sources]
-                statuses = {gap.is_pending for gap in sources}
-                if len(statuses) != 1:
-                    raise ModelRetry("待回报项目与尚需安排的检查分开列出。")
-                item.is_pending = statuses.pop()
-                if item.is_pending:
-                    # 在途检查名称来自 T0。另选观察对象不改变实际送检项目。
-                    item.item = "、".join(item.source_items)
-                if item.bucket == "diagnostic":
-                    if not item.worst_case_hypothesis:
-                        raise ModelRetry("诊断缺口需要单一客观观察名称及其可能结果。")
-                else:
-                    item.finding = item.result = None
-            return draft
-
-        return run_agent_sync(
-            agent,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            deps=deps,
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=resolve_effective_max_steps("chair", params, max_steps)),
-            on_progress=on_progress,
-            label="chair:mechanism_c:review",
-        ).output
+        # 署名摘要也可包含未列为候选的独立判断。
+        earlier = [("initial", state.initial_opinions.get(role))]
+        earlier.extend(
+            (f"round{rnd.round_index}", rnd.opinion_updates[role])
+            for rnd in state.arbitration_rounds
+            if role in rnd.opinion_updates
+        )
+        if earlier[-1][1] == op:
+            earlier.pop()
+        for version, opinion in [*earlier, ("latest", op)]:
+            if opinion is None:
+                continue
+            prefix = f"{role}.{version}"
+            claims[prefix] = opinion.clinical_summary
+            for n, d in enumerate(opinion.differential_diagnoses, 1):
+                claims[f"{prefix}.{n}"] = d.model_dump_json(exclude_defaults=True)
+    return events, claims
 
 
-class IndicationReview(BaseModel):
-    indications: list[DiagnosticIndication] = Field(description="按优先级选择现在确有病因鉴别指征的项目。同一问题优先选最直接的一项，可以为空。")
+def validate_plan(plan: RevisionPlan, events: dict[str, Event], claims: dict[str, str]) -> None:
+    seen = set()
+    for item in plan.dependencies:
+        pair = (item.event, item.claim)
+        if item.event not in events or item.claim not in claims or pair in seen:
+            raise ModelRetry("依赖关系须引用真实事件和原判断，同一组合只列一次。")
+        seen.add(pair)
+        event = events[item.event]
+        if item.action == "reassess" and item.claim.split(".")[0] not in event.eligible:
+            raise ModelRetry(f"{item.event} 只能向尚未收到答复的 eligible 科室复议。")
+    affected = {event for event, _ in seen}
+    rest = set(plan.unchanged)
+    if affected & rest or affected | rest != set(events) or len(rest) != len(plan.unchanged):
+        raise ModelRetry(f"unchanged 应为其余事件 {sorted(set(events) - affected)}，每项一次。")
 
 
-def _review_indications(
-    snapshot: dict, candidates: Sequence[PartitionedGapItem], *, model, config, on_progress,
-) -> list[DiagnosticIndication]:
-    """只给客观资料和候选观察对象。先确定检查指征，再代入假设结果。"""
-    items = {g.gap_id: {"item": g.item, "finding": g.finding} for g in candidates}
-    pending = {g.gap_id: g.source_items for g in candidates if g.is_pending}
-    prompt = (
-        "你负责选择确有指征的病因检查。设想现在只看得到患者已有的资料，还没有候选项目的任何结果。"
-        "先问哪一项实际发现让另一病因值得追查，或哪条必要的诊断条件尚未满足。"
-        "只有在此时就会为区分主要病因而安排的项目才入选。"
-        "常规筛查、为求全面进行的重复检测、仅影响严重程度或处置安全的项目另行管理。"
-        "尚无初步病因方向时，只选建立方向必需的基础项目。用最少的检查回答现存的临床疑问。候选条目包含多项内容时，选择能回答疑问的一项，其余内容维持未知。单项名称须从原项目中原文选取，无法分拆时保留原名称和观察对象。在途项目改选指标时也须沿用原文。"
-    )
+def plan_revision(state: SharedMDDState, *, model=None, config=None, on_progress=None) -> RevisionAudit:
+    events, claims = discussion_inputs(state)
+    if not events or not claims:
+        plan = RevisionPlan(
+            dependencies=[], unchanged=list(events), stop_reason="没有可配对的变化事件与既有判断。"
+        )
+    else:
+        with managed_specialist_model("independent", model, config) as (resolved, params):
+            agent = Agent(
+                resolved,
+                output_type=RevisionPlan,
+                retries=params.max_retries,
+                capabilities=[
+                    reference_choices("claim", choices=claims),
+                    reference_choices("event", "unchanged", choices=events),
+                ],
+                system_prompt=Path(__file__).with_name("prompts").joinpath("revision.md").read_text(),
+            )
+
+            @agent.output_validator
+            def check(result: RevisionPlan) -> RevisionPlan:
+                validate_plan(result, events, claims)
+                return result
+
+            payload = {
+                "claims": claims,
+                "events": {k: v.model_dump(exclude_none=True) for k, v in events.items()},
+                "ct_availability": state.ct_availability,
+            }
+            plan = run_agent_sync(
+                agent,
+                json.dumps(payload, ensure_ascii=False),
+                usage_limits=UsageLimits(request_limit=params.max_retries + 1),
+                model_settings=params.model_settings(),
+                label="independent:revision",
+                on_progress=on_progress,
+            ).output
+    validate_plan(plan, events, claims)
+    return RevisionAudit(events=events, claims=claims, plan=plan)
+
+
+def _cited_records(views: CaseViews, role: str, claims: dict[str, str]) -> dict[str, str]:
+    """原判断可以早于当前署名。只投影该版本实际所引、接收科原本可见的已回报记录。"""
+    view = {"pulmonology": views.pulmonology_view, "rheumatology": views.rheumatology_view}[role]
+    cited = set()
+    for ref, value in claims.items():
+        if ref.split(".")[0] != role:
+            raise ValueError("复议只能附本科原判断")
+        if ref.count(".") == 2:
+            candidate = DifferentialCandidate.model_validate_json(value)
+            cited.update(candidate.supporting_fact_ids)
+            cited.update(candidate.opposing_fact_ids)
+    return {
+        f.fact_id: f.content for f in view.clinical_facts
+        if f.fact_id in cited and f.polarity != "pending"
+    }
+
+
+def revision_queries(
+    state: SharedMDDState, audit: RevisionAudit, *, views: CaseViews | None = None,
+) -> list[TargetedQuery]:
+    """每项来源每科只送一次。只转交实际材料及该科自己的判断，隔离评审建议。"""
+    validate_plan(audit.plan, audit.events, audit.claims)
+    if views is not None and views.case_id != state.case_id:
+        raise ValueError("复议与临床视图病例不符")
+    owners = defaultdict(list)
+    for dep in audit.plan.dependencies:
+        if dep.action == "reassess":
+            owners[dep.event, dep.claim.split(".")[0]].append(dep.claim)
+    used = {q.query_id for rnd in state.arbitration_rounds for q in rnd.dispatched_queries}
+    used.update(state.source_facts)
+    used.update(state.pending_facts)
+    result = []
+    for (key, role), refs in sorted(owners.items()):
+        e = audit.events[key]
+        qid = f"rev.{key}.{role}"
+        while qid in used:
+            qid += ".review"
+        used.add(qid)
+        context = {
+            "来源问题": e.query_id,
+            "核查内容": e.question,
+            "结论": e.status,
+            "答复": e.content,
+            "依据": e.facts,
+            "本科既有判断": {k: audit.claims[k] for k in refs},
+        }
+        question = "结合这份答复，原判断中的哪些依据仍然成立？说明保留或修订的理由，并同步本科意见。受限或未记录只说明证据边界。"
+        if views is not None:
+            context["本科所引病历原文"] = _cited_records(views, role, context["本科既有判断"])
+            question = (
+                "这份答复实际改变了原判断的哪个前提？对照本科记录，分清新核实的内容、未改变的原始条件及仍待查的部分。"
+                "检查受限或未记录只说明证据边界。套用判据时分别写明患者原始表述与所需条件，"
+                "保留事件、时间、数值、单位及近似程度，不能由判据反推病程或测量值。"
+                "说明维持或修订判断的理由、哪些行动受影响，并同步本科意见。"
+            )
+        result.append(
+            TargetedQuery(
+                query_id=qid,
+                target_specialty=role,
+                source_specialties=[e.role],
+                question=question,
+                objective_context=json.dumps(context, ensure_ascii=False),
+            )
+        )
+    return result
+
+
+def verify_updates(audit: RevisionAudit, updates: list[Disposition]) -> None:
+    required = {(d.event, d.claim) for d in audit.plan.dependencies}
+    if {(i.event, i.claim) for i in updates} != required or len(updates) != len(required):
+        raise ModelRetry(f"请逐项交代下列依赖的处理及行动条件，每项一次 {sorted(required)}。")
+
+
+def premise_inputs(
+    state: SharedMDDState, views: CaseViews,
+    queries: list[TargetedQuery], responses: list[QueryResponse],
+) -> dict:
+    """只核对复议回执能否从本次答复和本科所引病历推出，隔离评估者建议与其他科意见。"""
+    if views.case_id != state.case_id:
+        raise ValueError("复议与临床视图病例不符")
+    answers = {(r.query_id, r.target_specialty): r for r in responses}
+    if len(answers) != len(responses):
+        raise ValueError("复议回执重复")
+    items = {}
+    for q in queries:
+        if q.query_id in items or (q.query_id, q.target_specialty) not in answers:
+            raise ValueError("复议回执与派发不符")
+        context = json.loads(q.objective_context)
+        role = q.target_specialty
+        reply = answers.pop((q.query_id, role))
+        prior = state.latest_opinions[role]
+        selected = context["本科所引病历原文"]
+        if selected != _cited_records(views, role, context["本科既有判断"]):
+            raise ValueError("复议所附原文与接收科视图不一致")
+        # 同一次问诊常分为主诉和逐项记录，不能只看一个候选的局部引用。
+        visible = {"pulmonology": views.pulmonology_view, "rheumatology": views.rheumatology_view}[role]
+        cited = set(collect_opinion_fact_ids(prior)) | set(reply.supporting_fact_ids) | set(selected)
+        items[q.query_id] = {
+            "本科此前判断": context["本科既有判断"],
+            "本科此前摘要": prior.clinical_summary,
+            "原答复状态": context["结论"],
+            "原答复": context["答复"],
+            "所引病历": {
+                f.fact_id: f.content for f in visible.clinical_facts
+                if f.fact_id in cited and f.polarity != "pending"
+            },
+            "复议答复": reply.answer,
+        }
+    if answers:
+        raise ValueError("多余的复议回执")
+    return items
+
+
+def verify_checks(items: dict, checks: list[PremiseCheck]) -> None:
+    if len(items) != len(checks) or set(items) != {x.query_id for x in checks}:
+        raise ModelRetry("每个实际复议问题核对一次。")
+    for check in checks:
+        item = items[check.query_id]
+        concern = check.concern
+        if concern is None:
+            continue
+        if concern.statement not in item["复议答复"] or not any(
+            concern.source in s for s in [item["原答复"], *item["所引病历"].values()]
+        ):
+            raise ModelRetry(
+                f"{check.query_id} 的 statement 和 source 须分别逐字摘录自该条复议答复、原答复或所引病历，保留标点和空格。"
+            )
+
+
+def check_premises(
+    state: SharedMDDState, views: CaseViews, queries: list[TargetedQuery], responses: list[QueryResponse],
+    *, model=None, config=None, on_progress=None,
+) -> list[PremiseCheck]:
+    items = premise_inputs(state, views, queries, responses)
+    if not items:
+        return []
     with managed_specialist_model("independent", model, config) as (resolved, params):
         agent = Agent(
-            model=resolved, output_type=IndicationReview,
-            capabilities=[reference_choices("gap_id", choices=items)],
-            system_prompt=prompt, retries=params.max_retries,
+            resolved, output_type=PremiseChecks, retries=params.max_retries,
+            capabilities=[reference_choices("query_id", choices=items)],
+            system_prompt=Path(__file__).with_name("prompts").joinpath("premises.md").read_text(),
         )
+
         @agent.output_validator
-        def _validate_selection(review: IndicationReview) -> IndicationReview:
-            seen = set()
-            for choice in review.indications:
-                if choice.gap_id in seen or choice.gap_id not in items:
-                    raise ModelRetry("每个已给出的检查编号仅可选择一次。")
-                seen.add(choice.gap_id)
-                sources = pending.get(choice.gap_id)
-                if (sources and choice.item != items[choice.gap_id]["item"]
-                        and not any(choice.item in source for source in sources)):
-                    raise ModelRetry("核查项目须保留原名或选取原文明确包含的子项，不能替换为其他检查。")
-                if (sources and choice.finding != items[choice.gap_id]["finding"]
-                        and not any(choice.finding in source for source in sources)):
-                    raise ModelRetry("更换在途项目的观察对象时，只能选取原文明确包含的指标。")
-                if items[choice.gap_id] != {"item": choice.item, "finding": choice.finding}:
-                    if not choice.result or not choice.feasibility:
-                        raise ModelRetry("改变项目或观察对象时，须同时给出该单项的假设结果与可行条件。")
-            return review
+        def check(result: PremiseChecks) -> PremiseChecks:
+            verify_checks(items, result.checks)
+            return result
 
-        return run_agent_sync(
-            agent, json.dumps({**snapshot, "candidates": items}, ensure_ascii=False, separators=(",", ":")),
-            model_settings=params.model_settings(),
-            usage_limits=UsageLimits(request_limit=max(2, params.max_retries + 2)),
-            label="independent:mechanism_c:indications", on_progress=on_progress,
-        ).output.indications
+        result = run_agent_sync(
+            agent, json.dumps(items, ensure_ascii=False),
+            usage_limits=UsageLimits(request_limit=params.max_retries + 1),
+            model_settings=params.model_settings(), label="independent:premises", on_progress=on_progress,
+        ).output
+    verify_checks(items, result.checks)
+    return result.checks
 
 
-def _focused_gaps(
-    candidates: Sequence[PartitionedGapItem], indications: Sequence[DiagnosticIndication] | None,
-) -> list[PartitionedGapItem]:
-    if indications is None:
-        return list(candidates)
-    selected = {i.gap_id: i for i in indications}
-    focused = []
-    for g in candidates:
-        if not (i := selected.get(g.gap_id)):
-            continue
-        update = {"rationale": i.reason}
-        if (i.item, i.finding) != (g.item, g.finding):
-            update.update(item=i.item, finding=i.finding, result=i.result, feasibility=i.feasibility, cited_guidelines=[])
-        focused.append(g.model_copy(update=update))
-    return focused
+def verify_resolutions(audit: RevisionAudit, resolutions: list[PremiseResolution]) -> None:
+    required = {c.query_id for c in audit.checks if c.concern}
+    if len(resolutions) != len(required) or {r.review_id for r in resolutions} != required:
+        raise ModelRetry(f"只需核对实际提出的复议疑点，每项一次 {sorted(required)}。")
 
 
-def _workup(gap: PartitionedGapItem) -> RecommendedWorkup:
-    name = workup_name(gap.item, is_pending=gap.is_pending)
-    note = gap.feasibility
-    if gap.bucket == "diagnostic":
-        category, impact = "diagnostic", "复评主要诊断"
-    elif gap.bucket == "treatment_safety":
-        category, impact = "safety_baseline", "决定处置时机"
-    else:
-        category, impact = "auxiliary_followup", "复评当前严重度和处置需求"
-        if gap.bucket == "infeasible" and not gap.is_pending:
-            name = f"复评{gap.item}的安全条件及替代办法"
-            note = f"暂缓原项目，优先复评。{note}"
-            impact = "明确可行的核查途径"
-    return RecommendedWorkup(
-        item=name,
-        category=category,
-        priority="essential",
-        urgent=gap.urgent,
-        purpose=gap.rationale,
-        expected_impact=impact,
-        feasibility_note=note,
-        cited_guidelines=gap.cited_guidelines,
-    )
-
-
-def conflict_review_options(audit: GatingAuditResult) -> dict[str, RecommendedWorkup]:
-    """原有分歧可能在压力测试前后都存在。候选仅含可行且尚未安排的诊断核查。"""
-    if audit.locked_stage != 2 or not audit.has_unresolved_core_conflict:
-        return {}
-    # 未进入病因压力测试的候选仍可能直接解决分歧。已有安排不再重复提供。
-    focused = {g.gap_id: g for g in _focused_gaps(audit.partitioned_gaps, audit.indications)}
-    used = set(audit.minimal_flipping_set) | {g.item for g in audit.partitioned_gaps if g.urgent}
-    options = {}
-    for original in audit.partitioned_gaps:
-        g = focused.get(original.gap_id, original)
-        if g.bucket == "diagnostic" and not g.urgent and g.item not in used:
-            options[g.gap_id] = _workup(g).model_copy(update={"priority": "targeted"})
-            used.add(g.item)
-    return options
-
-
-def run_mechanism_c_gating(
-    state: SharedMDDState,
-    *,
-    age: str | None = None,
-    prior_retrieval_traces: Sequence[RetrievalResult] = (),
-    model: Model | None = None,
-    config: LLMConfig | LLMParams | None = None,
-    independent_assessment: DiagnosticAxisState | None = None,
-    reused_baseline: bool = False,
-    independent_model: Model | None = None,
-    independent_config: LLMConfig | LLMParams | None = None,
-    retriever: GuidelineRetriever | None = None,
-    max_steps: int | None = None,
-    on_progress: ProgressCallback | None = None,
-) -> MechanismCGatingRunResult:
-    merged = state.merged_evidence
-    if merged is None:
-        raise ValueError("执行机制 C 门控前必须先完成全局证据合并")
-    kwargs = dict(model=model, config=config, on_progress=on_progress)
-    probe_args = dict(
-        model=independent_model, config=independent_config, on_progress=on_progress
-    )
-    index = observation_index(state)
-    snapshot = build_anchor_free_evidence_snapshot(state, index)
-    baseline = independent_assessment or run_boundary_probe(snapshot, **probe_args)
-    if age is None:
-        age = state.base_anchors.age
-    conflicts = {
-        c.conflict_id: c for c in [*state.conflicts, *merged.updated_conflicts]
+def independent_material(state: SharedMDDState, records: dict[str, str]) -> dict:
+    """只读已共享观察、可选解释的名称和疑点引文，不给原排序、主持人结论或建议方向。"""
+    audit = state.revision
+    assert audit is not None
+    observations = {}
+    options = set()
+    for role, opinion in sorted(state.latest_opinions.items()):
+        for i, obs in enumerate(opinion.objective_findings, 1):
+            facts = [fid for fid in obs.supporting_fact_ids if fid not in state.pending_facts]
+            if facts and len(facts) == len(obs.supporting_fact_ids):
+                observations[f"{role}.f{i}"] = {"text": obs.statement, "facts": facts}
+        options.update(d.diagnosis for d in opinion.differential_diagnoses)
+    for fid, text in sorted(records.items()):
+        if fid not in state.pending_facts:
+            observations[f"record.{fid}"] = {"text": text, "facts": [fid]}
+    probes = {
+        c.query_id: c.concern.model_dump(include={"statement", "source"})
+        for c in audit.checks if c.concern
     }
-    disputed = {k: c for k, c in conflicts.items() if c.is_core and not c.resolved}
-    cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-    with cm as active_retriever:
-        deps = SpecialistRagDeps(retriever=active_retriever, population_group=infer_population_group(age))
-        draft = _review_evidence(
-            state, baseline, index, disputed, deps=deps, prior_retrieval_traces=prior_retrieval_traces,
-            max_steps=max_steps, **kwargs,
-        )
-    review = draft.review
-    pattern = draft.pattern_review
-    if pattern and not (state.has_hrct and all(
-        k in index and "radiology" in index[k].sources for k in pattern.imaging_ids
-    )):
-        pattern = None
-    if pattern:
-        if pattern.pattern != "混合型":
-            pattern.components = []
-        elif len(set(pattern.components)) < 2:
-            # 缺少独立的组成依据时沿用合并判断。
-            pattern = None
-    anchor = None
-    if review and review.challenge != "refuted":
-        observations = [index[k] for k in review.supporting_ids]
-        anchor = DiagnosticConclusion(
-            diagnosis=review.diagnosis,
-            priority="primary",
-            support_strength=review.support_strength,
-            rationale=review.rationale,
-            limiting_points=review.limiting_points,
-            supporting_fact_ids=list(
-                dict.fromkeys(
-                    fid for e in observations for fid in e.supporting_fact_ids
-                )
-            ),
-            supporting_specialties=list(
-                dict.fromkeys(spec for e in observations for spec in e.sources)
-            ),
-            cited_guidelines=review.cited_guidelines,
-        )
-    # 生成时采用严格契约，进入团队状态后统一为可兼容历史的审计类型。
-    partition = [PartitionedGapItem.model_validate(g.model_dump()) for g in draft.items]
-    diagnostic = [g for g in partition if g.bucket == "diagnostic"]
-    safety = [g for g in partition if g.bucket == "treatment_safety"]
-    # 只把本次判断实际采用、且仍能追溯的依据用于消解。保留合并时的原始记录。
-    resolutions = []
-    if anchor and review and review.challenge == "resolved":
-        considered = set(review.supporting_ids + review.opposing_ids + review.competing_ids)
-        for resolution in draft.resolutions:
-            key = resolution.conflict_id
-            if key in disputed and considered.issuperset(resolution.evidence_ids):
-                conflicts[key] = disputed.pop(key).model_copy(update={
-                    "resolved": True, "resolution_note": resolution.resolution_note,
-                })
-                resolutions.append(resolution)
-    unresolved = list(disputed.values())
-    viable = anchor is not None
-    sufficient = bool(
-        review
-        and review.discriminating_ids
-        and (
-            review.challenge == "resolved"
-            or (review.challenge is None and not review.competing_ids and not review.opposing_ids)
-        )
-    )
+    return {"observations": observations, "options": sorted(options), "probes": probes}
 
-    def pressure_changes(results):
-        # 对照必须是同一独立评估者在真实资料上的回答，不能把原有分歧算成检查的影响。
-        reviewed = baseline.model_copy(update={"primary_etiology": anchor.diagnosis})
-        *axes, disagreement = compare_states(
-            baseline, [*results, reviewed], check_pattern=state.has_hrct, **probe_args,
-        )
-        if "primary_etiology" in disagreement:
-            # 原本倾向其他病因时，转向主持人认可的方向或削弱竞争解释均不构成推翻。
-            changed = [i for i, diff in enumerate(axes) if "primary_etiology" in diff]
-            against = compare_states(
-                reviewed, [results[i] for i in changed], check_pattern=False, **probe_args,
-            )
-            for diff in axes:
-                if "anchor_stable" in diff:
-                    diff.remove("anchor_stable")
-            for i, diff in zip(changed, against, strict=True):
-                if "primary_etiology" not in diff:
-                    axes[i].remove("primary_etiology")
-        return axes
 
-    def inject(group):
-        # 仅代入检查能直接返回的观察，隔离主持人假设、诊断倾向和缺口解释。
-        return {
-            **snapshot,
-            "additional_observations": [
-                {"finding": g.finding, "result": g.result} for g in group
+def verify_fresh_review(data: dict, review: FreshReview) -> None:
+    observations = data["observations"]
+    probes = data["probes"]
+    if sorted(c.review_id for c in review.withdrawals) != sorted(probes):
+        raise ModelRetry(f"只逐项回应实际 probes，各一次 {sorted(probes)}。")
+    if review.forecast and set(review.forecast.observations) - observations.keys():
+        raise ModelRetry("分流依据只选 observations 中实际给出的编号。")
+    for row in review.withdrawals:
+        if set(row.grounds) - observations.keys() or ((row.residual == "sufficient") != bool(row.grounds)):
+            raise ModelRetry("撤去后仍有充分支持须引实际的另一项观察。其余情况 grounds 留空。")
+        # 禁止把被撤去引文的原样转录或同一材料的另一条转录当独立证据。
+        issue = probes[row.review_id]
+        excluded = set()
+        for entry in observations.values():
+            if any(t in entry["text"] or entry["text"] in t for t in issue.values()):
+                excluded.update(entry["facts"])
+        if any(excluded.intersection(observations[k]["facts"]) for k in row.grounds):
+            raise ModelRetry(f"{row.review_id} 不能将被撤去的原话或同来源记录作为独立 grounds。")
+
+
+def review_without_ranking(state: SharedMDDState, records: dict, *, model=None, config=None, on_progress=None):
+    data = independent_material(state, records)
+    if not data["probes"] and not data["observations"]:
+        return None
+    with managed_specialist_model("independent", model, config) as (resolved, params):
+        agent = Agent(
+            resolved, output_type=FreshReview, retries=params.max_retries,
+            system_prompt=Path(__file__).with_name("prompts").joinpath("withdrawal.md").read_text(),
+            capabilities=[
+                reference_choices("review_id", choices=data["probes"]),
+                reference_choices("grounds", "observations", choices=data["observations"]),
             ],
-        }
-
-    def record(group, result, axes) -> GapFlipProbeRecord:
-        return GapFlipProbeRecord(
-            gap_id="+".join(g.gap_id for g in group),
-            item="、".join(g.item for g in group),
-            worst_case_hypothesis="；".join(g.worst_case_hypothesis for g in group),
-            flipped=bool(PRIMARY_AXES.intersection(axes)),
-            baseline_etiology=baseline.primary_etiology,
-            perturbed_etiology=result.primary_etiology,
-            baseline_pattern=baseline.imaging_pattern or "",
-            perturbed_pattern=result.imaging_pattern or "",
-            anchor_stable=result.anchor_stable,
-            flipped_axes=axes,
-            rationale=result.rationale,
         )
 
-    indications = None
-    if diagnostic and (viable or len(diagnostic) > 1):
-        indications = _review_indications(snapshot, diagnostic, **probe_args)
-    selected = _focused_gaps(diagnostic, indications)
-    singles = []
-    joint = []
-    decisive = []
-    if viable and selected:
-        results = run_boundary_probes_batch(
-            [
-                (inject([g]), f"independent:mechanism_c:probe_{g.gap_id}")
-                for g in selected
-            ],
-            **probe_args,
-        )
-        comparisons = pressure_changes(results)
-        singles = [
-            record([g], r, axes)
-            for g, r, axes in zip(selected, results, comparisons, strict=True)
-        ]
-        decisive = [g for g, p in zip(selected, singles, strict=True) if p.flipped]
+        @agent.output_validator
+        def check(result: FreshReview) -> FreshReview:
+            verify_fresh_review(data, result)
+            return result
 
-        def changes(group):
-            result = run_boundary_probe(
-                inject(group), label="independent:mechanism_c:probe_joint", **probe_args
-            )
-            axes = pressure_changes([result])[0]
-            joint.append(record(group, result, axes))
-            return joint[-1].flipped
-
-        if not decisive and len(selected) > 1 and changes(selected):
-            decisive = selected.copy()
-            for gap in selected:
-                if len(decisive) <= 2:
-                    break  # 单项已测过。
-                trial = [g for g in decisive if g != gap]
-                if changes(trial):
-                    decisive = trial
-
-    essential = [g.item for g in decisive]
-    conflict = bool(unresolved)
-    stage, reason = determine_locked_stage(
-        anchor_stable=sufficient,
-        has_moderate_or_strong_candidate=anchor is not None and anchor.support_strength != "weak",
-        has_weak_candidate=anchor is not None and anchor.support_strength == "weak",
-        has_unresolved_core_conflict=conflict,
-        minimal_flipping_set=essential,
-    )
-    # 紧急性独立于病因鉴别价值。不可行时只复评条件，不要求执行原检查。
-    workups = [_workup(g) for g in partition if g.urgent]
-    workups.extend(_workup(g) for g in decisive if not g.urgent)
-    basic_options = {
-        g.gap_id: _workup(g) for g in selected if stage == 1 and not g.urgent
-    }
-    needs_review = (stage == 1 and not basic_options and not workups) or (
-        stage == 2 and not decisive
-    )
-    if needs_review:
-        topic = "、".join(c.topic for c in unresolved)
-        if not topic:
-            topic = (
-                "、".join(anchor.limiting_points) or anchor.diagnosis
-                if anchor
-                else "肺部病变的依据与可行的检查条件"
-            )
-        workups.append(
-            RecommendedWorkup(
-                item="多学科复核",
-                priority="essential" if stage == 1 else "targeted",
-                category="auxiliary_followup",
-                purpose=f"请相关专科结合现有资料复核{topic}。",
-                expected_impact="明确下一步病因判断所需的依据。",
-                feasibility_note="结合现有记录与患者耐受性确定下一步安排。",
-            )
-        )
-    handoff = [workup_name(g.item, is_pending=g.is_pending) for g in safety]
-    audit = GatingAuditResult(
-        observations=list(index.values()),
-        baseline_state=baseline,
-        review=review,
-        pattern_review=pattern,
-        resolutions=resolutions,
-        reused_baseline=reused_baseline,
-        partitioned_gaps=partition,
-        indications=indications,
-        diagnostic_probes=singles,
-        joint_probes=joint,
-        joint_worst_case_checked=bool(joint),
-        joint_worst_case_flipped=bool(joint and joint[0].flipped),
-        minimal_flipping_set=essential,
-        safety_handoff_gaps=handoff,
-        has_unresolved_core_conflict=conflict,
-        locked_stage=stage,
-        locking_rationale=reason,
-        probes_used=int(not reused_baseline) + len(singles) + len(joint),
-    )
-    constraints = GatingConstraints(
-        locked_stage=stage,
-        minimal_flipping_set=essential,
-        workups=workups,
-        basic_options=basic_options,
-        conflict_options=conflict_review_options(audit),
-        safety_handoff_gaps=handoff,
-        locking_rationale=reason,
-    )
-    reviewed = merged.model_copy(
-        update={
-            "updated_conflicts": list(conflicts.values()),
-            "working_diagnosis": anchor,
-            "working_pattern": pattern.pattern if pattern else merged.working_pattern,
-            "pattern_components": pattern.components if pattern else merged.pattern_components,
-            "etiology_limitation": "" if anchor else merged.etiology_limitation,
-        }
-    )
-    result = synthesize_gating_decision(
-        state.model_copy(update={"merged_evidence": reviewed, "conflicts": reviewed.updated_conflicts}),
-        age=age,
-        prior_retrieval_traces=[*prior_retrieval_traces, *deps.retrieval_trace],
-        gating_constraints=constraints,
-        retriever=retriever,
-        max_steps=max_steps,
-        **kwargs,
-    )
-    return MechanismCGatingRunResult(
-        decision=result.decision, retrieval_trace=[*deps.retrieval_trace, *result.retrieval_trace], audit=audit,
-        conflicts=reviewed.updated_conflicts,
-    )
+        result = run_agent_sync(
+            agent, json.dumps(data, ensure_ascii=False), usage_limits=UsageLimits(request_limit=params.max_retries+1),
+            model_settings=params.model_settings(), label="independent:withdrawal", on_progress=on_progress,
+        ).output
+    verify_fresh_review(data, result)
+    return result
