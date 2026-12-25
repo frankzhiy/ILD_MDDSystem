@@ -13,7 +13,7 @@ from agents.specialist_runtime import (
     validate_chunk_ids,
 )
 from llm.client import run_agent_sync
-from mdd_orchestrator.chair import DEBIAS_QUERY_RE, _register_chair_rag_tool, compact_findings
+from mdd_orchestrator.chair import DEBIAS_QUERY_RE, _register_chair_rag_tool
 from mdd_orchestrator.strategy_materials import (
     STANCE, analysis_input, digest, initial_patterns, names, role_sources, shared_facts,
 )
@@ -194,13 +194,8 @@ def _analyze(task, action_id, version, state, history, judgment, retriever, role
             validate_chunk_ids(output.cited_chunk_ids, ctx.deps.retrieval_trace)
             return output
 
-        # 只压缩已获准的投影。独立重评不会从完整署名重新引入材料。
-        prompt_data = data
-        if "signed" in data:
-            prompt_data = {**data, "signed": {role: compact_findings(op) for role, op in data["signed"].items()}}
         result = run_agent_sync(
-            agent, json.dumps(prompt_data, ensure_ascii=False, separators=(",", ":")),
-            deps=deps, model_settings=params.model_settings(),
+            agent, json.dumps(data, ensure_ascii=False), deps=deps, model_settings=params.model_settings(),
             usage_limits=UsageLimits(request_limit=None),
             label=f"{role}:strategy:{task.method}:{action_id}", on_progress=on_progress,
         ).output

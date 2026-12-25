@@ -37,7 +37,6 @@ from pydantic_ai.messages import (
     OutputToolResultEvent,
     PartStartEvent,
 )
-from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
@@ -47,7 +46,6 @@ from pydantic_ai.usage import RunUsage
 
 from configs.llm_config import LLMConfig, load_llm_config
 from llm.checkpoint import current_journal
-from llm.schema_compaction import compact_output_tools
 from schemas.mdd_decision import LLMCallMetrics
 
 OutputT = TypeVar("OutputT")
@@ -231,16 +229,6 @@ def _record_run_metrics(
     return metrics
 
 
-class _ChatModel(OpenAIChatModel):
-    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
-        return compact_output_tools(super().customize_request_parameters(model_request_parameters))
-
-
-class _ResponsesModel(OpenAIResponsesModel):
-    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
-        return compact_output_tools(super().customize_request_parameters(model_request_parameters))
-
-
 def create_model(
     config: LLMConfig | None = None,
     *,
@@ -267,12 +255,13 @@ def create_model(
         else OpenAIProvider(openai_client=openai_client)
     )
     profile = provider.model_profile(cfg.model)
-    # 原生适配器先处理 strict 和模型兼容性，再仅在云端的输出工具内共享相同约束。
     if profile and profile.get("openai_chat_function_tools_require_reasoning_off", False):
-        model_type = OpenAIResponsesModel if cfg.provider == "ollama" else _ResponsesModel
+        model: OpenAIChatModel | OpenAIResponsesModel = OpenAIResponsesModel(
+            cfg.model, provider=provider
+        )
     else:
-        model_type = OpenAIChatModel if cfg.provider == "ollama" else _ChatModel
-    return model_type(cfg.model, provider=provider), cfg
+        model = OpenAIChatModel(cfg.model, provider=provider)
+    return model, cfg
 
 
 def _supports_streaming(model: object) -> bool:

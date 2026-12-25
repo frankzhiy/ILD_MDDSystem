@@ -381,29 +381,12 @@ def validate_guideline_citations(
     return output.model_copy(update={"cited_guidelines": aligned_citations})
 
 
-def compact_rows(data: dict, field: str) -> dict:
-    """只对已经授权、列一致的多条记录合并表头，值与引用始终留在原行。"""
-    rows = data.get(field, [])
-    if len(rows) < 3 or any(row.keys() != rows[0].keys() for row in rows[1:]):
-        return data
-    columns = list(rows[0])
-    return {**data, field: {
-        "columns": columns, "rows": [[row[key] for key in columns] for row in rows],
-    }}
-
-
-def clinical_record_json(view: dict) -> str:
-    """只改变出站表示。极性、来源路径、数值及比较符与事实编号逐行对应。"""
-    field = "pathology_facts" if "pathology_facts" in view else "clinical_facts"
-    return json.dumps(compact_rows(view, field), ensure_ascii=False, separators=(",", ":"))
-
-
 def format_prior_opinion(opinion: SpecialistOpinion) -> str:
     """复核时按本次所见序号撤回，避免相同措辞误删其它部位的发现。"""
     data = opinion.model_dump(exclude_defaults=True)
     for n, finding in enumerate(data.get("objective_findings", []), 1):
         finding["序号"] = n
-    return json.dumps(compact_rows(data, "objective_findings"), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 _PENDING_ASSERTION = re.compile(
@@ -532,9 +515,9 @@ def align_recheck_result(
     )
 
 
-def targeted_query_payload(queries: Sequence[TargetedQuery]) -> list[dict]:
-    """模型输入和科研记录共用同一组已获准的核查字段。"""
-    return [
+def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
+    """将待核查问题格式化为去偏置的临床核查包。"""
+    payload = [
         {
             "query_id": query.query_id,
             "intent": query.intent,
@@ -545,10 +528,7 @@ def targeted_query_payload(queries: Sequence[TargetedQuery]) -> list[dict]:
         }
         for query in queries
     ]
-
-
-def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
-    return json.dumps(targeted_query_payload(queries), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def run_clinical_recheck_session(
@@ -619,7 +599,7 @@ def run_clinical_recheck_session(
 
         user_prompt = (
             f"case_id: {case_id}\n\n"
-            f"clinical_record:\n{clinical_record_json(view)}\n\n"
+            f"clinical_record:\n{view_json}\n\n"
             f"prior_opinion:\n{format_prior_opinion(prior_opinion)}\n\n"
             f"targeted_queries:\n{format_targeted_queries(queries)}"
         )

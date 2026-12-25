@@ -15,7 +15,6 @@ from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.specialist_runtime import (
-    compact_rows,
     validate_patient_description,
     fact_choices,
     reference_choices,
@@ -33,7 +32,6 @@ from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
 from schemas.mdd_state import (
     ConflictRecord,
-    DiagnosticConclusion,
     GatingDecision,
     GatingDraft,
     EstablishedPhenotype,
@@ -326,29 +324,14 @@ def _align_and_validate_conflicts(
     return aligned
 
 
-def compact_findings(opinion: dict) -> dict:
-    return compact_rows(opinion, "objective_findings")
-
-
 def _serialize_opinions(state: SharedMDDState) -> dict[str, Any]:
     return {
-        specialty: compact_findings(opinion.model_dump(exclude={"case_id", "specialty"}, exclude_defaults=True))
+        specialty: opinion.model_dump(exclude={"case_id", "specialty"}, exclude_defaults=True)
         for specialty, opinion in state.latest_opinions.items()
     }
 
 
-def evidence_payload(fields: dict, *, ordered: Sequence[DiagnosticConclusion] = ()) -> dict:
-    """仅移除综合顶层未填写的可选项，不影响嵌套的反证、分歧和否定状态。"""
-    first = next((item for item in ordered if item.priority == "primary"), None)
-    result = {key: value for key, value in fields.items() if value not in (None, [], {}, "")}
-    if first is not None and result.get("working_diagnosis") == first.model_dump():
-        del result["working_diagnosis"]
-    return result
-
-
-def _serialize_gating_payload(
-    state: SharedMDDState, *, ordered: Sequence[DiagnosticConclusion] = (),
-) -> dict[str, Any]:
+def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
     """精简裁决阶段输入，去掉重复快照与空字段，保留全部有效证据与溯源编号。"""
     assert state.merged_evidence is not None
     compact_opinions: dict[str, Any] = {}
@@ -362,9 +345,9 @@ def _serialize_gating_payload(
             },
             exclude_none=True,
         )
-        compact_opinions[specialty] = compact_findings({
+        compact_opinions[specialty] = {
             k: v for k, v in dumped.items() if v != [] and v != ""
-        })
+        }
 
     recheck_responses: list[dict[str, Any]] = []
     for rnd in state.arbitration_rounds:
@@ -393,7 +376,7 @@ def _serialize_gating_payload(
         "base_anchors": state.base_anchors.model_dump(exclude_none=True),
         "source_facts": _board_records(state, collect_board_fact_ids(state)),
         "latest_opinions": compact_opinions,
-        "merged_evidence": evidence_payload(state.merged_evidence.model_dump(), ordered=ordered),
+        "merged_evidence": state.merged_evidence.model_dump(exclude_none=True),
     }
     if state.ct_availability:
         payload["ct_availability"] = state.ct_availability

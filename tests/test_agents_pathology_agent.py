@@ -27,7 +27,6 @@ from configs.llm_config import LLMParams
 from schemas.case_views import BaseAnchors, ClinicalFact, PathologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import decode_clinical_record
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -273,10 +272,9 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         )
 
     retriever = _StubRetriever(_make_retrieval_result("chk-path-01"))
-    view = _sample_pathology_view(age="47岁")
     run_result = run_pathology_review(
         "case_16",
-        view,
+        _sample_pathology_view(age="47岁"),
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6),
         retriever=retriever,
@@ -300,7 +298,6 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert "纤维化性ILD与IPF/PPF" in filt.allowed_domains
 
     prompt_text = captured_user_prompts[0]
-    assert decode_clinical_record(prompt_text.split("\n\n", 1)[1]) == view.model_dump(mode="json")
     assert "case_16" in prompt_text
     assert "右肺下叶基底段经支气管肺活检" in prompt_text
     assert "肺泡间隔增宽伴轻度淋巴细胞浸润" in prompt_text

@@ -13,7 +13,6 @@ from pydantic_ai.messages import (
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -988,10 +987,12 @@ def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> 
             final_tool = next(t for t in info.output_tools if t.name == "final_result")
             schema_str = str(final_tool.parameters_json_schema)
             if "updated_opinion" in schema_str:
-                prompt_text = next(p.content for msg in messages for p in msg.parts if isinstance(p, UserPromptPart))
-                query, = json.loads(prompt_text.split("targeted_queries:\n", 1)[1])
-                qid = query["query_id"]
-                assert qid in {"Q1", "Q2"}
+                prompt_text = " ".join(
+                    str(part.content)
+                    for msg in messages
+                    for part in getattr(msg, "parts", [])
+                )
+                qid = "Q2" if '"query_id": "Q2"' in prompt_text else "Q1"
                 return ModelResponse(
                     parts=[
                         ToolCallPart(

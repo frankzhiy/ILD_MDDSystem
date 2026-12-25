@@ -571,7 +571,7 @@ def _build_user_prompt(
     ct_trace: Sequence[CTObservationRecord],
     quant_record: CTQuantRecord | None = None,
 ) -> str:
-    anchors_json = view.base_anchors.model_dump_json()
+    anchors_json = view.base_anchors.model_dump_json(indent=2)
     obs_block = format_observations(ct_trace)
     parts = [
         f"case_id: {case_id}",
@@ -696,7 +696,7 @@ def _build_recheck_user_prompt(
     queries: Sequence[TargetedQuery],
     quant_record: CTQuantRecord | None = None,
 ) -> str:
-    anchors_json = view.base_anchors.model_dump_json()
+    anchors_json = view.base_anchors.model_dump_json(indent=2)
     scan_block = "scan_metadata:\n" + format_scan_metadata_for_agent(series, quant_record, prior_ct_trace)
     obs_block = format_observations(prior_ct_trace)
     parts = [

@@ -12,7 +12,6 @@ from pydantic_ai.models import Model
 
 from agents import load_shared_mental_model
 from agents.specialist_runtime import (
-    clinical_record_json,
     GuidelineRetriever,
     SpecialistRagDeps,
     SpecialistRecheckRunResult,
@@ -176,7 +175,7 @@ def run_pulmonology_review(
             pending={f.fact_id: f.content for f in view.clinical_facts if f.polarity == "pending"},
             retries=params.max_retries,
         )
-        user_prompt = f"case_id: {case_id}\n\n{clinical_record_json(view.model_dump(mode='json'))}"
+        user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
         population_group = infer_population_group(view.base_anchors.age)
 
         cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
@@ -222,7 +221,7 @@ def run_pulmonology_recheck(
         role="pulmonology",
         case_id=case_id,
         age=view.base_anchors.age,
-        view_json=view.model_dump_json(),
+        view_json=view.model_dump_json(indent=2),
         prior_opinion=prior_opinion,
         queries=queries,
         system_prompt=build_system_prompt("recheck"),

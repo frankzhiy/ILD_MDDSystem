@@ -52,12 +52,6 @@ class Ratification(BaseModel):
     treatment_guidance: TreatmentGuidance | None = None
 
 
-class WorkupRatification(Ratification):
-    """前两阶段仅落实检查、复评或退回重新综合。"""
-
-    treatment_guidance: None = None
-
-
 class FinalResult(BaseModel):
     decision: GatingDecision | None = None
     reopen: NonBlank | None = None
@@ -146,7 +140,7 @@ def run_meta_final(
         raise ValueError("终判缺少对应路径的团队判断")
     if state.merged_evidence is None:
         raise ValueError("终判缺少已核对的综合判断")
-    payload = _serialize_gating_payload(state, ordered=reviewed.ordered_diagnoses if reviewed else ())
+    payload = _serialize_gating_payload(state)
     payload.pop("case_id", None)
     age = state.base_anchors.age
     prior = _applicable(prior_retrieval_traces, age, _shared_citations(state, reviewed))
@@ -168,7 +162,6 @@ def run_meta_final(
         reference_choices("chunk_id", choices=lambda deps: set(chunks) | deps.seen_chunk_ids),
     ]
     files = ["meta_final.md", "rag_tool.md"]
-    output = GatingDraft
     if reviewed is not None:
         payload["clinical_limits"] = list(outstanding)
         payload["unresolved"] = [dict(question=i.question, affects=i.affects, reason=i.reason, revisit=i.revisit)
@@ -179,17 +172,12 @@ def run_meta_final(
         })
         capabilities.append(reference_choices("item", choices=reviewed.action_items))
         files.append("meta_ratify.md")
-        output = Ratification if reviewed.reviewed_stage == 3 else WorkupRatification
-    else:
-        files.append("comparison.md")
-    prompt = _load_chair_prompt(*files)
-    if reviewed is None:
-        prompt += "\n" + ADMISSION_PROMPT
 
     with managed_specialist_model("chair", model, config) as (resolved, params):
         agent = Agent(
             model=resolved, deps_type=SpecialistRagDeps,
-            output_type=output, system_prompt=prompt,
+            output_type=Ratification if reviewed is not None else GatingDraft,
+            system_prompt=_load_chair_prompt(*files, "comparison.md") + "\n" + ADMISSION_PROMPT,
             capabilities=capabilities, retries=params.max_retries,
         )
         _register_chair_rag_tool(agent, allow_treatment=True)

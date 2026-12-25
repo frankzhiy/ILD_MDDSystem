@@ -457,7 +457,7 @@ def backfill_hrct_reading(
         parts.append(
             f"recheck_qa:\n{_format_recheck_qa_for_backfill(recheck_queries, recheck_responses)}"
         )
-    parts.append("所见与原始记录对照表\n" + json.dumps(findings, ensure_ascii=False, separators=(",", ":")))
+    parts.append("所见与原始记录对照表\n" + json.dumps(findings, ensure_ascii=False))
 
     run_result = run_agent_sync(
         agent,

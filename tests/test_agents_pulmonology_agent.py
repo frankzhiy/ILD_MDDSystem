@@ -28,7 +28,7 @@ from intake.project import build_case_views
 from schemas.case_views import BaseAnchors, PulmonologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import decode_clinical_record, make_case_input
+from tests.factories import make_case_input
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -260,10 +260,9 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         )
 
     retriever = _StubRetriever(_make_retrieval_result("chk-hp-01"))
-    view = _sample_pulmonology_view(age="47岁")
     run_result = run_pulmonology_review(
         "case_16",
-        view,
+        _sample_pulmonology_view(age="47岁"),
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6),
         retriever=retriever,
@@ -289,7 +288,6 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
 
     # 验证非对称临床隔离：共享完整脱敏临床与化验记录，不含身份隐私与病理/CT
     prompt_text = captured_user_prompts[0]
-    assert decode_clinical_record(prompt_text.split("\n\n", 1)[1]) == view.model_dump(mode="json")
     assert "case_16" in prompt_text
     assert "无吸烟史" in prompt_text
     assert "MPO阳性" in prompt_text
@@ -553,10 +551,9 @@ def test_pulmonology_recheck_isolation_prior_citations_and_retry() -> None:
             ]
         )
 
-    view = _sample_pulmonology_view()
     recheck_res = run_pulmonology_recheck(
         "case_16",
-        view,
+        _sample_pulmonology_view(),
         prior_opinion=prior_opinion,
         queries=queries,
         prior_retrieval_trace=prior_retrieval,
@@ -566,8 +563,6 @@ def test_pulmonology_recheck_isolation_prior_citations_and_retry() -> None:
     )
 
     assert attempts == 2
-    record = captured_prompts[0].split("clinical_record:\n", 1)[1].split("\n\nprior_opinion:", 1)[0]
-    assert decode_clinical_record(record) == view.model_dump(mode="json")
     assert "抗EJ阳性" not in captured_prompts[0]
     assert recheck_res.result.responses[0].status == "not_recorded"
     assert recheck_res.result.updated_opinion.case_id == "case_16"

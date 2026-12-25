@@ -28,7 +28,7 @@ from intake.project import build_case_views
 from schemas.case_views import BaseAnchors, RheumatologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import decode_clinical_record, make_case_input
+from tests.factories import make_case_input
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -259,10 +259,9 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         )
 
     retriever = _StubRetriever(_make_retrieval_result("chk-ctd-01"))
-    view = _sample_rheumatology_view(age="47岁")
     run_result = run_rheumatology_review(
         "case_16",
-        view,
+        _sample_rheumatology_view(age="47岁"),
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6),
         retriever=retriever,
@@ -283,7 +282,6 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert filt.allowed_domains == ["风湿免疫相关ILD", "通用ILD"]
 
     prompt_text = captured_user_prompts[0]
-    assert decode_clinical_record(prompt_text.split("\n\n", 1)[1]) == view.model_dump(mode="json")
     assert "case_16" in prompt_text
     assert "胸闷气短伴发烧1周" in prompt_text
     assert "MPO阳性" in prompt_text

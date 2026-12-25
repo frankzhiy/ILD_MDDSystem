@@ -6,7 +6,7 @@ from contextvars import copy_context
 import json
 
 from agents.specialist_runtime import (
-    collect_opinion_fact_ids, collect_valid_chunks_by_id, targeted_query_payload,
+    collect_opinion_fact_ids, collect_valid_chunks_by_id, format_targeted_queries,
     opinion_chunk_ids, recheck_history,
 )
 from mdd_orchestrator.chair import reassessment_queries
@@ -107,9 +107,7 @@ def recipient_inputs(batches, shared, raw_ct, views, ct_series):
             private["observations"] = {
                 r.obs_id: (r.prompt, r.text, is_usable_observation(r), getattr(r, "series_ref", None)) for r in raw_ct
             }
-        # metacognition-2 的收件材料摘要固定使用此编码，不随模型输入空白变化。
-        recorded = json.dumps(targeted_query_payload(queries), ensure_ascii=False, indent=2)
-        contents = [sorted(ids), private, recorded, shared.latest_opinions[role].model_dump()]
+        contents = [sorted(ids), private, format_targeted_queries(queries), shared.latest_opinions[role].model_dump()]
         result[role] = RecipientInput(
             query_ids=[q.query_id for q in queries], material_ids=sorted(ids), material_digest=digest(contents),
         )

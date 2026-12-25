@@ -21,7 +21,7 @@ from llm.checkpoint import shared_calls
 from llm.client import run_agent_sync
 from mdd_orchestrator.chair import (
     _align_and_validate_conflicts, _load_chair_prompt, _register_chair_rag_tool,
-    _serialize_opinions, compact_findings, evidence_payload, recheck_materials, specialty_choices,
+    _serialize_opinions, recheck_materials, specialty_choices,
 )
 from mdd_orchestrator.strategy_materials import digest, role_sources, shared_facts, source_groups
 from schemas.clinical_text import check_clinical_text
@@ -36,94 +36,55 @@ from schemas.protocol import GROUPS
 from tools.ragflow.retrieve import RetrievalFilter, select_documents
 
 
-def _output_contract(name: str, project: Callable[[dict], None]) -> PrepareOutputTools:
-    """按本次任务投影 SDK 工具副本，保留底层契约及后续调用所需的完整字段。"""
-    async def prepare(ctx, tools):
-        prepared = []
-        for tool in tools:
-            schema = deepcopy(tool.parameters_json_schema)
-            project(schema)
-            prepared.append(replace(tool, parameters_json_schema=schema))
-        return prepared
-
-    return PrepareOutputTools(prepare, id=name)
-
-
-def _synthesis_contract(has_receipts: bool):
-    """工作诊断由程序回填。没有上批答复时也无需填写处理情况。"""
-
-    def project(schema):
-        defs = schema["$defs"]
-        defs["EvidenceSynthesis"]["properties"].pop("working_diagnosis")
-        if not has_receipts:
-            schema["properties"].pop("uptake")
-            defs.pop("Uptake")
-
-    return _output_contract("synthesis_fields", project)
-
-
-def _review_contract(first: bool):
-    """首版没有前后差异，后续每版都保留完整的进展核对。"""
-
-    def project(schema):
-        defs = schema["$defs"]
-        fields = defs["Finding"]["properties"]
-        statuses = fields["status"]["enum"]
-        fields["status"]["enum"] = [s for s in statuses if (s == "initial") == first]
-        if first:
-            for key in ("relevance", "validity", "materiality"):
-                fields.pop(key)
-            defs.pop("Criterion")
-
-    return _output_contract("review_fields", project)
-
-
 def _task_contract(enabled, state, remaining, recipients, reply_ids):
     """只暴露启用的方法、可行收件方和当前版本内的合法引用。"""
     facts = state.facts
     issues = [i.id for i in state.issues]
     actionable = [i.id for i in state.issues if i.status == "open"]
-
-    def project(schema):
-        defs = schema.get("$defs", {})
-        if "Deferral" in defs and issues:
-            defs["Deferral"]["properties"]["issue_id"]["enum"] = issues
-        if not issues:
-            schema["properties"]["deferred"]["maxItems"] = 0
-        if "Response" in defs:
-            if reply_ids:
-                defs["Response"]["properties"]["finding_id"]["enum"] = reply_ids
-            else:
-                schema["properties"]["responses"]["maxItems"] = 0
-        if not enabled or not actionable:
-            for key in ("options", "selected"):
-                if key in schema["properties"]:
-                    schema["properties"][key] = {"type": "array", "maxItems": 0, "items": {"type": "string"}}
-            for name in ("Task", "Option"):
-                defs.pop(name, None)
-        elif "Task" in defs:
-            fields = defs["Task"]["properties"]
-            fields["method"]["enum"] = list(enabled)
-            fields["owner"]["enum"] = ["chair", *sorted(recipients)]
-            fields["issue_ids"]["items"]["enum"] = actionable
-            for name in ("sources", "withdraw"):
-                if facts:
-                    fields[name]["items"]["enum"] = sorted(facts)
+    async def prepare(ctx, tools):
+        prepared = []
+        for tool in tools:
+            schema = deepcopy(tool.parameters_json_schema)
+            defs = schema.get("$defs", {})
+            if "Deferral" in defs and issues:
+                defs["Deferral"]["properties"]["issue_id"]["enum"] = issues
+            if not issues:
+                schema["properties"]["deferred"]["maxItems"] = 0
+            if "Response" in defs:
+                if reply_ids:
+                    defs["Response"]["properties"]["finding_id"]["enum"] = reply_ids
                 else:
-                    fields[name]["maxItems"] = 0
-            if "premise" not in enabled:
-                fields.pop("withdraw", None)
-            if "verify" not in enabled:
-                for key in ("intent", "required_ct_view", "quantitative_only", "reassess_by"):
-                    fields.pop(key, None)
-        if remaining == 0:
-            schema["properties"]["selected"]["maxItems"] = 0
-            schema["properties"].pop("revision", None)
-            schema["properties"].pop("independent_batch", None)
-        else:
-            schema["properties"].pop("blocked_by", None)
-
-    return _output_contract("available_methods", project)
+                    schema["properties"]["responses"]["maxItems"] = 0
+            if not enabled or not actionable:
+                for key in ("options", "selected"):
+                    if key in schema["properties"]:
+                        schema["properties"][key] = {"type": "array", "maxItems": 0, "items": {"type": "string"}}
+                for name in ("Task", "Option"):
+                    defs.pop(name, None)
+            elif "Task" in defs:
+                fields = defs["Task"]["properties"]
+                fields["method"]["enum"] = list(enabled)
+                fields["owner"]["enum"] = ["chair", *sorted(recipients)]
+                fields["issue_ids"]["items"]["enum"] = actionable
+                for name in ("sources", "withdraw"):
+                    if facts:
+                        fields[name]["items"]["enum"] = sorted(facts)
+                    else:
+                        fields[name]["maxItems"] = 0
+                if "premise" not in enabled:
+                    fields.pop("withdraw", None)
+                if "verify" not in enabled:
+                    for key in ("intent", "required_ct_view", "quantitative_only", "reassess_by"):
+                        fields.pop(key, None)
+            if remaining == 0:
+                schema["properties"]["selected"]["maxItems"] = 0
+                schema["properties"].pop("revision", None)
+                schema["properties"].pop("independent_batch", None)
+            else:
+                schema["properties"].pop("blocked_by", None)
+            prepared.append(replace(tool, parameters_json_schema=schema))
+        return prepared
+    return PrepareOutputTools(prepare, id="available_methods")
 
 
 def _check_ids(ids, allowed, name):
@@ -285,23 +246,14 @@ def _activity_input(item, signed_at):
         before = item.prior_opinions[role].model_dump(exclude={"case_id", "specialty"})
         after = op.model_dump(exclude={"case_id", "specialty"})
         changed = [k for k in before if before[k] != after[k]]
-        signed_changes[role] = {
-            "before": compact_findings({k: before[k] for k in changed}),
-            "after": compact_findings({k: after[k] for k in changed}),
-        }
+        signed_changes[role] = {"before": {k: before[k] for k in changed}, "after": {k: after[k] for k in changed}}
     return {"task": item.task.model_dump(exclude=exclude, exclude_defaults=True), "signed_changes": signed_changes,
             **item.model_dump(include={"id", "responses", "reused_from", "limits", "analysis"},
                               exclude_none=True)}
 
 
 def _judgment(state):
-    if state is None:
-        return None
-    # 保留断言中的否定、未定和在途状态，只在确定类型的字段上精简。
-    row = state.model_dump(exclude={"facts", "source_ids", "source_groups", "issues"})
-    row["synthesis"] = evidence_payload(row["synthesis"], ordered=state.ordered_diagnoses)
-    row["issues"] = [issue.model_dump(exclude_defaults=True) for issue in state.issues]
-    return row
+    return state.model_dump(exclude={"facts", "source_ids", "source_groups"}) if state else None
 
 
 def prior_sources(previous, facts):
@@ -464,9 +416,7 @@ class Team:
         if any(a.task.method == "premise" for a in recent):
             prompt += "\n恢复原文后分别说明排序、成立条件与行动条件如何依赖撤去的前提。假定撤去不证明前提错误。"
         if recent:
-            prompt += ("\n逐项核对上批真实答复与未答部分，按 required_uptake 每对 activity_id、issue_id"
-                       " 原样填一项 uptake，说明 effect。只处理本批清单，不重复登记既往行动或转交子问题。"
-                       "重评、澄清和新解释不增加患者证据数量，核对与原判断差异的实际来源。")
+            prompt += "\n重评、澄清和新解释不增加患者证据数量，核对它们与原判断差异的实际来源。"
 
         def check(row, new_traces):
             synthesis = row.synthesis
@@ -496,8 +446,7 @@ class Team:
 
         row = self.ask("chair", f"chair:synthesis:{version}", prompt, payload, Synthesis, check,
                        diagnostic=True, share=version == 1,
-                       capabilities=[_synthesis_contract(bool(recent)), fact_choices(board["facts"]),
-                                     specialty_choices(shared)])
+                       capabilities=[fact_choices(board["facts"]), specialty_choices(shared)])
         self._sources(board, row, previous)
         return TeamState(**row.model_dump(), version=version, activity_ids=[a.id for a in self.audit.activities],
                          facts=board["facts"], source_groups=board["source_groups"], source_ids=board["source_ids"],
@@ -508,16 +457,10 @@ class Team:
 
     def inspect(self, board, current, previous):
         payload = {**board, "before": _judgment(previous), "after": _judgment(current)}
-        prompt = _load_chair_prompt("meta_review.md")
-        if previous is None:
-            prompt += "\n首版只标 initial，核查遗漏、目标和风险，暂不评价进展。"
-        else:
-            prompt += "\n" + _load_chair_prompt("meta_progress.md")
         row = self.ask(
-            "independent", f"independent:review:{current.version}", prompt,
+            "independent", f"independent:review:{current.version}", _load_chair_prompt("meta_review.md"),
             payload, Inspection, lambda value, _: validate_review(value, current, previous),
-            capabilities=[_review_contract(previous is None), reference_choices("sources", choices=current.source_ids)],
-            share=previous is None,
+            capabilities=[reference_choices("sources", choices=current.source_ids)], share=previous is None,
         )
         return Review(**row.model_dump(), before=previous.version if previous else None, after=current.version,
                       results={f.id: f.result() for f in row.findings})
@@ -549,7 +492,7 @@ class Team:
         if self.audit.max_ct_probes is None:
             prompt += "影像定向复核补充观察未设次数上限，仍受实际序列、方法和专科权限限制。"
         if self.group.feedback:
-            payload["review"] = review.model_dump(exclude_defaults=True)
+            payload["review"] = review.model_dump()
             payload["respond_to"] = [f.id for f in review.findings if f.needs_response]
             prompt += ("核对独立监控意见。仅对 respond_to 所列的反馈逐项说明采纳程度、依据及保留影响。"
                        "独立意见不增加患者事实。是否必须修订取决于维持本版会否造成实质错误，"
