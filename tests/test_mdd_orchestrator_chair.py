@@ -17,12 +17,15 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from configs.llm_config import LLMParams
 from mdd_orchestrator.chair import (
     recheck_materials,
-    run_baseline_gating,
     run_chair_arbitration,
     run_evidence_merge,
 )
+from mdd_orchestrator.meta_final import run_meta_final
+from schemas.case_views import BaseAnchors
 from schemas.mdd_state import ConflictRecord, MergedEvidenceSummary, SharedMDDState
-from schemas.specialist_opinion import DifferentialCandidate, ObjectiveFinding, SpecialistOpinion
+from schemas.radiology_reading import PatternCandidate
+from schemas.specialist_opinion import DifferentialCandidate, GuidelineCitation, ObjectiveFinding, SpecialistOpinion
+from tests.admission_fixtures import assessment
 from tests.factories import make_guideline_result as _make_retrieval_result
 from tools.ragflow.retrieve import (
     RetrievalFilter,
@@ -81,7 +84,6 @@ def _sample_state(*, has_hrct: bool = True, with_fact_ids: bool = False) -> Shar
             [
                 DifferentialCandidate(
                     diagnosis="非 CTD 相关纤维化性 ILD",
-                    support_strength="moderate",
                     supporting_fact_ids=["S1"],
                     rationale="抗体阴性",
                 )
@@ -92,7 +94,10 @@ def _sample_state(*, has_hrct: bool = True, with_fact_ids: bool = False) -> Shar
     )
     return SharedMDDState(
         case_id="case_03",
-        ablation_mode="A",
+        ablation_mode="usual",
+        base_anchors=BaseAnchors(age="65岁"),
+        clinical_fact_ids={"P1", "S1"} if with_fact_ids else set(),
+        source_facts={"P1": "DLCO 明显减低", "S1": "抗体阴性"} if with_fact_ids else {},
         max_rounds=2,
         current_round=0,
         active_specialties=["radiology", "pulmonology", "rheumatology"],
@@ -100,6 +105,13 @@ def _sample_state(*, has_hrct: bool = True, with_fact_ids: bool = False) -> Shar
         initial_opinions={"radiology": op_rad, "pulmonology": op_pul, "rheumatology": op_rheu},
         latest_opinions={"radiology": op_rad, "pulmonology": op_pul, "rheumatology": op_rheu},
     )
+
+
+def _share_guidelines(state: SharedMDDState, *results: RetrievalResult) -> None:
+    state.latest_opinions["pulmonology"].cited_guidelines = [
+        GuidelineCitation(chunk_id=chunk.chunk_id, document_name=chunk.document_name, key_point="合成引用")
+        for result in results for chunk in result.chunks
+    ]
 
 
 def test_arbitration_blocks_inactive_pathology_and_missing_hrct_radiology() -> None:
@@ -211,7 +223,6 @@ def test_evidence_merge_only_reads_shared_board_not_raw_text() -> None:
                     tool_name="final_result",
                     args={
                         "established_phenotype": None,
-                        "working_pattern": None,
                         "working_diagnosis": None,
                         "resolved_false_gaps": [
                             {
@@ -221,7 +232,6 @@ def test_evidence_merge_only_reads_shared_board_not_raw_text() -> None:
                                 "evidence_summary": "风湿科已确认全套自身抗体阴性",
                             }
                         ],
-                        "pending_gaps": [],
                         "true_gaps": [],
                         "confirmed_key_findings": ["全套自身抗体阴性"],
                     },
@@ -239,7 +249,7 @@ def test_evidence_merge_only_reads_shared_board_not_raw_text() -> None:
     assert "raw_ct_observation" not in captured_prompts[0]
 
 
-def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
+def test_usual_final_all_domains_rag_and_citation_validation() -> None:
     state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
         update={
             "merged_evidence": MergedEvidenceSummary(
@@ -290,7 +300,6 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
                                 {
                                     "diagnosis": "特发性肺纤维化",
                                     "priority": "primary",
-                                    "support_strength": "moderate",
                                     "rationale": "临床与影像方向相容。",
                                     "supporting_fact_ids": ["CT1"],
                                     "supporting_specialties": ["radiology", "pulmonology"],
@@ -330,7 +339,6 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
                             {
                                 "diagnosis": "特发性肺纤维化",
                                 "priority": "primary",
-                                "support_strength": "moderate",
                                 "rationale": "临床与影像方向相容。",
                                 "supporting_fact_ids": ["CT1"],
                                 "supporting_specialties": ["radiology", "pulmonology"],
@@ -360,9 +368,9 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
         )
 
     retriever = _StubRetriever(_make_retrieval_result("chk-chair-01"))
-    res = run_baseline_gating(
+    res = run_meta_final(
         state,
-        age="65岁",
+        reviewed=None,
         prior_retrieval_traces=[],
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6),
@@ -378,7 +386,7 @@ def test_baseline_gating_all_domains_rag_and_citation_validation() -> None:
 
 
 @pytest.mark.parametrize("individualized", [True, False])
-def test_baseline_gating_stage3_validates_treatment_guidance_citations(individualized: bool) -> None:
+def test_usual_final_stage3_validates_treatment_guidance_citations(individualized: bool) -> None:
     state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
         update={
             "source_facts": {"P1": "DLCO 明显减低"},
@@ -392,13 +400,13 @@ def test_baseline_gating_stage3_validates_treatment_guidance_citations(individua
     def _stage3_args(chunk_id: str) -> dict[str, Any]:
         return {
             "final_stage": 3,
+            "admission": assessment("特发性肺纤维化", "CT1").model_dump(),
             "stage_rationale": "多学科证据支持明确 IPF 诊断，同步输出完整治疗方案。",
             "stage_cited_guidelines": [],
             "conclusions": [
                 {
                     "diagnosis": "特发性肺纤维化",
                     "priority": "primary",
-                    "support_strength": "strong",
                     "rationale": "典型 UIP 影像且排除继发因素。",
                     "supporting_fact_ids": ["CT1"],
                     "supporting_specialties": ["radiology", "pulmonology"],
@@ -464,9 +472,9 @@ def test_baseline_gating_stage3_validates_treatment_guidance_citations(individua
     result.chunks[0].meta = result.chunks[0].meta.model_copy(update={"clinical_stages": ("治疗与干预",)})
     result.chunks[0].content = "模拟药 5 mg 每日一次"
     retriever = _StubRetriever(result)
-    res = run_baseline_gating(
+    res = run_meta_final(
         state,
-        age="65岁",
+        reviewed=None,
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6, max_retries=3),
         retriever=retriever,
@@ -560,10 +568,8 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                         tool_name="final_result",
                         args={
                             "established_phenotype": None,
-                            "working_pattern": None,
                             "working_diagnosis": None,
                             "resolved_false_gaps": [],
-                            "pending_gaps": [],
                             "true_gaps": [
                                 {
                                     "item": "肺活检",
@@ -586,10 +592,8 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                         tool_name="final_result",
                         args={
                             "established_phenotype": None,
-                            "working_pattern": None,
                             "working_diagnosis": None,
                             "resolved_false_gaps": [],
-                            "pending_gaps": [],
                             "true_gaps": [],
                             "confirmed_key_findings": [],
                             "updated_conflicts": [],
@@ -603,10 +607,8 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
                     tool_name="final_result",
                     args={
                         "established_phenotype": None,
-                        "working_pattern": None,
                         "working_diagnosis": None,
                         "resolved_false_gaps": [],
-                        "pending_gaps": [],
                         "true_gaps": [],
                         "confirmed_key_findings": ["已排除小叶中心结节"],
                         "updated_conflicts": [
@@ -635,7 +637,7 @@ def test_evidence_merge_validates_specialties_and_preserves_prior_conflicts() ->
     assert res.merged.updated_conflicts[0].resolved is True
 
 
-def test_baseline_gating_rejects_inactive_supporting_specialties_bad_facts_and_doc_mismatch() -> None:
+def test_usual_final_rejects_inactive_supporting_specialties_bad_facts_and_doc_mismatch() -> None:
     state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
         update={
             "merged_evidence": MergedEvidenceSummary(
@@ -644,6 +646,7 @@ def test_baseline_gating_rejects_inactive_supporting_specialties_bad_facts_and_d
         }
     )
     prior_trace = [_make_retrieval_result("chk-chair-01")]
+    _share_guidelines(state, *prior_trace)
     attempts = 0
 
     def _valid_args(
@@ -666,7 +669,6 @@ def test_baseline_gating_rejects_inactive_supporting_specialties_bad_facts_and_d
                 {
                     "diagnosis": "纤维化性 ILD",
                     "priority": "primary",
-                    "support_strength": "moderate",
                     "rationale": "影像网格影伴肺功能弥散下降。",
                     "supporting_fact_ids": ["CT1", "P1"] if fact_ids is None else fact_ids,
                     "supporting_specialties": ["radiology", "pulmonology"] if specs is None else specs,
@@ -703,9 +705,9 @@ def test_baseline_gating_rejects_inactive_supporting_specialties_bad_facts_and_d
             args = _valid_args(doc_name="wrong_doc.pdf")
         return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
 
-    res = run_baseline_gating(
+    res = run_meta_final(
         state,
-        age="65岁",
+        reviewed=None,
         prior_retrieval_traces=prior_trace,
         model=FunctionModel(respond),
         config=LLMParams(max_steps=8, max_retries=4),
@@ -797,7 +799,7 @@ def test_arbitration_cannot_drop_replace_or_downgrade_conflict(
 
 
 def test_chair_receives_ct_quant_summary_and_allows_q1_fact_id() -> None:
-    from mdd_orchestrator.chair import _collect_board_fact_ids
+    from mdd_orchestrator.chair import collect_board_fact_ids
     from tools.ct_quant.schema import (
         CTQuantRecord,
         EsophagusMetrics,
@@ -862,7 +864,7 @@ def test_chair_receives_ct_quant_summary_and_allows_q1_fact_id() -> None:
     state = _sample_state(has_hrct=True, with_fact_ids=True).model_copy(
         update={"ct_quant": quant}
     )
-    assert "Q1" in _collect_board_fact_ids(state)
+    assert "Q1" in collect_board_fact_ids(state)
 
     seen_prompts: list[str] = []
 
@@ -893,7 +895,9 @@ def test_chair_receives_ct_quant_summary_and_allows_q1_fact_id() -> None:
     assert "2D 截面与 3D 空间内切径测量差异较大" in seen_prompts[0]
 
 
-@pytest.mark.parametrize("blocker", ["empty", "pending", "core"])
+@pytest.mark.parametrize("blocker", [
+    "empty", "pending", "core", "false_anchor", "critical_gap", "unreported_rebuttal", "negative_only",
+])
 def test_unsupported_stage3_is_retried_without_forcing_a_final_stage(blocker: str) -> None:
     state = _sample_state(with_fact_ids=blocker != "empty")
     if blocker == "pending":
@@ -903,14 +907,28 @@ def test_unsupported_stage3_is_retried_without_forcing_a_final_stage(blocker: st
             ConflictRecord(conflict_id="C", is_core=True, topic="病因", summary="未决", resolved=False)
         ]
     state.merged_evidence = MergedEvidenceSummary(updated_conflicts=state.conflicts)
+    if blocker == "critical_gap":
+        state.pending_facts = {"L2": "在途病因检查"}
+    if blocker == "unreported_rebuttal":
+        candidate = state.latest_opinions["rheumatology"].differential_diagnoses[0]
+        candidate.diagnosis = "候选病因"
+        candidate.supporting_fact_ids, candidate.opposing_fact_ids = ["P1"], ["S1"]
+    if blocker == "negative_only":
+        state.source_facts["P1"] = "检查阴性"
+        state.polarities = {"P1": "negative"}
     attempts = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            args = dict(final_stage=3, stage_rationale="拟定明确诊断", conclusions=[dict(
-                diagnosis="候选病因", priority="primary", support_strength="strong",
+            proof = assessment("候选病因", "P1", pending=state.pending_facts)
+            if blocker == "false_anchor":
+                proof.cases[0].applicability_fact_ids = ["伪造的未共享记录"]
+            if blocker == "critical_gap":
+                proof.gaps[0].impact = "diagnosis"
+            args = dict(final_stage=3, stage_rationale="拟定明确诊断", admission=proof.model_dump(), conclusions=[dict(
+                diagnosis="候选病因", priority="primary",
                 supporting_fact_ids=["P1"], supporting_specialties=["pulmonology"], rationale="已评估",
             )], treatment_guidance=dict(
                 core_strategy="暂缓", pre_treatment_safety="安全核查", monitoring_and_followup="复评",
@@ -923,7 +941,7 @@ def test_unsupported_stage3_is_retried_without_forcing_a_final_stage(blocker: st
             )])
         return ModelResponse(parts=[ToolCallPart("final_result", args)])
 
-    result = run_baseline_gating(state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+    result = run_meta_final(state, reviewed=None, model=FunctionModel(respond), config=LLMParams(max_steps=3),
                                  retriever=_StubRetriever(_make_retrieval_result()))
     assert attempts == 2 and result.decision.final_stage == 1
 
@@ -939,8 +957,10 @@ def test_radiology_dispatch_checks_background_and_hypothesis(invalid: dict) -> N
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
         attempts += 1
-        query = dict(query_id="Q1", target_specialty="radiology", question="影像是否支持该方向？")
-        query.update(invalid if attempts == 1 else dict(context_fact_ids=["P1"], clinical_hypothesis="小气道病变"))
+        targets = info.output_tools[0].parameters_json_schema["$defs"]["TargetedQuery"]["properties"]
+        assert "clinical_hypothesis" not in targets
+        query = dict(query_id="Q1", target_specialty="radiology", question="复核空气潴留的分布及检查局限。")
+        query.update(invalid if attempts == 1 else dict(context_fact_ids=["P1"]))
         return ModelResponse(parts=[ToolCallPart("final_result", dict(dispatched_queries=[query]))])
 
     result = run_chair_arbitration(
@@ -948,6 +968,30 @@ def test_radiology_dispatch_checks_background_and_hypothesis(invalid: dict) -> N
         config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()),
     )
     assert attempts == 2 and result.plan.dispatched_queries[0].context_fact_ids == ["P1"]
+
+
+def test_only_board_cited_source_records_can_be_selected_as_radiology_context():
+    state = _sample_state(with_fact_ids=True)
+    state.latest_opinions["pulmonology"].objective_findings[0].supporting_fact_ids = ["CTD1", "L2"]
+    state.source_facts["CTD1"] = "已共享的临床原文"
+    state.pending_facts["L2"] = "送检未回报"
+    attempts = []
+
+    def respond(messages, info):
+        targets = info.output_tools[0].parameters_json_schema["$defs"]["TargetedQuery"]["properties"]
+        assert set(targets["context_fact_ids"]["items"]["enum"]) == {"CTD1", "S1"}
+        attempts.append(1)
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(dispatched_queries=[
+            dict(query_id="R", target_specialty="radiology", question="请复核分布。",
+                 context_fact_ids=[["P1", "L2", "CTD1"][len(attempts) - 1]])
+        ]))])
+
+    result = run_chair_arbitration(
+        state, model=FunctionModel(respond), config=LLMParams(max_steps=4, max_retries=2),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert len(attempts) == 3
+    assert result.plan.dispatched_queries[0].context_fact_ids == ["CTD1"]
 
 
 def test_radiology_dispatch_clears_draft_objective_context_without_retry() -> None:
@@ -959,7 +1003,7 @@ def test_radiology_dispatch_clears_draft_objective_context_without_retry() -> No
         query = dict(
             query_id="Q1",
             target_specialty="radiology",
-            question="影像是否支持该方向？",
+            question="该分布是否累及胸膜下？",
             context_fact_ids=["P1"],
             objective_context="模型草填背景",
         )
@@ -973,7 +1017,7 @@ def test_radiology_dispatch_clears_draft_objective_context_without_retry() -> No
     assert result.plan.dispatched_queries[0].objective_context == ""
 
 
-def test_baseline_gating_payload_is_compact_and_deduplicated() -> None:
+def test_usual_final_payload_is_compact_and_deduplicated() -> None:
     import json
     from schemas.mdd_state import ArbitrationRoundRecord, QueryResponse, TargetedQuery
 
@@ -1051,8 +1095,8 @@ def test_baseline_gating_payload_is_compact_and_deduplicated() -> None:
         )
         return ModelResponse(parts=[ToolCallPart("final_result", args)])
 
-    run_baseline_gating(
-        state,
+    run_meta_final(
+        state, reviewed=None,
         model=FunctionModel(respond),
         config=LLMParams(max_steps=3),
         retriever=_StubRetriever(_make_retrieval_result()),
@@ -1109,7 +1153,6 @@ def test_arbitration_normalizes_non_rad_queries_dedup_ids_and_keeps_resolved_con
                                 "target_specialty": "pulmonology",
                                 "question": "请核实既往吸烟史。",
                                 "context_fact_ids": ["S1"],
-                                "clinical_hypothesis": "RB-ILD",
                                 "quantitative_only": True,
                                 "source_specialties": ["radiology"],
                             },
@@ -1139,7 +1182,7 @@ def test_arbitration_normalizes_non_rad_queries_dedup_ids_and_keeps_resolved_con
     assert len({q.query_id for q in res.plan.dispatched_queries}) == 2
     for q in res.plan.dispatched_queries:
         assert q.context_fact_ids == []
-        assert q.clinical_hypothesis is None
+        assert "clinical_hypothesis" not in q.model_dump()
         assert q.quantitative_only is False
     assert [c.conflict_id for c in res.plan.conflicts] == ["C_OLD_RESOLVED"]
 
@@ -1210,7 +1253,6 @@ def test_evidence_merge_aligns_is_pending_flag_without_retry() -> None:
                     tool_name="final_result",
                     args={
                         "established_phenotype": None,
-                        "working_pattern": None,
                         "working_diagnosis": None,
                         "true_gaps": [
                             {
@@ -1243,18 +1285,19 @@ def test_stage3_auto_appends_valid_tx_chunk_and_still_rejects_bad_or_non_tx_chun
     tx_res = _make_retrieval_result("chk-tx-ok")
     tx_res.chunks[0].meta = tx_res.chunks[0].meta.model_copy(update={"clinical_stages": ("治疗与干预",)})
     dx_res = _make_retrieval_result("chk-dx-only")
+    _share_guidelines(state, tx_res, dx_res)
 
     attempts = 0
 
     def _stage3_payload(chunk_id: str) -> dict[str, Any]:
         return {
             "final_stage": 3,
+            "admission": assessment("特发性肺纤维化", "CT1").model_dump(),
             "stage_rationale": "诊断明确。",
             "conclusions": [
                 {
                     "diagnosis": "特发性肺纤维化",
                     "priority": "primary",
-                    "support_strength": "strong",
                     "rationale": "典型 UIP 影像。",
                     "supporting_fact_ids": ["CT1"],
                     "supporting_specialties": ["radiology"],
@@ -1293,9 +1336,9 @@ def test_stage3_auto_appends_valid_tx_chunk_and_still_rejects_bad_or_non_tx_chun
             return ModelResponse(parts=[ToolCallPart("final_result", _stage3_payload("chk-dx-only"))])
         return ModelResponse(parts=[ToolCallPart("final_result", _stage3_payload("chk-tx-ok"))])
 
-    res = run_baseline_gating(
+    res = run_meta_final(
         state,
-        age="65岁",
+        reviewed=None,
         prior_retrieval_traces=[tx_res, dx_res],
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6, max_retries=3),
@@ -1319,7 +1362,7 @@ def test_stage_one_ranks_hypotheses_without_promoting_a_diagnosis():
             "stage_rationale": "尚不能区分病因。",
             "conclusions": [{
                 "diagnosis": "首选待排方向", "priority": "primary",
-                "support_strength": "weak", "supporting_fact_ids": ["P1"],
+                "supporting_fact_ids": ["P1"],
                 "supporting_specialties": ["pulmonology"], "rationale": "弥散受损。",
             }],
             "recommended_workups": [{
@@ -1328,8 +1371,8 @@ def test_stage_one_ranks_hypotheses_without_promoting_a_diagnosis():
             }],
         })])
 
-    decision = run_baseline_gating(
-        state, age="60岁", model=FunctionModel(respond),
+    decision = run_meta_final(
+        state, reviewed=None, model=FunctionModel(respond),
         config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()),
     ).decision
     assert len(calls) == 1
@@ -1338,20 +1381,26 @@ def test_stage_one_ranks_hypotheses_without_promoting_a_diagnosis():
 
 
 def test_absent_scan_has_no_imaging_classification_or_components():
+    attempts = []
+
     def respond(messages, info):
         schema = info.output_tools[0].parameters_json_schema
         gap = schema["$defs"]["GlobalEvidenceGap"]["properties"]
         assert "pathology" not in gap["source_specialties"]["items"]["enum"]
-        return ModelResponse(parts=[ToolCallPart("final_result", {
-            "established_phenotype": None, "working_diagnosis": None,
-            "working_pattern": "无法归类", "pattern_components": ["OP型", "NSIP型"],
-        })])
+        assert not {"working_pattern", "pattern_components"}.intersection(schema["properties"])
+        args = {"established_phenotype": None, "working_diagnosis": None}
+        if not attempts:
+            args.update(working_pattern="无法归类", pattern_components=["OP型", "NSIP型"])
+        elif len(attempts) == 1:
+            args.update(pattern_choice="P1", pattern_order=["P1"])
+        attempts.append(args)
+        return ModelResponse(parts=[ToolCallPart("final_result", args)])
 
     merged = run_evidence_merge(
-        _sample_state(has_hrct=False), model=FunctionModel(respond), config=LLMParams(max_steps=3),
+        _sample_state(has_hrct=False), model=FunctionModel(respond), config=LLMParams(max_steps=4, max_retries=2),
     ).merged
-    assert merged.working_pattern is None
-    assert merged.pattern_components == []
+    assert len(attempts) == 3
+    assert merged.selected_pattern(None) is None and not merged.pattern_order
 
 
 def test_recheck_materials_describe_only_accessible_records():
@@ -1392,37 +1441,84 @@ def test_missing_quant_blocks_only_measurement_queries():
     assert attempts == [missing, allowed]
 
 
+def _state_with_pattern(pattern, components=()):
+    state = _sample_state(has_hrct=True, with_fact_ids=True)
+    candidate = PatternCandidate(
+        pattern=pattern, components=list(components), supporting_fact_ids=["CT1"],
+        rationale="原始图像已核实受累区域和分布。", reconsider_if="复核分布不符。",
+    )
+    initial = state.initial_opinions["radiology"].model_copy(update={"pattern_candidates": [candidate]})
+    state.initial_opinions["radiology"] = initial
+    state.latest_opinions["radiology"] = initial.model_copy(deep=True)
+    return state
+
+
+def test_clinical_fact_with_ct_prefix_cannot_anchor_an_imaging_pattern():
+    initial = _state_with_pattern("OP型").initial_opinions["radiology"]
+    merged = MergedEvidenceSummary(pattern_order=["P1"], pattern_choice="P1",
+                                   pattern_reason="只有临床事实。", pattern_fact_ids=["CTD1"])
+    with pytest.raises(ValueError, match="图像"):
+        merged.selected_pattern(initial, facts={"CTD1", "CT1"})
+
+
+@pytest.mark.parametrize("question", ["为何不是BIP？", "请新增P2模式。", "可否采用UIP+NSIP？"])
+def test_radiology_question_cannot_introduce_unproposed_pattern(question):
+    state = _state_with_pattern("UIP型")
+    questions = []
+
+    def respond(messages, info):
+        text = question if not questions else "请核查双下肺蜂窝征及其分布。"
+        questions.append(text)
+        return ModelResponse(parts=[ToolCallPart("final_result", {"dispatched_queries": [
+            dict(query_id="Q", target_specialty="radiology", question=text),
+        ]})])
+
+    result = run_chair_arbitration(
+        state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+        retriever=_StubRetriever(_make_retrieval_result()),
+    )
+    assert len(questions) == 2 and result.plan.dispatched_queries[0].question == questions[1]
+
+
 def test_merge_preserves_supported_pattern_when_no_etiology_was_proposed():
+    state = _state_with_pattern("OP型")
+
     def respond(messages, info):
         schema = info.output_tools[0].parameters_json_schema
         assert "working_diagnosis" not in schema["required"]
         return ModelResponse(parts=[ToolCallPart("final_result", {
-            "established_phenotype": None, "working_pattern": "OP型",
+            "established_phenotype": None, "pattern_choice": "P1", "pattern_order": ["P1"],
+            "pattern_fact_ids": ["CT1"], "pattern_reason": "分布仍符合初评。",
             "etiology_limitation": "尚无足以区分不同病因的证据。",
         })])
 
     result = run_evidence_merge(
-        _sample_state(has_hrct=True), model=FunctionModel(respond), config=LLMParams(max_retries=0, max_steps=2),
+        state, model=FunctionModel(respond), config=LLMParams(max_retries=0, max_steps=2),
     ).merged
     assert result.working_diagnosis is None
-    assert result.working_pattern == "OP型" and result.etiology_limitation
+    assert result.selected_pattern(state.initial_opinions["radiology"]).pattern == "OP型"
+    assert result.etiology_limitation
 
 
 def test_merge_inherits_all_components_of_the_radiology_mixed_pattern():
-    from schemas.radiology_reading import HRCTPatternSynthesis
+    state = _state_with_pattern("混合型", ["UIP型", "BIP型"])
+    attempts = []
 
     def respond(messages, info):
-        return ModelResponse(parts=[ToolCallPart("final_result", {
-            "established_phenotype": None, "working_pattern": "混合型",
-            "pattern_components": ["UIP型"],
-        })])
+        args = dict(established_phenotype=None, pattern_choice="P1", pattern_order=["P1"],
+                    pattern_fact_ids=["CT1"], pattern_reason="两种形态并存的原始证据未变。")
+        if not attempts:
+            args["pattern_components"] = ["UIP型"]
+        elif len(attempts) == 1:
+            args.update(pattern_choice="P2", pattern_order=["P2"])
+        attempts.append(args)
+        return ModelResponse(parts=[ToolCallPart("final_result", args)])
 
-    reading = HRCTPatternSynthesis(primary_pattern="混合型", primary_mixed_components=["UIP型", "BIP型"])
     result = run_evidence_merge(
-        _sample_state(has_hrct=True), pattern=reading, model=FunctionModel(respond),
-        config=LLMParams(max_retries=0, max_steps=2),
+        state, model=FunctionModel(respond), config=LLMParams(max_retries=2, max_steps=4),
     ).merged
-    assert result.pattern_components == ["UIP型", "BIP型"]
+    assert len(attempts) == 3
+    assert result.selected_pattern(state.initial_opinions["radiology"]).components == ["UIP型", "BIP型"]
 
 
 @pytest.mark.parametrize("scenario", ["upgrade", "transfer", "merge", "repeated"])
@@ -1470,7 +1566,7 @@ def test_arbitration_distinguishes_new_tasks_from_duplicate_calls(scenario):
         assert sent[0].reassess_by == (["pulmonology", "rheumatology"] if scenario == "merge" else ["pulmonology"])
 
 
-def test_pending_workup_is_tracked_once_by_baseline():
+def test_pending_workup_is_tracked_once_by_usual_final():
     from schemas.mdd_state import GlobalEvidenceGap
     state = _sample_state()
     state.pending_facts = {"L1": "痰培养"}
@@ -1486,23 +1582,23 @@ def test_pending_workup_is_tracked_once_by_baseline():
             )],
         ))])
 
-    result = run_baseline_gating(state, model=FunctionModel(respond), config=LLMParams(max_steps=3),
+    result = run_meta_final(state, reviewed=None, model=FunctionModel(respond), config=LLMParams(max_steps=3),
                                  retriever=_StubRetriever(_make_retrieval_result()))
     assert [w.item for w in result.decision.recommended_workups] == ["追踪已送检结果：痰培养"]
 
 
 @pytest.mark.parametrize("constraint", ["safety", "age", "population"])
 def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
-    from mdd_orchestrator.chair import run_baseline_gating
     from schemas.mdd_state import DiagnosticConclusion
     state = _sample_state(with_fact_ids=True)
     state.base_anchors.age = {"safety": "65岁", "age": None, "population": "8岁"}[constraint]
     state.source_facts = {"P1": "已记录的临床检查"}
     state.merged_evidence = MergedEvidenceSummary(working_diagnosis=DiagnosticConclusion(
-        diagnosis="合成诊断", priority="primary", support_strength="strong", rationale="模拟依据",
+        diagnosis="合成诊断", priority="primary", rationale="模拟依据",
         supporting_fact_ids=["P1"], supporting_specialties=["pulmonology"],
     ))
     tx = _make_retrieval_result("tx")
+    _share_guidelines(state, tx)
     tx.chunks[0].meta = tx.chunks[0].meta.model_copy(update={"clinical_stages": ("治疗与干预",), "population": "成人"})
     state.merged_evidence.safety_holds = ["安全前提"] if constraint == "safety" else []
     calls = []
@@ -1524,11 +1620,12 @@ def test_stage3_checks_prerequisites_and_prior_guideline_population(constraint):
             treatment["withholding_reason"] = "安全依据不足，复核后再评估。"
         return ModelResponse(parts=[ToolCallPart("final_result", {
             "treatment_guidance": treatment, "final_stage": 3, "stage_rationale": "模拟依据",
+            "admission": assessment("合成诊断", "P1").model_dump(),
             "conclusions": [state.merged_evidence.working_diagnosis.model_dump()],
         })])
 
-    result = run_baseline_gating(
-        state, model=FunctionModel(respond), config=LLMParams(max_steps=4),
+    result = run_meta_final(
+        state, reviewed=None, model=FunctionModel(respond), config=LLMParams(max_steps=4),
         prior_retrieval_traces=[tx], retriever=_StubRetriever(tx),
     )
     assert len(calls) == 2
@@ -1565,7 +1662,7 @@ def test_chair_gets_exact_shared_records_in_all_three_tasks():
             args = {}
         elif "resolved_false_gaps" in props:
             seen.append("merge")
-            args = {"working_pattern": None, "established_phenotype": None}
+            args = {"established_phenotype": None}
         else:
             seen.append("final")
             args = dict(final_stage=1, stage_rationale="资料不足", recommended_workups=[dict(
@@ -1578,5 +1675,5 @@ def test_chair_gets_exact_shared_records_in_all_three_tasks():
     retriever = _StubRetriever(_make_retrieval_result())
     run_chair_arbitration(state, retriever=retriever, **kwargs)
     state.merged_evidence = run_evidence_merge(state, **kwargs).merged
-    run_baseline_gating(state, retriever=retriever, **kwargs)
+    run_meta_final(state, reviewed=None, retriever=retriever, **kwargs)
     assert seen == ["discuss", "merge", "final"]

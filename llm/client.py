@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 import copy
 from threading import Lock
 import time
@@ -14,8 +14,9 @@ from typing import Any, TypeVar
 import warnings
 
 from openai import AsyncOpenAI
-from pydantic_ai import Agent, ModelSettings, RunContext, UsageLimits
+from pydantic_ai import Agent, ModelRetry, ModelSettings, RunContext, UsageLimits
 from pydantic_ai.agent import AgentRunResult
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
@@ -25,6 +26,7 @@ from pydantic_ai.exceptions import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    RetryModelRequest,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -35,6 +37,7 @@ from pydantic_ai.messages import (
     OutputToolResultEvent,
     PartStartEvent,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
@@ -43,7 +46,8 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RunUsage
 
 from configs.llm_config import LLMConfig, load_llm_config
-from llm.checkpoint import CompletedCall, current_journal
+from llm.checkpoint import current_journal
+from llm.schema_compaction import compact_output_tools
 from schemas.mdd_decision import LLMCallMetrics
 
 OutputT = TypeVar("OutputT")
@@ -52,6 +56,78 @@ ProgressCallback = Callable[[str], None]
 _MAX_TRANSPORT_RETRIES = 2
 _TRANSPORT_RETRY_BASE_DELAY = 1.5
 _MAX_TRANSPORT_RETRY_AFTER = 15.0
+
+
+@dataclass(frozen=True)
+class ExplorationLimits:
+    """会诊的显式运行条件。两个 None 各自表示未指定该项上限。"""
+    max_model_requests: int | None
+    max_ct_probes: int | None
+
+
+current_exploration: ContextVar[ExplorationLimits | None] = ContextVar("current_exploration", default=None)
+
+
+@contextmanager
+def exploration_limits(
+    *, max_model_requests: int | None = None, max_ct_probes: int | None = None,
+) -> Iterator[None]:
+    """作用于本次会诊和复制了上下文的专科线程。单独运行专科时使用专科配置。"""
+    if max_model_requests is not None and (type(max_model_requests) is not int or max_model_requests < 1):
+        raise ValueError("max_model_requests 须为正整数或 None")
+    if max_ct_probes is not None and (type(max_ct_probes) is not int or max_ct_probes < 0):
+        raise ValueError("max_ct_probes 须为非负整数或 None")
+    token = current_exploration.set(ExplorationLimits(max_model_requests, max_ct_probes))
+    try:
+        yield
+    finally:
+        current_exploration.reset(token)
+
+
+class _RetryRequest(AbstractCapability):
+    """请求未建立时只重发当前步，避免重启 Agent 导致成功工具答复丢失或重复调用。"""
+
+    def __init__(self, retries, progress, tag):
+        self.retries, self.progress, self.tag = retries, progress, tag
+
+    async def on_model_request_error(self, ctx, *, request_context, error):
+        if not _is_retryable_transport_error(error) or len(self.retries) >= _MAX_TRANSPORT_RETRIES:
+            raise error
+        delay = _transport_retry_delay(error, len(self.retries))
+        self.retries.append(f"连接重试 {type(error).__name__}")
+        if self.progress:
+            self.progress(
+                f"{self.tag}模型连接中断（{type(error).__name__}），{delay:.1f}s 后重试当前步骤"
+                f"（第 {len(self.retries)}/{_MAX_TRANSPORT_RETRIES} 次）……"
+            )
+        await asyncio.sleep(delay)
+        raise RetryModelRequest() from error
+
+
+class _AvoidRepeatedLookups(AbstractCapability):
+    """同一次 Agent 调用中，相同工具材料沿用已有回答。不同问题、序列或检索条件可继续。"""
+
+    def __init__(self):
+        self.seen = set()
+
+    @staticmethod
+    def _value(value):
+        if isinstance(value, list):
+            return tuple(sorted(value))
+        return " ".join(value.split()) if isinstance(value, str) else value
+
+    async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if tool_def.name not in {"inspect_ct", "search_guidelines"}:
+            return await handler(args)
+        key = (tool_def.name, tuple(sorted((k, self._value(v)) for k, v in args.items() if v is not None)))
+        if key in self.seen:
+            raise ModelRetry("相同条件下已提出过此问题，请沿用已有回答。仅在需要不同依据时继续调阅。")
+        self.seen.add(key)
+        try:
+            return await handler(args)
+        except Exception:
+            self.seen.discard(key)
+            raise
 
 
 def _is_retryable_transport_error(exc: BaseException) -> bool:
@@ -121,9 +197,10 @@ def _record_run_metrics(
     label: str | None,
     elapsed_seconds: float,
     on_progress: ProgressCallback | None,
+    transport_retries: list[str],
 ) -> LLMCallMetrics:
     usage = run_result.usage
-    retry_reasons = [
+    retry_reasons = transport_retries + [
         _format_retry_summary(getattr(part, "content", ""))
         for msg in run_result.all_messages()
         for part in getattr(msg, "parts", ())
@@ -154,6 +231,16 @@ def _record_run_metrics(
     return metrics
 
 
+class _ChatModel(OpenAIChatModel):
+    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
+        return compact_output_tools(super().customize_request_parameters(model_request_parameters))
+
+
+class _ResponsesModel(OpenAIResponsesModel):
+    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
+        return compact_output_tools(super().customize_request_parameters(model_request_parameters))
+
+
 def create_model(
     config: LLMConfig | None = None,
     *,
@@ -180,17 +267,16 @@ def create_model(
         else OpenAIProvider(openai_client=openai_client)
     )
     profile = provider.model_profile(cfg.model)
+    # 原生适配器先处理 strict 和模型兼容性，再仅在云端的输出工具内共享相同约束。
     if profile and profile.get("openai_chat_function_tools_require_reasoning_off", False):
-        model: OpenAIChatModel | OpenAIResponsesModel = OpenAIResponsesModel(
-            cfg.model, provider=provider
-        )
+        model_type = OpenAIResponsesModel if cfg.provider == "ollama" else _ResponsesModel
     else:
-        model = OpenAIChatModel(cfg.model, provider=provider)
-    return model, cfg
+        model_type = OpenAIChatModel if cfg.provider == "ollama" else _ChatModel
+    return model_type(cfg.model, provider=provider), cfg
 
 
 def _supports_streaming(model: object) -> bool:
-    """判定模型是否支持 pydantic-ai 原生流式请求（兼容单测 FunctionModel）。"""
+    """判定模型是否支持 Pydantic AI 原生流式请求。"""
     if isinstance(model, FunctionModel):
         return model.stream_function is not None
     if isinstance(model, TestModel):
@@ -201,7 +287,14 @@ def _supports_streaming(model: object) -> bool:
 
 
 def _format_retry_summary(content: object) -> str:
-    text = " ".join(str(content).split())
+    # Pydantic 错误的 input 可能含整份模型作答。只留字段、类别和说明。
+    if isinstance(content, list) and all(isinstance(item, dict) for item in content):
+        content = " / ".join(
+            " ".join((".".join(map(str, item.get("loc", ()))), str(item.get("type", "")),
+                      str(item.get("msg", "")))) for item in content
+        )
+    text = " ".join(line.strip() for line in str(content).splitlines()
+                    if "For further information" not in line).split(" [type=")[0]
     return text if len(text) <= 120 else text[:117] + "..."
 
 
@@ -219,21 +312,42 @@ def run_agent_sync(
     """统一同步执行 Agent：支持流式的模型自动启用 SSE 流式接收、轻度进度回调与单步断流续跑。"""
     run_t0 = time.perf_counter()
     tag = f"[{label}] " if label else ""
+    limits = current_exploration.get()
+    if limits is not None:
+        # 不传 UsageLimits 会回落到库的默认请求上限。生成长度由服务原生容量决定。
+        usage_limits = replace(usage_limits or UsageLimits(), request_limit=limits.max_model_requests)
+        if model_settings is not None:
+            model_settings = model_settings.copy()
+            model_settings.pop("max_tokens", None)
+
+    transport_retries: list[str] = []
+    capabilities = [_RetryRequest(transport_retries, on_progress, tag)]
+    if limits is not None:
+        capabilities.append(_AvoidRepeatedLookups())
+
+    def run_attempt(prompt, **kwargs):
+        kwargs["capabilities"] = capabilities
+        return agent.run_sync(
+            prompt, deps=deps, model_settings=model_settings, usage_limits=usage_limits, **kwargs,
+        )
 
     journal = current_journal.get()
     if journal is not None:
         result_type = validated_type or agent.output_type
+        constraints = asdict(usage_limits) if usage_limits is not None else None
+        if limits is not None:
+            constraints = {"usage": constraints, "exploration": asdict(limits)}
         path = journal.next_path(
             label,
             agent.model.model_name,
             model_settings,
-            asdict(usage_limits) if usage_limits is not None else None,
+            constraints,
             user_prompt,
             agent.output_json_schema(),
             result_type.model_json_schema(),
         )
         if path.is_file():
-            saved = CompletedCall.model_validate_json(path.read_bytes())
+            saved = journal.read(path, label)
             output = saved.restore(result_type, deps)
             recorder = _ACTIVE_USAGE_RECORDER.get()
             shared = saved.owner if saved.owner != journal.mode else None
@@ -245,11 +359,17 @@ def run_agent_sync(
                 on_progress(f"{tag}复用配对组 {shared} 的结果。" if shared else f"{tag}已从断点恢复。")
             return AgentRunResult(output=output)
 
+    def note_failure(exc: Exception) -> None:
+        if journal is not None:
+            # 仅登记本地可核对的失败位置，不把服务错误原文带入失败记录。
+            exc.mdd_failed_call = {"label": label, "transport_retries": len(transport_retries)}
+
     def finish(result: AgentRunResult[OutputT]) -> AgentRunResult[OutputT]:
         metrics = _record_run_metrics(
             result,
             label=label,
             elapsed_seconds=time.perf_counter() - run_t0,
+            transport_retries=transport_retries,
             on_progress=on_progress,
         )
         if journal is not None:
@@ -257,31 +377,12 @@ def run_agent_sync(
         return result
 
     if not _supports_streaming(agent.model):
-        run_result: AgentRunResult[OutputT] | None = None
-        for transport_attempt in range(_MAX_TRANSPORT_RETRIES + 1):
-            try:
-                run_result = agent.run_sync(
-                    user_prompt,
-                    deps=deps,
-                    model_settings=model_settings,
-                    usage_limits=usage_limits,
-                )
-                break
-            except Exception as exc:
-                if (
-                    not _is_retryable_transport_error(exc)
-                    or transport_attempt >= _MAX_TRANSPORT_RETRIES
-                ):
-                    raise
-                delay = _transport_retry_delay(exc, transport_attempt)
-                if on_progress is not None:
-                    on_progress(
-                        f"{tag}模型连接中断（{type(exc).__name__}），{delay:.1f}s 后重试"
-                        f"（第 {transport_attempt + 1}/{_MAX_TRANSPORT_RETRIES} 次）……"
-                    )
-                time.sleep(delay)
-        assert run_result is not None
-        return finish(run_result)
+        try:
+            result = run_attempt(user_prompt)
+        except Exception as exc:
+            note_failure(exc)
+            raise
+        return finish(result)
 
     step = 0
     step_t0 = time.perf_counter()
@@ -332,35 +433,28 @@ def run_agent_sync(
     for transport_attempt in range(_MAX_TRANSPORT_RETRIES + 1):
         try:
             if transport_attempt == 0:
-                run_result = agent.run_sync(
-                    user_prompt,
-                    deps=deps,
-                    model_settings=model_settings,
-                    usage_limits=usage_limits,
-                    event_stream_handler=_handle_stream_events,
-                )
+                run_result = run_attempt(user_prompt, event_stream_handler=_handle_stream_events)
             else:
-                run_result = agent.run_sync(
+                run_result = run_attempt(
                     None if resume_messages else user_prompt,
                     message_history=resume_messages or None,
                     usage=resume_usage,
-                    deps=deps,
-                    model_settings=model_settings,
-                    usage_limits=usage_limits,
                     event_stream_handler=_handle_stream_events,
                 )
             break
         except Exception as exc:
             if (
                 not _is_retryable_transport_error(exc)
-                or transport_attempt >= _MAX_TRANSPORT_RETRIES
+                or len(transport_retries) >= _MAX_TRANSPORT_RETRIES
             ):
+                note_failure(exc)
                 raise
-            delay = _transport_retry_delay(exc, transport_attempt)
+            transport_retries.append(f"连接重试 {type(exc).__name__}")
+            delay = _transport_retry_delay(exc, len(transport_retries) - 1)
             if on_progress is not None:
                 on_progress(
                     f"{tag}模型连接中断（{type(exc).__name__}），{delay:.1f}s 后重试当前步骤"
-                    f"（第 {transport_attempt + 1}/{_MAX_TRANSPORT_RETRIES} 次）……"
+                    f"（第 {len(transport_retries)}/{_MAX_TRANSPORT_RETRIES} 次）……"
                 )
             time.sleep(delay)
             step_t0 = time.perf_counter()

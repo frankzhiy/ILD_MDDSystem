@@ -6,7 +6,7 @@
   * `provider == "ollama"`：默认直连 `http://localhost:11434/v1`（可选 `OLLAMA_BASE_URL` / `OLLAMA_API_KEY` 覆盖），不校验 `APIYI_API_KEY`。
 * 采样参数（provider、模型名、temperature 等）来自 `configs/llm.yaml` 及其引用的 `configs/models/<profile>.yaml`。
 
-本模块不解析 `.env` 文件。本地开发需要时由 shell 载入，参考 `.env.example`。
+团队入口自动载入根目录的 `.env`。直接调用本模块时需先设置环境变量。
 """
 
 from __future__ import annotations

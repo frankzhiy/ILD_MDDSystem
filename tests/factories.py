@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from typing import Any
 
 from intake.parse import parse_ild_record
 from schemas.case_views import CaseInput, StructuredCaseRecord
 from tools.ragflow.retrieve import DocumentMeta, RetrievalResult, RetrievedChunk
+
+
+def decode_clinical_record(text: str) -> dict:
+    """按模型收到的表头还原记录，供测试逐字段核对专科投影。"""
+    record = json.loads(text)
+    for field in ("clinical_facts", "pathology_facts"):
+        table = record.get(field)
+        if isinstance(table, dict):
+            assert set(table) == {"columns", "rows"}
+            record[field] = [dict(zip(table["columns"], row, strict=True)) for row in table["rows"]]
+    return record
 
 
 def make_ild_record_json(

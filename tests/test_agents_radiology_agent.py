@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_ai import UsageLimitExceeded, UsageLimits
+from pydantic_ai import UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -23,11 +24,10 @@ from agents.radiology_agent import (
     run_radiology_recheck,
     run_radiology_review,
 )
-from agents.radiology_agent.reading_sheet import finalize_reading_record
+from agents.radiology_agent.reading_sheet import backfill_hrct_reading
 from configs.llm_config import LLMParams
 from schemas.case_views import BaseAnchors, RadiologyView
 from schemas.mdd_state import TargetedQuery
-from schemas.radiology_reading import HRCTReadingAssessment
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ct_quant import (
     CTQuantRecord,
@@ -173,8 +173,7 @@ def _opinion_payload(
     differentials = (
         [
             {
-                "diagnosis": "可能 UIP 模式（probable UIP pattern）",
-                "support_strength": "strong",
+                "diagnosis": "纤维化性间质性肺病",
                 "supporting_fact_ids": resolved_facts,
                 "against_or_limiting_points": ["未见明确成簇蜂窝。"],
                 "cross_specialty_dependencies": ["需呼吸科与风湿科结合暴露史、自身抗体完成最终病因归类。"],
@@ -197,6 +196,12 @@ def _opinion_payload(
             }
         ],
         "differential_diagnoses": differentials,
+        "pattern_candidates": [{
+            "pattern": "可能UIP型",
+            "supporting_fact_ids": resolved_facts,
+            "rationale": "以双下肺外周网状影伴牵拉支扩为主。",
+            "reconsider_if": "若证实有独立的肺实质病变。",
+        }] if specialty == "radiology" else [],
         "evidence_gaps": [
             {
                 "item": "呼气相胸部 CT",
@@ -223,6 +228,25 @@ def _opinion_payload(
             else []
         ),
     }
+
+
+def _update_payload(**values):
+    opinion = _opinion_payload(**values)
+    return {k: opinion[k] for k in ("objective_findings", "cited_guidelines")}
+
+
+def _end_report(result, model, view=None):
+    return backfill_hrct_reading(
+        case_id=result.opinion.case_id,
+        view=view or RadiologyView(base_anchors=BaseAnchors()),
+        series=result.series,
+        ct_trace=result.ct_trace,
+        quant_record=result.ct_quant,
+        opinion=result.opinion,
+        model=FunctionModel(model),
+        params=LLMParams(max_steps=4, max_retries=2),
+        final_candidate=result.opinion.pattern_map.get("P1"),
+    )
 
 
 def _reading_payload(*, fact_ids: list[str] | None = None) -> dict[str, Any]:
@@ -364,22 +388,12 @@ def _reading_payload(*, fact_ids: list[str] | None = None) -> dict[str, Any]:
                 "supporting_fact_ids": [],
             },
         },
-        "pattern_synthesis": {
-            "primary_pattern": "可能UIP型",
-            "primary_mixed_components": [],
-            "primary_differentials": ["特发性肺纤维化", "CTD-ILD"],
-            "secondary_pattern": None,
-            "secondary_mixed_components": [],
-            "secondary_differentials": [],
-            "summary_rationale": "双下肺胸膜下网格伴牵拉性支扩，未见明确蜂窝。",
-            "supporting_fact_ids": refs,
-        },
     }
 
 
 def _is_backfill_schema(info: AgentInfo) -> bool:
     final_tool = next(t for t in info.output_tools if t.name == "final_result")
-    return "pattern_synthesis" in str(final_tool.parameters_json_schema)
+    return "inspiratory_quality" in final_tool.parameters_json_schema["properties"]
 
 
 def _collect_user_prompt(messages: list[ModelMessage]) -> str:
@@ -407,9 +421,8 @@ def test_system_prompt_composition_with_and_without_ct() -> None:
     )
 
 
-@pytest.mark.parametrize("mode", ["initial", "recheck"])
-def test_radiologist_keeps_ordered_clinical_reading_framework(mode):
-    prompt = build_system_prompt(has_ct=True, mode=mode)
+def test_radiologist_keeps_ordered_clinical_reading_framework():
+    prompt = build_system_prompt(has_ct=True, mode="initial")
     dimensions = [
         "技术评估", "空间分布", "纤维化征象", "肺实质改变", "小气道病变", "囊性病变",
         "伴随征象", "模式识别与鉴别",
@@ -418,14 +431,19 @@ def test_radiologist_keeps_ordered_clinical_reading_framework(mode):
     assert positions == sorted(positions)
 
 
-def test_tool_schema_allows_all_eleven_domains_and_optional_initial_ct_probes() -> None:
+def test_recheck_has_objective_attributes_without_open_reclassification():
+    prompt = build_system_prompt(has_ct=True, mode="recheck")
+    assert "模式识别与鉴别" not in prompt
+    for attribute in ("呼吸相", "胸膜下豁免", "蜂窝", "层数", "网状影粗细", "结构扭曲",
+                      "磨玻璃影", "空气支气管征", "三密度征", "囊腔", "肺动脉", "食管"):
+        assert attribute in prompt
+
+
+def test_tool_schema_allows_all_eleven_domains_but_no_initial_ct_probes() -> None:
     seen_tools: dict[str, dict[str, Any]] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload())]
-            )
+        assert not _is_backfill_schema(info)
         for tool in info.function_tools:
             seen_tools[tool.name] = tool.parameters_json_schema
         return ModelResponse(
@@ -448,10 +466,9 @@ def test_tool_schema_allows_all_eleven_domains_and_optional_initial_ct_probes() 
         ct_session=ct_session,
     )
     assert isinstance(result.opinion, SpecialistOpinion)
-    assert result.reading_record is not None
-    assert result.reading_record.pattern_synthesis.primary_pattern == "可能UIP型"
-    assert "inspect_ct" in seen_tools
-    assert "query_id" not in seen_tools["inspect_ct"]["properties"]
+    assert not hasattr(result, "reading_record")
+    assert result.opinion.pattern_map["P1"].label == "可能UIP型"
+    assert "inspect_ct" not in seen_tools
     assert "search_guidelines" in seen_tools
 
     rag_schema = seen_tools["search_guidelines"]
@@ -479,10 +496,7 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal step
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload())]
-            )
+        assert not _is_backfill_schema(info)
         captured_prompts.append(_collect_user_prompt(messages))
         step += 1
         if step == 1:
@@ -503,7 +517,7 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
                     tool_name="final_result",
                     args=_opinion_payload(
                         case_id="tampered",
-                        specialty="pathology",
+                        specialty="radiology",
                         fact_ids=["CT1"],
                         chunk_id="chk-rad-01",
                     ),
@@ -524,9 +538,9 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
 
     assert run_result.opinion.case_id == "case_03"
     assert run_result.opinion.specialty == "radiology"
-    assert [obs.obs_id for obs in run_result.ct_trace] == ["CT1", "CT2", "CT3", "CT4", "CT5", "CT6"]
-    assert len(ct_session.asked_questions) == 5
-    assert len(ct_session.observations) == 6
+    assert [obs.obs_id for obs in run_result.ct_trace] == [f"CT{i}" for i in range(1, 11)]
+    assert len(ct_session.asked_questions) == 9
+    assert len(ct_session.observations) == 10
     assert len(run_result.retrieval_trace) == 1
     assert retriever.calls[0][1] is not None
     assert retriever.calls[0][1].population_group == "pediatric"
@@ -534,11 +548,12 @@ def test_single_ct_overview_rag_loop_blind_isolation_and_alignment() -> None:
 
     # Blind-read check: patient_name, local path, and ML resampling geometry must never leak into brain prompt
     prompt_text = captured_prompts[0]
+    assert BaseAnchors(age="12岁", sex="男").model_dump_json() in prompt_text
     assert "HIDDEN_PATIENT_NAME" not in prompt_text
     assert "/secret/path/patient_dir" not in prompt_text
     assert "重采样" not in prompt_text
     assert "192×192×192" not in prompt_text
-    for obs_id in ("[CT1]", "[CT2]", "[CT3]", "[CT4]", "[CT5]", "[CT6]"):
+    for obs_id in [f"[CT{i}]" for i in range(1, 11)]:
         assert obs_id in prompt_text
 
 
@@ -559,14 +574,18 @@ def test_probe_question_supports_single_and_contrastive_neutral_wording() -> Non
     assert probe_question("hila", "nodules", "nodules", "size, count and morphology").count("nodules") == 1
 
 
-def test_pass1_probes_split_fibrosis_triad_into_five_questions() -> None:
-    from agents.radiology_agent.agent import _load_pass1_probe_prompts
+def test_fixed_observation_tasks_share_the_eight_step_framework():
+    from agents.radiology_agent.fixed_reading import fixed_prompts
 
-    prompts = _load_pass1_probe_prompts()
-    assert len(prompts) == 5
-    assert "honeycombing" in prompts[2].lower()
-    assert "traction bronchiectasis" in prompts[2].lower()
-    assert "subpleural sparing" in prompts[1].lower()
+    prompts = fixed_prompts()
+    assert list(prompts) == [
+        "quality", "distribution", "axial", "fibrosis", "parenchyma",
+        "airways", "trapping", "cysts", "associated",
+    ]
+    assert "honeycombing" in prompts["fibrosis"]
+    assert "traction bronchiectasis" in prompts["fibrosis"]
+    assert "subpleural" in prompts["axial"]
+    assert all("focusing specifically on" in p and "objective observations only" in p for p in prompts.values())
 
 
 def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
@@ -620,10 +639,11 @@ def test_validator_rejects_fabricated_ct_id_and_chunk_id() -> None:
         retriever=retriever,
         ct_session=ct_session,
     )
-    assert attempts == 2
+    assert attempts == 2 and backfill_attempts == 0
+    record = _end_report(result, respond)
     assert backfill_attempts == 2
     assert result.opinion.objective_findings[0].supporting_fact_ids == ["CT1"]
-    assert result.reading_record is not None
+    assert record.pattern_synthesis.primary_pattern == "可能UIP型"
 
 
 def test_missing_hrct_has_no_image_facts_or_model_calls() -> None:
@@ -637,7 +657,7 @@ def test_missing_hrct_has_no_image_facts_or_model_calls() -> None:
     assert result.ct_trace == []
     assert result.series is None
     assert not result.opinion.objective_findings
-    assert result.reading_record is None
+    assert not hasattr(result, "reading_record") and not result.opinion.pattern_candidates
     assert result.opinion.differential_diagnoses == []
     assert result.opinion.specialty == "radiology"
 
@@ -681,13 +701,6 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
     prior_opinion = SpecialistOpinion.model_validate(
         _opinion_payload(case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1"])
     )
-    prior_reading = finalize_reading_record(
-        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1"])),
-        case_id="case_03",
-        view=RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
-        series=ct_session.series_info,
-        quant_record=None,
-    )
     queries = [
         TargetedQuery(
             query_id="Q1",
@@ -704,10 +717,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts, probe_limit_seen
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1", "CT2"]))]
-            )
+        assert not _is_backfill_schema(info)
         attempts += 1
         probe_limit_seen = any(
             isinstance(part, ToolReturnPart) and "已达到本轮影像追问上限" in str(part.content)
@@ -731,7 +741,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
                         tool_name="final_result",
                         args={
                             "responses": [],
-                            "updated_opinion": _opinion_payload(
+                            "updated_opinion": _update_payload(
                                 case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2"]
                             ),
                         },
@@ -753,7 +763,7 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
                                 "cited_chunk_ids": ["chk-rad-01"],
                             }
                         ],
-                        "updated_opinion": _opinion_payload(
+                        "updated_opinion": _update_payload(
                             case_id="wrong_id", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2"]
                         ),
                     },
@@ -765,7 +775,6 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
         "case_03",
         RadiologyView(base_anchors=BaseAnchors(age="60岁"), hrct_dicom_path="/fake"),
         prior_opinion=prior_opinion,
-        prior_reading=prior_reading,
         prior_ct_trace=prior_ct,
         queries=queries,
         prior_retrieval_trace=prior_retrieval,
@@ -781,7 +790,8 @@ def test_radiology_recheck_pass2_reuses_ct_session_and_validates_queries() -> No
     assert len(ct_session.asked_questions) == 1
     assert len(recheck_res.ct_trace) == 1
     assert recheck_res.ct_trace[0].obs_id == "CT2"
-    assert recheck_res.reading_record is not None
+    assert not hasattr(recheck_res, "reading_record")
+    assert recheck_res.result.updated_opinion.pattern_candidates == prior_opinion.pattern_candidates
     assert recheck_res.result.responses[0].target_specialty == "radiology"
     assert recheck_res.result.updated_opinion.case_id == "case_03"
     assert recheck_res.result.updated_opinion.specialty == "radiology"
@@ -809,13 +819,6 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
     prior_opinion = SpecialistOpinion.model_validate(
         _opinion_payload(case_id="case_03", fact_ids=["CT1"], include_citation=False)
     )
-    prior_reading = finalize_reading_record(
-        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1"])),
-        case_id="case_03",
-        view=view,
-        series=ct_session.series_info,
-        quant_record=None,
-    )
     retriever = _StubRetriever(_make_retrieval_result("chk-rad-01"))
 
     # 1) verify_conflict 仅引用 CT1 给出 confirmed → 被拦截，必须调 inspect_ct 后引用 CT2 才放行
@@ -832,10 +835,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
 
     def respond_conflict(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1", "CT2"]))]
-            )
+        assert not _is_backfill_schema(info)
         schema = next(t for t in info.function_tools if t.name == "inspect_ct").parameters_json_schema
         assert "query_id" not in schema["required"]
         assert schema["properties"]["query_id"]["enum"] == ["Q1"]
@@ -856,7 +856,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
                                     "cited_chunk_ids": [],
                                 }
                             ],
-                            "updated_opinion": _opinion_payload(
+                            "updated_opinion": _update_payload(
                                 case_id="case_03", fact_ids=["CT1"], include_citation=False
                             ),
                         },
@@ -887,7 +887,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
                                 "cited_chunk_ids": [],
                             }
                         ],
-                        "updated_opinion": _opinion_payload(
+                        "updated_opinion": _update_payload(
                             case_id="case_03", fact_ids=["CT1", "CT2"], include_citation=False
                         ),
                     },
@@ -899,7 +899,6 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
         "case_03",
         view,
         prior_opinion=prior_opinion,
-        prior_reading=prior_reading,
         prior_ct_trace=prior_ct,
         queries=q_conflict,
         model=FunctionModel(respond_conflict),
@@ -911,7 +910,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
     assert [r.obs_id for r in res_ct.ct_trace] == ["CT2"]
     assert res_ct.ct_trace[0].query_id == "Q1"
 
-    # 2) consult 常规咨询可凭内部结构化阅片记录中的 CT1 直接作答，或回 limited_by_exam，不强制调 inspect_ct
+    # 2) consult 常规咨询可凭既有图像观察中的 CT1 直接作答，或回 limited_by_exam，不强制调 inspect_ct
     consult_prompts: list[str] = []
     q_consult = [
         TargetedQuery(
@@ -938,10 +937,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
     ]
 
     def respond_no_probe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[ToolCallPart(tool_name="final_result", args=_reading_payload(fact_ids=["CT1"]))]
-            )
+        assert not _is_backfill_schema(info)
         schema = next(t for t in info.function_tools if t.name == "inspect_ct").parameters_json_schema
         assert "query_id" in schema["required"]
         assert schema["properties"]["query_id"]["enum"] == ["Q1", "Q2", "Q3"]
@@ -956,7 +952,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
                                 "query_id": "Q1",
                                 "target_specialty": "radiology",
                                 "status": "excluded",
-                                "answer": "初评结构化阅片记录已明确记为无胸膜增厚及胸腔积液（CT1）。",
+                                "answer": "初评影像观察已记录无胸膜增厚及胸腔积液（CT1）。",
                                 "supporting_fact_ids": ["CT1"],
                                 "cited_chunk_ids": [],
                             },
@@ -977,7 +973,7 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
                                 "cited_chunk_ids": [],
                             },
                         ],
-                        "updated_opinion": _opinion_payload(
+                        "updated_opinion": _update_payload(
                             case_id="case_03", fact_ids=["CT1"], include_citation=False
                         ),
                     },
@@ -989,7 +985,6 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
         "case_03",
         view,
         prior_opinion=prior_opinion,
-        prior_reading=prior_reading,
         prior_ct_trace=prior_ct,
         queries=q_consult,
         model=FunctionModel(respond_no_probe),
@@ -998,8 +993,14 @@ def test_radiology_pass2_routes_consult_vs_verify_conflict_and_allows_limited() 
         ct_session=ct_session,
     )
     assert res_no_probe.ct_trace == []
-    assert "prior_hrct_reading_record" in consult_prompts[0]
-    assert '"intent": "consult"' in consult_prompts[0]
+    assert "prior_hrct_reading_record" not in consult_prompts[0]
+    assert "prior_ct_observations" in consult_prompts[0]
+    query_json = consult_prompts[0].split("targeted_queries:\n", 1)[1]
+    assert "\n" not in query_json
+    assert json.loads(query_json) == [
+        {"query_id": q.query_id, "intent": "consult", "question": q.question, "objective_context": q.objective_context}
+        for q in q_consult
+    ]
     assert res_no_probe.result.responses[0].status == "excluded"
     assert res_no_probe.result.responses[1].status == "confirmed"
     assert res_no_probe.result.responses[2].status == "limited_by_exam"
@@ -1119,13 +1120,13 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
     assert "31.8 mm" in captured_prompts[0]
     assert "[Q1]" in captured_prompts[0]
     assert "Q1" in run_res.opinion.objective_findings[0].supporting_fact_ids
-    assert run_res.reading_record is not None
-    assert run_res.reading_record.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
-    assert run_res.reading_record.other_findings.pulmonary_artery.pa_ao_ratio_enlarged == "unassessable"
-    assert "31.8 mm" in (run_res.reading_record.other_findings.pulmonary_artery.mpa_measured_note or "")
-    assert "Q1" in run_res.reading_record.other_findings.pulmonary_artery.supporting_fact_ids
+    record = _end_report(run_res, respond_initial, view)
+    assert record.other_findings.pulmonary_artery.mpa_enlarged == "unassessable"
+    assert record.other_findings.pulmonary_artery.pa_ao_ratio_enlarged == "unassessable"
+    assert "31.8 mm" in (record.other_findings.pulmonary_artery.mpa_measured_note or "")
+    assert "Q1" in record.other_findings.pulmonary_artery.supporting_fact_ids
 
-    # Pass 2 针对纯定量问题的核查可直接凭 Q1 作答，无需强制重查 inspect_ct
+    # 纯定量问题只核实 Q1，即使复核预算充足也不开放图像追问。
     q_quant = [
         TargetedQuery(
             query_id="Q1",
@@ -1139,15 +1140,8 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
 
     def respond_recheck(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args=_reading_payload(fact_ids=["CT1", "Q1"]),
-                    )
-                ]
-            )
+        assert not _is_backfill_schema(info)
+        assert "inspect_ct" not in {tool.name for tool in info.function_tools}
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -1163,7 +1157,7 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
                                 "cited_chunk_ids": [],
                             }
                         ],
-                        "updated_opinion": _opinion_payload(
+                        "updated_opinion": _update_payload(
                             case_id="case_03", fact_ids=["CT1", "Q1"], include_citation=False
                         ),
                     },
@@ -1175,10 +1169,8 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
         "case_03",
         view,
         prior_opinion=run_res.opinion,
-        prior_reading=run_res.reading_record,
         prior_ct_trace=run_res.ct_trace,
         queries=q_quant,
-        max_ct_probes=0,
         quant_record=quant,
         model=FunctionModel(respond_recheck),
         config=LLMParams(max_steps=4),
@@ -1187,122 +1179,6 @@ def test_quant_q1_injected_and_pass2_can_answer_pure_quant_query() -> None:
     )
     assert recheck_res.ct_trace == []
     assert recheck_res.result.responses[0].supporting_fact_ids == ["Q1"]
-
-
-def test_demo_markdown_renders_quant_table_qc_images_and_followup_probe_cap(
-    tmp_path: Path,
-) -> None:
-    from agents.radiology_agent.agent import RadiologyRunResult
-    from agents.radiology_agent.demo import (
-        DemoFollowupDeps,
-        _build_followup_agent,
-        _save_demo_artifacts,
-        format_demo_markdown,
-    )
-
-    quant = _make_quant_record()
-    src_vessels = tmp_path / "src_vessels.png"
-    src_esoph = tmp_path / "src_esoph.png"
-    src_vessels.write_bytes(b"PNG_V")
-    src_esoph.write_bytes(b"PNG_E")
-    quant = quant.model_copy(
-        update={
-            "qc_images": quant.qc_images.model_copy(
-                update={
-                    "vessels_png": str(src_vessels),
-                    "esophagus_png": str(src_esoph),
-                }
-            )
-        }
-    )
-
-    ct_session = _StubCTSession()
-    ct_rec = ct_session.read_overview()
-    reading_rec = finalize_reading_record(
-        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1", "Q1"])),
-        case_id="case_03",
-        view=RadiologyView(base_anchors=BaseAnchors(age="71岁", sex="男")),
-        series=ct_session.series_info,
-        quant_record=quant,
-    )
-    run_result = RadiologyRunResult(
-        opinion=SpecialistOpinion.model_validate(
-            _opinion_payload(case_id="case_03", fact_ids=["CT1", "Q1"], include_citation=False)
-        ),
-        reading_record=reading_rec,
-        series=ct_session.series_info,
-        ct_trace=[ct_rec],
-        ct_quant=quant,
-    )
-    md = format_demo_markdown(
-        run_result,
-        qa_turns=[("主肺动脉宽不宽？", "PA/Ao为0.92，临界。")],
-        qc_image_relpaths={"vessels": "qc_vessels.png", "esophagus": "qc_esophagus.png"},
-    )
-    assert "三维 CT 定量测量清单" in md
-    assert "（Q1）" not in md
-    assert "观察依据:" not in md
-    assert "对应 CT 观察" not in md
-    assert "[依据:" not in md
-    assert "31.8 mm" in md
-    assert "![大血管定量测量质控图](qc_vessels.png)" in md
-    assert "![胸段食管定量测量质控图](qc_esophagus.png)" in md
-    assert "附录：影像科完整 HRCT 结构化阅片表单" in md
-    assert "<details>" in md
-
-    out_dir = tmp_path / "demo_out"
-    report_path = _save_demo_artifacts(
-        out_dir,
-        run_result,
-        qa_turns=[],
-        retrieval_trace=[],
-    )
-    assert report_path.is_file()
-    assert (out_dir / "qc_vessels.png").is_file()
-    assert (out_dir / "qc_esophagus.png").is_file()
-
-    # 验证单轮追问 5 次上限拦截
-    probe_call_count = 0
-
-    def greedy_followup_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal probe_call_count
-        del info
-        has_limit_retry = any(
-            isinstance(part, ToolReturnPart) and "已达到本轮现场追问三维复核上限" in str(part.content)
-            for msg in messages
-            for part in msg.parts
-        )
-        if has_limit_retry:
-            from pydantic_ai.messages import TextPart
-
-            return ModelResponse(parts=[TextPart(content="已完成5次上限内复核并总结。")])
-        probe_call_count += 1
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    tool_name="inspect_ct",
-                    args={"region": "upper lobes", "finding": "centrilobular nodules"},
-                )
-            ]
-        )
-
-    followup_agent = _build_followup_agent(FunctionModel(greedy_followup_text), retries=2)
-    deps = DemoFollowupDeps(
-        retriever=_StubRetriever(_make_retrieval_result()),
-        population_group="成人",
-        ct_session=ct_session,
-        ct_trace=[ct_rec],
-        quant_record=quant,
-        max_ct_probes_per_turn=5,
-    )
-    out = followup_agent.run_sync(
-        "请全面检查胸内多个区域",
-        deps=deps,
-        usage_limits=UsageLimits(request_limit=10),
-    )
-    assert "已完成5次上限内复核" in out.output
-    assert deps.turn_ct_probe_count == 5
-    assert len(ct_session.asked_questions) == 1  # 五次重复请求只观察一次
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
@@ -1314,15 +1190,14 @@ def test_zero_probe_budget_cannot_confirm_morphology_or_duplicate_an_answer(dupl
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal attempts
-        if _is_backfill_schema(info):
-            return ModelResponse(parts=[ToolCallPart("final_result", _reading_payload(fact_ids=["CT1"]))])
+        assert not _is_backfill_schema(info)
         assert "inspect_ct" not in {tool.name for tool in info.function_tools}
         attempts += 1
         response = dict(query_id="Q1", target_specialty="radiology",
                         status="confirmed" if attempts == 1 and not duplicate else "limited_by_exam",
                         answer="本轮未能重看图像", supporting_fact_ids=["CT1"])
         return ModelResponse(parts=[ToolCallPart("final_result", dict(
-            responses=[response] * (2 if attempts == 1 and duplicate else 1), updated_opinion=payload,
+            responses=[response] * (2 if attempts == 1 and duplicate else 1), updated_opinion={},
         ))])
 
     result = run_radiology_recheck(
@@ -1374,7 +1249,7 @@ def test_recheck_backfill_receives_qa_without_keyword_collision() -> None:
                                 "cited_chunk_ids": [],
                             }
                         ],
-                        "updated_opinion": payload,
+                        "updated_opinion": {},
                     },
                 )
             ]
@@ -1399,11 +1274,26 @@ def test_recheck_backfill_receives_qa_without_keyword_collision() -> None:
         config=LLMParams(max_steps=4, max_retries=2),
         retriever=_StubRetriever(_make_retrieval_result()),
     )
+    assert backfill_attempts == 0
+    record = backfill_hrct_reading(
+        case_id="case_03", view=RadiologyView(base_anchors=BaseAnchors()),
+        series=session.series_info, ct_trace=[initial], quant_record=None,
+        opinion=result.result.updated_opinion, model=FunctionModel(respond), params=LLMParams(),
+        final_candidate=result.result.updated_opinion.pattern_map["P1"],
+        recheck_responses=result.result.responses,
+    )
     assert "recheck_qa:" in seen_backfill_prompt
+    findings = seen_backfill_prompt.split("所见与原始记录对照表\n", 1)[1]
+    assert json.loads(findings) == {
+        str(i): {"待核对的表述": item.statement, "引用": item.supporting_fact_ids}
+        for i, item in enumerate(result.result.updated_opinion.objective_findings, 1)
+    }
+    assert "pattern_candidates" not in seen_backfill_prompt
+    assert "prior_hrct_reading_record" not in seen_backfill_prompt
     assert "limited_by_exam" in seen_backfill_prompt
     assert backfill_attempts == 1
-    assert result.reading_record is not None
-    assert result.reading_record.infiltrative_active.consolidation.status == "absent"
+    assert record.pattern_synthesis.primary_pattern == "可能UIP型"
+    assert record.infiltrative_active.consolidation.status == "absent"
 
 
 def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> None:
@@ -1426,15 +1316,7 @@ def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         del messages
-        if _is_backfill_schema(info):
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        "final_result",
-                        _reading_payload(fact_ids=["CT1", "CT2", "CT3", "CT4", "CT5"]),
-                    )
-                ]
-            )
+        assert not _is_backfill_schema(info)
         calls += 1
         if calls == 1:
             return ModelResponse(
@@ -1462,7 +1344,7 @@ def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> 
                                 "cited_chunk_ids": [],
                             }
                         ],
-                        "updated_opinion": _opinion_payload(
+                        "updated_opinion": _update_payload(
                             case_id="case_03", chunk_id="chk-rad-01", fact_ids=["CT1", "CT2", "CT3", "CT4", "CT5"]
                         ),
                     },
@@ -1487,7 +1369,7 @@ def test_radiology_recheck_unlimited_probes_and_deduplicates_same_question() -> 
     assert [rec.obs_id for rec in res.ct_trace] == ["CT2", "CT3", "CT4", "CT5"]
 
 
-def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None:
+def test_recheck_never_calls_reporting_model_and_dedups_rag() -> None:
     from agents.specialist_runtime import format_retrieval_for_agent
 
     initial = CTObservationRecord(
@@ -1497,13 +1379,6 @@ def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None
         text="Basal reticulation.",
         cached=False,
         elapsed_s=0.1,
-    )
-    prior_reading = finalize_reading_record(
-        HRCTReadingAssessment.model_validate(_reading_payload(fact_ids=["CT1"])),
-        case_id="case_04",
-        view=RadiologyView(base_anchors=BaseAnchors(age="60岁")),
-        series=None,
-        quant_record=None,
     )
     prior_opinion = SpecialistOpinion.model_validate(
         _opinion_payload(case_id="case_04", chunk_id="chk-rad-01", fact_ids=["CT1"])
@@ -1523,8 +1398,7 @@ def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal seen_backfill
         del messages
-        final_tool = next(t for t in info.output_tools if t.name == "final_result")
-        if "pattern_synthesis" in str(final_tool.parameters_json_schema):
+        if _is_backfill_schema(info):
             seen_backfill = True
         return ModelResponse(
             parts=[
@@ -1541,7 +1415,7 @@ def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None
                                 "cited_chunk_ids": [],
                             }
                         ],
-                        "updated_opinion": _opinion_payload(
+                        "updated_opinion": _update_payload(
                             case_id="case_04", chunk_id="chk-rad-01", fact_ids=["CT1"]
                         ),
                     },
@@ -1553,7 +1427,6 @@ def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None
         "case_04",
         RadiologyView(base_anchors=BaseAnchors(age="60岁")),
         prior_opinion=prior_opinion,
-        prior_reading=prior_reading,
         prior_ct_trace=[initial],
         queries=queries,
         prior_retrieval_trace=[_make_retrieval_result("chk-rad-01")],
@@ -1561,10 +1434,9 @@ def test_recheck_run_backfill_false_keeps_prior_reading_and_dedups_rag() -> None
         model=FunctionModel(respond),
         config=LLMParams(max_steps=4, max_retries=2),
         retriever=_StubRetriever(_make_retrieval_result("chk-rad-01")),
-        run_backfill=False,
     )
     assert seen_backfill is False
-    assert res.reading_record == prior_reading
+    assert res.result.updated_opinion.pattern_candidates == prior_opinion.pattern_candidates
 
     seen_ids: set[str] = set()
     first = format_retrieval_for_agent(_make_retrieval_result("chk-rad-01"), seen_ids)
@@ -1646,11 +1518,11 @@ def study_with_alternatives(monkeypatch, request):
 
 
 @pytest.mark.parametrize(
-    "budget,study_with_alternatives,expected",
+    "route,study_with_alternatives,expected",
     [(0, "No", "annotated_present"), (1, "No", "limited"), (1, "No spatial overlap.", "reviewed")],
     indirect=["study_with_alternatives"],
 )
-def test_primary_selection_and_optional_probe_on_another_series(study_with_alternatives, budget, expected, tmp_path):
+def test_primary_selection_and_fixed_task_on_another_series(study_with_alternatives, route, expected, tmp_path):
     from llm.checkpoint import checkpoint_calls
     from agents.radiology_agent.reading_sheet import build_scan_info
     from tools.ct_input import CTStudySession
@@ -1663,38 +1535,32 @@ def test_primary_selection_and_optional_probe_on_another_series(study_with_alter
         prompt = _collect_user_prompt(messages)
         assert all(k in prompt for k in (recommended, chosen, extra))
         assert all(k not in prompt for k in ["1.2.789", "/secret/", "HIDDEN_PATIENT_NAME"])
-        if _is_backfill_schema(info):
-            assert "CT6" in prompt and "Q:" in prompt and "A: No" in prompt
-            return ModelResponse(parts=[ToolCallPart("final_result", _reading_payload())])
+        assert "inspect_ct" not in {tool.name for tool in info.function_tools}
         tools = [p.tool_name for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
         if not tools:
-            return ModelResponse(parts=[ToolCallPart("read_primary", {"series_ref": chosen})])
-        if "inspect_ct" not in tools:
-            return ModelResponse(parts=[ToolCallPart("inspect_ct", {
-                "series_ref": extra, "region": "both lungs", "finding": "cysts",
-                "contrast_finding": "consolidation", "detail": "spatial overlap and separation",
-            })])
+            extra_views = [dict(task="trapping", series_ref=extra)] if route else []
+            return ModelResponse(parts=[ToolCallPart("read_primary", {"series_ref": chosen, "other_views": extra_views})])
         return ModelResponse(parts=[ToolCallPart("final_result", _opinion_payload(include_citation=False))])
 
     def run():
         with checkpoint_calls(tmp_path), CTStudySession(stacks, config=None, use_cache=False) as session:
             return run_radiology_review(
                 "03", view, model=FunctionModel(respond), config=LLMParams(max_steps=5),
-                retriever=_StubRetriever(_make_retrieval_result()), ct_session=session, max_ct_probes=budget,
+                retriever=_StubRetriever(_make_retrieval_result()), ct_session=session,
             )
 
     result = run()
     restored = run()
     assert restored.ct_trace == result.ct_trace and restored.series == result.series
-    assert opened == [chosen] + ([extra] if budget else [])
+    assert opened == [chosen] + ([extra] if route else [])
     assert result.series.parameters.reference == chosen
     assert result.model_dump()["series"]["parameters"]["reference"] == chosen
-    assert [r.series_ref for r in result.ct_trace] == [chosen] * 6 + [extra] * budget
-    scan = result.reading_record.scan_info
+    assert [r.series_ref for r in result.ct_trace] == [chosen] * (10 - route) + [extra] * route
+    scan = build_scan_info("03", view, result.series, result.ct_trace)
     assert scan.expiratory_phase == scan.prone_scan == expected
-    if budget:
+    if route:
         last = result.ct_trace[-1]
-        assert all(word in last.prompt for word in ("cysts", "consolidation", "spatial overlap"))
+        assert all(word in last.prompt for word in ("air trapping", "respiratory phase"))
         limited = build_scan_info("03", view, result.series, [last.model_copy(update={"usable": False})])
         assert limited.expiratory_phase == limited.prone_scan == "limited"
 
@@ -1742,7 +1608,7 @@ def test_requested_view_uses_the_candidate_and_verifies_evidence(study_with_alte
             prior_ct_trace=[prior],
             queries=[TargetedQuery(query_id="EXP", target_specialty="radiology",
                                    question="请复核呼气相。", required_ct_view="呼气相")],
-            ct_session=session, model=FunctionModel(respond), max_ct_probes=1, run_backfill=False,
+            ct_session=session, model=FunctionModel(respond), max_ct_probes=1,
             config=LLMParams(max_steps=4, max_retries=2),
             retriever=_StubRetriever(_make_retrieval_result()),
         )
@@ -1752,15 +1618,12 @@ def test_requested_view_uses_the_candidate_and_verifies_evidence(study_with_alte
     answer = result.result.responses[0]
     if acquisition == "呼气、俯卧":
         assert answer.status == "excluded" and answer.supporting_fact_ids == ["CT2"]
-        from mdd_orchestrator.mechanism_b import build_evidence_map
+        from mdd_orchestrator.strategy_materials import shared_facts, source_groups
         from schemas.mdd_state import SharedMDDState
+
         shared = SharedMDDState(case_id="03", latest_opinions={"radiology": result.result.updated_opinion})
-        evidence = build_evidence_map(shared)
-        assert any(
-            item.kind == "finding" and item.role == "radiology"
-            and "未见网状影" in item.text and item.facts == ["CT2"]
-            for item in (evidence.statements[k] for k in evidence.by_fact["CT2"])
-        )
+        assert "未见网状影" in shared_facts(shared)["CT2"]
+        assert source_groups(shared)["CT2"] == "本次胸部CT"
     else:
         assert answer.status == "limited_by_exam" and "未提供" not in answer.answer
 
@@ -1780,13 +1643,13 @@ def test_ct_availability_matches_cached_and_repeated_answers(text, expected):
     session = _StubCTSession(probe_texts=[text])
     new = observe(session, [], "distribution")
     assert new.usable is expected
-    legacy = new.model_copy(update={"usable": True, "cached": True})
-    repeated = observe(session, [legacy], "distribution")
+    cached = new.model_copy(update={"usable": True, "cached": True})
+    repeated = observe(session, [cached], "distribution")
     assert repeated.obs_id == new.obs_id and repeated.usable is expected
-    assert session.asked_questions == ["distribution"] and legacy.usable
+    assert session.asked_questions == ["distribution"] and cached.usable
     assert is_usable_observation(session.observations[0]) is expected
     assert not is_usable_observation(new.model_copy(update={"usable": False}))
-    rendered = format_observations([legacy])
+    rendered = format_observations([cached])
     assert (text in rendered) is expected and repeated.text == text
 
 
@@ -1812,6 +1675,8 @@ def test_refused_ct_id_cannot_support_either_opinion_or_hrct_sheet():
         model=FunctionModel(respond), config=LLMParams(max_steps=5),
         retriever=_StubRetriever(_make_retrieval_result()), ct_session=session,
     )
+    assert attempts == {False: 2, True: 0}
+    _end_report(result, respond)
     assert attempts == {False: 2, True: 2}
     assert not result.ct_trace[1].usable and result.ct_trace[1].text == invalid
     assert result.opinion.objective_findings[0].supporting_fact_ids == ["CT1"]
@@ -1838,7 +1703,7 @@ def test_refused_probe_is_auditable_but_never_supports_a_recheck(status):
             "supporting_fact_ids": ["CT2"] if attempts == 2 else [],
         }
         return ModelResponse(parts=[ToolCallPart("final_result", {
-            "responses": [response], "updated_opinion": prior,
+            "responses": [response], "updated_opinion": {},
         })])
 
     result = run_radiology_recheck(
@@ -1848,7 +1713,7 @@ def test_refused_probe_is_auditable_but_never_supports_a_recheck(status):
             query_id="check", target_specialty="radiology", intent="verify_conflict", question="复核气体陷闭。",
         )],
         model=FunctionModel(respond), config=LLMParams(max_steps=5),
-        retriever=_StubRetriever(_make_retrieval_result()), ct_session=session, run_backfill=False,
+        retriever=_StubRetriever(_make_retrieval_result()), ct_session=session,
     )
     assert attempts == 3 and len(result.ct_trace) == 1
     assert not result.ct_trace[0].usable and result.ct_trace[0].query_id == "check"
@@ -1866,3 +1731,273 @@ def test_bare_yes_no_cannot_resolve_a_request_for_morphology(answer):
     record = observe(session, [], question)
     assert not record.usable
     assert observe(session, [record], "Are cysts visible?").usable
+
+
+def test_fixed_grid_failure_has_one_record_and_auditable_reused_tasks(study_with_alternatives, monkeypatch):
+    from mlx_reason_ct.errors import InvalidInputError
+    from agents.radiology_agent.fixed_reading import read_fixed, validate_fixed_reading
+    from schemas.ct_observation import VisualObservation
+    from tools.ct_input import CTStudySession
+
+    stacks, _ = study_with_alternatives
+    chosen, _, extra = [s.info.parameters.reference for s in stacks]
+    failures = []
+
+    class Reader(_StubCTSession):
+        def __init__(self, *, series_stack, **kwargs):
+            super().__init__()
+            self.ref = series_stack.info.parameters.reference
+
+        def ask(self, question):
+            if self.ref == extra:
+                failures.append(question)
+                raise InvalidInputError("NIfTI qform and sform encode different spatial grids")
+            return super().ask(question)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("tools.ct_input.CTReadSession", Reader)
+    with CTStudySession(stacks, config=None, use_cache=False) as session:
+        session.select_primary(chosen)
+        rows = read_fixed(session, {"airways": extra, "trapping": extra, "cysts": extra})
+    assert len(failures) == 1 and len(rows) == 8
+    assert not rows[-1].usable and rows[-1].failure_code == "grid_mismatch"
+    assert rows[-1].reused_fixed_tasks == ["trapping", "cysts"]
+    restored = [VisualObservation.model_validate_json(row.model_dump_json()) for row in rows]
+    assert validate_fixed_reading(restored) == 7
+    with pytest.raises(ValueError):
+        validate_fixed_reading(rows[:-1])
+    with pytest.raises(ValueError):
+        validate_fixed_reading([*rows[:-1], rows[-1].model_copy(update={"reused_fixed_tasks": ["trapping"]})])
+    with pytest.raises(ValueError):
+        VisualObservation.model_validate({**rows[1].model_dump(), "reused_fixed_tasks": ["trapping"]})
+    with pytest.raises(ValueError):
+        validate_fixed_reading([*rows, rows[1].model_copy(update={"obs_id": "CT9"})])
+
+
+def _two_candidate_session():
+    return _StubCTSession(probe_texts=[
+        "Full lung coverage with adequate inspiratory effort.",
+        "Both lower lobes are affected.",
+        "Reticulation extends to the pleura.",
+        "Subpleural basal traction bronchiectasis without honeycombing.",
+        "A small focus of peripheral consolidation is separate from the reticulation.",
+        "No mosaic attenuation is seen.",
+        "Air trapping is not assessable without an expiratory acquisition.",
+        "No discrete cysts or bullae.",
+        "No enlarged lymph nodes or pleural effusion.",
+    ])
+
+
+def _two_candidates():
+    out = _opinion_payload(include_citation=False)
+    out["objective_findings"].extend([
+        dict(dimension="纤维化征象", finding="双下肺外周可见牵拉性支气管扩张。", supporting_fact_ids=["CT5"]),
+        dict(dimension="实变分布", finding="肺外周实变与网状影分离。", supporting_fact_ids=["CT6"]),
+    ])
+    out["pattern_candidates"].append(dict(
+        pattern="混合型", components=["NSIP型", "OP型"], supporting_fact_ids=["CT1", "CT6"],
+        opposing_fact_ids=["CT5"], rationale="不同区域的网状影和实变提示两种改变并存。",
+        reconsider_if="实变仅局限于牵拉支扩的区域。",
+    ))
+    out["pattern_comparisons"] = [dict(
+        left="P1", right="P2", preferred="P1",
+        common_ids=["CT1"], left_ids=["CT5"], right_ids=["CT6"],
+        rationale="共享网状影的依据，牵拉性支扩支持第一项，独立实变支持第二项。",
+        reconsider_if="实变范围扩大且与网状影分离。",
+    )]
+    return out
+
+
+@pytest.mark.parametrize("bad", [
+    "wrong_specialty", "off_list", "missing_pair", "invented_pair_evidence", "wrong_top", "hidden_pattern",
+    "missing_finding", "unsupported_objection", "unsupported_comparison",
+])
+def test_pattern_ranking_is_consistent_and_uses_actual_ct_sources(bad):
+    replies = []
+
+    def respond(messages, info):
+        assert not _is_backfill_schema(info)
+        out = _two_candidates()
+        if not replies:
+            if bad == "wrong_specialty":
+                out["specialty"] = "pathology"
+            elif bad == "off_list":
+                out["pattern_comparisons"][0]["right"] = "P3"
+            elif bad == "missing_pair":
+                out["pattern_comparisons"] = []
+            elif bad == "invented_pair_evidence":
+                out["pattern_comparisons"][0]["left_ids"] = ["CT98"]
+            elif bad == "missing_finding":
+                out["objective_findings"].pop()
+            elif bad == "unsupported_objection":
+                out["pattern_candidates"][1]["opposing_fact_ids"] = ["CT8"]
+            elif bad == "unsupported_comparison":
+                out["pattern_comparisons"][0]["left_ids"] = ["CT7"]
+            elif bad == "wrong_top":
+                out["clinical_summary"] = "影像更符合 NSIP+OP。"
+            else:
+                out["differential_diagnoses"][0]["diagnosis"] = "BIP 型"
+        replies.append(out)
+        return ModelResponse(parts=[ToolCallPart("final_result", out)])
+
+    result = run_radiology_review(
+        "03", RadiologyView(base_anchors=BaseAnchors()), ct_session=_two_candidate_session(),
+        retriever=_StubRetriever(_make_retrieval_result()), model=FunctionModel(respond),
+        config=LLMParams(max_steps=3, max_retries=2),
+    )
+    assert len(replies) == 2
+    assert result.opinion.pattern_map["P2"].components == ["NSIP型", "OP型"]
+    assert len(result.ct_trace) == 10
+
+
+def test_recheck_cannot_reopen_or_replace_candidates_even_in_free_text():
+    prior = SpecialistOpinion.model_validate(_two_candidates())
+    before = prior.model_dump()
+    series = _two_candidate_session()
+    calls = []
+
+    def respond(messages, info):
+        schema = str(info.output_tools[0].parameters_json_schema)
+        assert "pattern_candidates" not in schema and "differential_diagnoses" not in schema
+        assert "clinical_summary" not in schema
+        n = len(calls)
+        calls.append(messages)
+        answer = "改成 BIP 型。" if n == 1 else "可见网状影。"
+        change = {"pattern_candidates": []} if n == 0 else {"withdrawn_findings": [3]}
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(
+            responses=[dict(query_id="Q", target_specialty="radiology", status="confirmed",
+                            answer=answer, supporting_fact_ids=["CT1"])],
+            updated_opinion=change,
+        ))])
+
+    def recheck(text):
+        from agents.radiology_agent.fixed_reading import read_fixed
+        return run_radiology_recheck(
+            "03", RadiologyView(base_anchors=BaseAnchors()), prior_opinion=prior,
+            prior_ct_trace=read_fixed(series, {}), ct_session=series,
+            queries=[TargetedQuery(query_id="Q", target_specialty="radiology", question=text)],
+            model=FunctionModel(respond), config=LLMParams(max_steps=5, max_retries=3),
+            retriever=_StubRetriever(_make_retrieval_result()),
+        )
+
+    with pytest.raises(ValueError):
+        recheck("为何不是 BIP 型？")
+    assert not calls
+    out = recheck("双下肺是否有网状影？")
+    assert len(calls) == 3 and out.result.responses[0].answer == "可见网状影。"
+    assert out.result.updated_opinion.pattern_candidates == prior.pattern_candidates
+    assert out.result.updated_opinion.objective_findings == prior.objective_findings[:2]
+    assert prior.model_dump() == before and not out.ct_trace
+
+
+def test_recheck_restore_cannot_override_initial_signature(tmp_path, monkeypatch):
+    from agents.radiology_agent.fixed_reading import read_fixed
+    from llm.checkpoint import CompletedCall, checkpoint_calls
+
+    session = _two_candidate_session()
+    observations = read_fixed(session, {})
+    prior = SpecialistOpinion.model_validate(_two_candidates())
+
+    def respond(messages, info):
+        return ModelResponse(parts=[ToolCallPart("final_result", dict(responses=[
+            dict(query_id="Q", target_specialty="radiology", status="confirmed",
+                 answer="双下肺可见网状影。", supporting_fact_ids=["CT1"]),
+        ]))])
+
+    def run():
+        with checkpoint_calls(tmp_path):
+            return run_radiology_recheck(
+                prior.case_id, RadiologyView(base_anchors=BaseAnchors()), prior_opinion=prior,
+                prior_ct_trace=observations, ct_session=session,
+                queries=[TargetedQuery(query_id="Q", target_specialty="radiology", question="是否可见网状影？")],
+                model=FunctionModel(respond), config=LLMParams(max_steps=3),
+                retriever=_StubRetriever(_make_retrieval_result()),
+            )
+
+    result = run()
+    assert run().result == result.result
+    restore = CompletedCall.restore
+
+    def replace_summary(self, output_type, deps):
+        saved = restore(self, output_type, deps)
+        saved.updated_opinion.clinical_summary = "改为其他影像模式。"
+        return saved
+
+    monkeypatch.setattr(CompletedCall, "restore", replace_summary)
+    with pytest.raises(ValueError, match="不能覆盖初评"):
+        run()
+
+
+def test_report_cannot_change_the_selected_mixed_candidate_or_inject_a_diagnosis():
+    from agents.radiology_agent.fixed_reading import read_fixed
+    from agents.radiology_agent.reading_sheet import format_reading_markdown
+
+    opinion = SpecialistOpinion.model_validate(_two_candidates())
+    trace = read_fixed(_two_candidate_session(), {})
+    attempts = []
+
+    def respond(messages, info):
+        assert _is_backfill_schema(info)
+        schema = str(info.output_tools[0].parameters_json_schema)
+        assert "pattern_synthesis" not in schema and "pattern_candidates" not in schema
+        assert "clinical_summary" not in _collect_user_prompt(messages)
+        data = _reading_payload()
+        if not attempts:
+            data["pattern_synthesis"] = dict(primary_pattern="BIP型")
+        attempts.append(data)
+        return ModelResponse(parts=[ToolCallPart("final_result", data)])
+
+    def report(candidate):
+        return backfill_hrct_reading(
+            case_id="03", view=RadiologyView(base_anchors=BaseAnchors()),
+            series=None, ct_trace=trace, quant_record=None,
+            opinion=opinion, final_candidate=candidate, model=FunctionModel(respond), params=LLMParams(max_retries=2),
+        )
+
+    with pytest.raises(ValueError, match="初评候选"):
+        report(opinion.pattern_map["P2"].model_copy(update={"components": ["UIP型", "OP型"]}))
+    assert not attempts
+    record = report(opinion.pattern_map["P2"])
+    assert len(attempts) == 2
+    assert record.pattern_synthesis.primary_pattern == "混合型"
+    assert record.pattern_synthesis.primary_mixed_components == ["NSIP型", "OP型"]
+    assert record.pattern_synthesis.supporting_fact_ids == ["CT1", "CT6"]
+    rendered = format_reading_markdown(record)
+    assert opinion.pattern_map["P2"].label in rendered and "可能UIP型" not in rendered
+    assert report(None).pattern_synthesis.primary_pattern is None
+
+
+@pytest.mark.parametrize("emit_json", [False, True])
+def test_cli_only_backfills_when_rendering_for_people(monkeypatch, capsys, emit_json):
+    from contextlib import nullcontext
+    import sys
+    from agents.radiology_agent import cli, RadiologyRunResult
+    from agents.radiology_agent.fixed_reading import read_fixed
+
+    result = RadiologyRunResult(
+        opinion=SpecialistOpinion.model_validate(_two_candidates()), ct_trace=read_fixed(_two_candidate_session(), {}),
+    )
+    display_calls = []
+
+    def fill(messages, info):
+        assert _is_backfill_schema(info)
+        display_calls.append(info)
+        return ModelResponse(parts=[ToolCallPart("final_result", _reading_payload())])
+
+    monkeypatch.setattr(cli, "run_radiology_review", lambda *a, **kw: result)
+    monkeypatch.setattr(cli, "managed_specialist_model", lambda *a: nullcontext((FunctionModel(fill), LLMParams())))
+    for name in ("load_llm_config", "load_ct_reader_config", "load_ct_quant_config"):
+        monkeypatch.setattr(cli, name, lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", ["cli", "--dicom", "/fake", "--case-id", "03"] + (["--json"] if emit_json else []))
+    cli.main()
+    text = capsys.readouterr().out
+    if emit_json:
+        raw = json.loads(text)
+        assert not display_calls
+        assert "reading_record" not in raw
+        assert len(raw["opinion"]["pattern_candidates"]) == 2
+    else:
+        assert len(display_calls) == 1
+        assert "主导模式**　可能UIP型" in text

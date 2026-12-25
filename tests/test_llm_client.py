@@ -275,8 +275,10 @@ def test_run_agent_sync_resumes_step_on_mid_stream_connection_error(
         tool_calls += 1
         return "pong"
 
-    res = run_agent_sync(agent, "go", on_progress=logs.append, label="rad")
-
+    with capture_llm_usage() as records:
+        res = run_agent_sync(agent, "go", on_progress=logs.append, label="rad")
+    assert records[0].retries == 1
+    assert records[0].retry_reasons == ["连接重试 " + ("ModelAPIError" if gateway_error else "ModelConnectionError")]
     assert res.output.value == 42
     assert model_calls == 3
     assert tool_calls == 1
@@ -367,8 +369,21 @@ def test_resume_requires_identical_usage_limits(tmp_path) -> None:
         return ModelResponse(parts=[ToolCallPart("final_result", {"value": len(calls)})])
 
     agent = Agent(model=FunctionModel(respond), output_type=Result)
-    for limit, expected in [(2, 1), (2, 1), (3, 2)]:
-        with checkpoint_calls(tmp_path):
-            result = run_agent_sync(agent, "go", usage_limits=UsageLimits(request_limit=limit))
-        assert result.output.value == expected
+    def execute(path, limit):
+        with checkpoint_calls(path):
+            return run_agent_sync(agent, "go", usage_limits=UsageLimits(request_limit=limit)).output.value
+
+    assert execute(tmp_path, 2) == execute(tmp_path, 2) == 1
+    with pytest.raises(ValueError, match="输入或权限"):
+        execute(tmp_path, 3)
+    assert len(calls) == 1
+    assert execute(tmp_path / "separate", 3) == 2
     assert len(calls) == 2
+
+
+def test_retry_summary_does_not_export_raw_agent_input():
+    from llm.client import _format_retry_summary
+
+    reason = _format_retry_summary([dict(loc=("output", "test"), type="invalid",
+                                         input="private raw answer", msg="检查类型")])
+    assert "private" not in reason and "output.test" in reason and "检查类型" in reason

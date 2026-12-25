@@ -6,23 +6,20 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from schemas.belief import BeliefAudit
-from schemas.consensus import ConsensusAudit
-from schemas.deliberation import Comparison, Attribution, EvidenceMap, LocatedClaim, RevisionAudit
-from schemas.process_review import ProcessReview
-from schemas.case_views import BaseAnchors, CaseId
-from schemas.radiology_reading import CTView, HRCTPattern, HRCTPatternSynthesis
+from schemas.protocol import AblationMode as AblationMode
+from schemas.case_views import BaseAnchors, CaseId, CaseViews
+from schemas.radiology_reading import CT_OBSERVATION_ID, CTView
+from schemas.admission import Stage3Assessment
+from schemas.comparison import PairComparison, check_pairs, validate_diagnoses
 from schemas.specialist_opinion import (
     GuidelineCitation,
     OpinionUpdate,
     SpecialistOpinion,
     Specialty,
-    SupportStrength,
 )
 from tools.ct_quant.schema import CTQuantRecord
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-AblationMode = Literal["A", "A+B", "A+C", "A+B+C"]
 DecisionStage = Literal[1, 2, 3]
 QueryIntent = Literal["consult", "verify_conflict"]
 QueryResponseStatus = Literal["confirmed", "excluded", "not_recorded", "limited_by_exam"]
@@ -31,7 +28,7 @@ WorkupPriority = Literal["essential", "targeted", "optional"]
 WorkupCategory = Literal["diagnostic", "safety_baseline", "auxiliary_followup"]
 
 
-class TargetedQuery(BaseModel):
+class TargetedQuery(BaseModel, extra="forbid"):
     """主持人向目标专科派发的定向客观核查请求。"""
 
     query_id: NonBlank = Field(description="核查请求的唯一编号，与资料编号分开。")
@@ -54,10 +51,6 @@ class TargetedQuery(BaseModel):
     context_fact_ids: list[NonBlank] = Field(
         default_factory=list,
         description="仅 target_specialty='radiology' 时填写，目标为其他专科时必须留空；限与本问题直接有关的共享板临床或病理事实编号。",
-    )
-    clinical_hypothesis: NonBlank | None = Field(
-        default=None,
-        description="仅 target_specialty='radiology' 时可选填写的待验证鉴别假设（不含来源、置信度或他科推理），目标为其他专科时必须留空。",
     )
     quantitative_only: bool = Field(
         default=False,
@@ -84,7 +77,7 @@ class TargetedQuery(BaseModel):
         return (
             self.target_specialty, self.question.strip().rstrip("。?？"),
             tuple(sorted(set(self.context_fact_ids))), self.quantitative_only, self.required_ct_view,
-            self.clinical_hypothesis, "" if self.target_specialty == "radiology" else self.objective_context.strip(),
+            "" if self.target_specialty == "radiology" else self.objective_context.strip(),
         )
 
     def can_reuse(self, previous: TargetedQuery, response: QueryResponse) -> bool:
@@ -168,7 +161,6 @@ class ArbitrationRoundRecord(BaseModel):
     conflicts: list[ConflictRecord] = Field(default_factory=list)
     round_index: int = Field(ge=1, description="仲裁轮次序号（从 1 开始）。")
     opinion_updates: dict[Specialty, SpecialistOpinion] = Field(default_factory=dict)
-    round_source: Literal["chair", "revision"] = "chair"
     consensus_points: list[str] = Field(
         default_factory=list,
         description="本轮已对齐的多学科共识要点。",
@@ -216,14 +208,11 @@ class GlobalEvidenceGap(BaseModel):
     reason_needed: str = Field(description="补齐该项信息对诊断分流的临床意义。")
 
 
-class ClinicalJudgment(BaseModel):
+class ClinicalJudgment(BaseModel, extra="forbid"):
     """会诊结论的内容。证据来源由各组按相应契约提交。"""
 
     diagnosis: NonBlank = Field(
         description="单一疾病或表型的规范名称。把病程变化、并存过程和依据另列。"
-    )
-    support_strength: SupportStrength = Field(
-        description="多学科证据支持强度：strong / moderate / weak。"
     )
     rationale: NonBlank = Field(
         description="用完整、平实的临床中文句子阐述支撑该结论的多学科依据。"
@@ -259,21 +248,26 @@ class EstablishedPhenotype(ClinicalConclusion):
     """独立于病因归属的肺部病变判断。"""
 
     priority: Literal["phenotype"] = "phenotype"
-    support_strength: Literal["moderate", "strong"]
     diagnosis: NonBlank = Field(description="已成立的肺部病变名称，含有依据的性质和类型。")
 
 
-class EvidenceSynthesis(BaseModel):
+class EvidenceSynthesis(BaseModel, extra="forbid"):
     """全局证据合并产出：核销假缺失并锁定全局真缺失。"""
 
     established_phenotype: EstablishedPhenotype | None = Field(
-        default=None, description="各科核对后有中等以上支持的肺部病变。即使病因或模式未定也独立记录，证据不足时留空。"
+        default=None, description="各科核对后有直接患者证据且处理了关键反证的肺部病变。即使病因或模式未定也独立记录，证据不足时留空。"
     )
     working_diagnosis: DiagnosticConclusion | None = Field(
         default=None, description="有正向依据时写入主要 ILD 病因工作诊断并标为主诊断。尚无病因方向时省略此项，单列妨碍判断的依据。"
     )
-    working_pattern: HRCTPattern | None = Field(default=None, description="当前主导影像模式，未定或无图时留空。")
-    pattern_components: list[HRCTPattern] = Field(default_factory=list, description="影像科明确提出混合模式时记录各组成模式。")
+    pattern_choice: Literal["P1", "P2", "P3"] | None = Field(default=None, description="选择初评完整候选编号。无候选或依据均被推翻时为空。")
+    pattern_order: list[NonBlank] = Field(default_factory=list, description="完整候选编号的本版次序，首位为选择。")
+    pattern_reason: str = Field(default="", description="维持、改排或无法确定的原因，说明实际复核对当前判断的影响。")
+    pattern_withdrawals: dict[str, NonBlank] = Field(
+        default_factory=dict, description="仅当初评全部候选均已失去依据时，逐个原编号说明其关键依据如何被撤回或推翻。"
+    )
+    pattern_fact_ids: list[NonBlank] = Field(default_factory=list, description="实际支持本次影像取舍的可见证据编号。")
+    pattern_comparisons: list[PairComparison] = Field(default_factory=list, description="初评影像候选逐对比较，按 P 编号。")
     safety_holds: list[NonBlank] = Field(
         default_factory=list, description="尚未核实、足以阻止当前个体化给药的共同安全前提。仅限有明确依据的条件。"
     )
@@ -295,14 +289,44 @@ class EvidenceSynthesis(BaseModel):
         description="结合全部复核答复后更新的全局分歧最新状态清单（已消解分歧保留并标 resolved=True）。",
     )
 
-    def align_pattern(self, reading: HRCTPatternSynthesis | None) -> None:
-        """采纳影像科的混合模式时，组成直接取自该次阅片记录。"""
-        if self.working_pattern != "混合型":
-            self.pattern_components = []
-        elif reading and reading.primary_pattern == "混合型":
-            self.pattern_components = list(reading.primary_mixed_components)
-        elif reading and reading.secondary_pattern == "混合型":
-            self.pattern_components = list(reading.secondary_mixed_components)
+    def selected_pattern(self, radiology: SpecialistOpinion | None, facts=None):
+        """始终从初评候选表按号取出完整模式。只读，不允许用全局枚举自由判型。"""
+        options = radiology.pattern_map if radiology else {}
+        if set(self.pattern_order) != set(options):
+            raise ValueError("影像排序必须且只能包含初评候选编号")
+        check_pairs(self.pattern_order, self.pattern_comparisons, facts)
+        if any(pair.coexisting for pair in self.pattern_comparisons):
+            raise ValueError("不能以并存为由合成未提名的影像模式")
+        refs = set(self.pattern_fact_ids)
+        if len(refs) != len(self.pattern_fact_ids):
+            raise ValueError("影像判型引用不得重复")
+        if facts is not None and not refs <= set(facts):
+            raise ValueError("影像取舍引用了不可见的事实")
+        if not options:
+            if self.pattern_choice or refs or self.pattern_withdrawals:
+                raise ValueError("无初评影像候选，不能选择模式")
+            return None
+        if not self.pattern_reason.strip():
+            raise ValueError("须记录影像取舍或撤回的实际依据与原因")
+        if not self.pattern_choice:
+            if set(self.pattern_withdrawals) != set(options):
+                raise ValueError("只要还有可选候选就须选定一个，全部失据须逐项说明")
+            original = {fid for item in options.values() for fid in item.supporting_fact_ids
+                        if CT_OBSERVATION_ID.fullmatch(fid)}
+            if facts is not None and original.intersection(facts) and not refs:
+                raise ValueError("已有图像依据仍在时，撤回全部候选须列出实际反证")
+            return None
+        if self.pattern_withdrawals:
+            raise ValueError("保留影像首选与撤回全部候选不能同时成立")
+        if self.pattern_order[0] != self.pattern_choice:
+            raise ValueError("唯一影像选择须与本版排序第一位一致")
+        if not any(CT_OBSERVATION_ID.fullmatch(fid) for fid in refs):
+            raise ValueError("选择影像模式须有直接图像依据")
+        if self.pattern_choice != "P1" and not any(
+            p.preferred == self.pattern_choice and "P1" in (p.left, p.right) for p in self.pattern_comparisons
+        ):
+            raise ValueError("改动初评首选须有相对原首选的区分依据")
+        return options[self.pattern_choice]
 
 
 class MergedEvidenceSummary(EvidenceSynthesis):
@@ -418,9 +442,12 @@ class TreatmentGuidance(BaseModel):
         return self
 
 
-class GatingDraft(BaseModel):
+class GatingDraft(BaseModel, extra="forbid"):
     """主持人的阶段选择、候选排序和处置意见。"""
 
+    admission: Stage3Assessment | None = None
+    comparisons: list[PairComparison] = Field(default_factory=list, description="所有病因候选按原名逐对比较。")
+    opposing_fact_ids: dict[str, list[NonBlank]] = Field(default_factory=dict, description="逐项病因的实际反证。")
     final_stage: DecisionStage = Field(
         description="1 仅有鉴别方向，病因未定，所有候选均属次要。2 已有初步判断，尚需检查。3 能确定主要诊断并制定完整治疗方案。"
     )
@@ -475,20 +502,27 @@ class GatingDecision(GatingDraft):
                 raise ValueError("Stage 3 明确诊断必须包含至少 1 项 primary 主要结论")
             if self.treatment_guidance is None:
                 raise ValueError("Stage 3 必须包含 treatment_guidance 完整治疗与用药方案")
-            if not any(c.priority == "primary" and c.support_strength != "weak" for c in self.conclusions):
-                raise ValueError("Stage 3 至少需要一项中等或强支持的主要结论")
+        validate_diagnoses(self.final_stage, self.conclusions, self.comparisons, self.opposing_fact_ids, self.admission)
         return self
+
+
+def reported_clinical_ids(views: CaseViews) -> set[str]:
+    """个体化安全依据按临床视图和回报状态确定，不由事实编号的字母推断。"""
+    return {fact.fact_id for view in (views.pulmonology_view, views.rheumatology_view)
+            for fact in view.clinical_facts if fact.polarity != "pending"}
 
 
 class SharedMDDState(BaseModel):
     """团队级动态共享状态板。"""
 
     case_id: CaseId
-    ablation_mode: AblationMode = "A"
+    ablation_mode: AblationMode = "full"
     base_anchors: BaseAnchors = Field(default_factory=BaseAnchors)
     source_facts: dict[str, str] = Field(default_factory=dict, exclude=True)
     pending_facts: dict[str, str] = Field(default_factory=dict, exclude=True)
-    max_rounds: int = Field(default=2, ge=0)
+    polarities: dict[str, str] = Field(default_factory=dict, exclude=True)
+    clinical_fact_ids: set[str] = Field(default_factory=set, exclude=True)
+    max_rounds: int | None = Field(default=None, ge=0)
     current_round: int = Field(default=0, ge=0)
     active_specialties: list[Specialty] = Field(default_factory=list)
     has_hrct: bool = False
@@ -501,16 +535,3 @@ class SharedMDDState(BaseModel):
     conflicts: list[ConflictRecord] = Field(default_factory=list)
     merged_evidence: MergedEvidenceSummary | None = None
     gating_decision: GatingDecision | None = None
-    evidence_map: EvidenceMap | None = None
-    scopes: dict[str, LocatedClaim] = Field(default_factory=dict)
-    revision: RevisionAudit | None = None
-    consensus: ConsensusAudit | None = Field(default=None, exclude_if=lambda value: value is None)
-    merge_comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
-    decision_comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
-    belief: BeliefAudit | None = Field(default=None, exclude_if=lambda value: value is None)
-    forecast_timing: Literal["prospective", "masked_replay"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    process_review: ProcessReview | None = None
-    merge_attributions: list[Attribution] = Field(default_factory=list)
-    final_attributions: list[Attribution] = Field(default_factory=list)

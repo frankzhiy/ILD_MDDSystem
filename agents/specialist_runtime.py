@@ -16,8 +16,9 @@ from pydantic_ai.capabilities import PrepareOutputTools
 from pydantic_ai.models import Model
 
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
-from llm.client import ProgressCallback, close_model, create_model, run_agent_sync
+from llm.client import ProgressCallback, close_model, create_model, current_exploration, run_agent_sync
 from schemas.case_views import normalize_case_id
+from schemas.clinical_text import check_clinical_text
 from schemas.mdd_state import RecheckDraft, SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
 from tools.ragflow.retrieve import (
@@ -142,8 +143,11 @@ def resolve_effective_max_steps(
     role: str,
     params: LLMParams,
     max_steps: int | None,
-) -> int:
+) -> int | None:
     """校验并确定单次专科运行的最大请求步数上限。"""
+    limits = current_exploration.get()
+    if limits is not None:
+        return limits.max_model_requests
     effective = max_steps if max_steps is not None else params.max_steps
     if effective is None or effective < 1:
         raise ValueError(f"{role} 角色必须配置有效的正整数 max_steps")
@@ -266,7 +270,12 @@ def reference_choices(*fields: str, choices) -> PrepareOutputTools:
                         continue
                     prop = properties[key]
                     if ids:
-                        prop.get("items", prop)["enum"] = ids
+                        # 映射类型按值约束引用，避免把整个 object 错绑到字符串枚举。
+                        target = prop.get("additionalProperties", prop)
+                        if isinstance(target, dict):
+                            leaf = target.get("items", target)
+                            if leaf.get("type") == "string" or "enum" in leaf:
+                                leaf["enum"] = ids
                     elif "items" in prop:
                         prop["description"] = "本次无可引用记录，留空列表。"
             prepared.append(replace(tool, parameters_json_schema=schema))
@@ -275,16 +284,50 @@ def reference_choices(*fields: str, choices) -> PrepareOutputTools:
     return PrepareOutputTools(prepare, id="refs_" + "_".join(fields))
 
 
+def clinical_output(role: Specialty) -> PrepareOutputTools:
+    """临床与病理初评不能提名影像模式。生成前只给本专科可填写的字段。"""
+    async def prepare(ctx, tools):
+        results = []
+        for tool in tools:
+            schema = deepcopy(tool.parameters_json_schema)
+            props = schema["properties"]
+            for name in ("pattern_candidates", "pattern_comparisons"):
+                props.pop(name, None)
+            schema.get("$defs", {}).pop("PatternCandidate", None)
+            props["specialty"]["enum"] = [role]
+            results.append(replace(tool, parameters_json_schema=schema))
+        return results
+
+    return PrepareOutputTools(prepare, id="clinical_output")
+
+
 def fact_choices(choices) -> PrepareOutputTools:
-    return reference_choices("supporting_fact_ids", "opposing_fact_ids", choices=choices)
+    return reference_choices("supporting_fact_ids", "opposing_fact_ids", "left_ids", "right_ids",
+                             "common_ids", "unexplained_ids", "pattern_fact_ids", "fact_ids", "fact_id",
+                             "applicability_fact_ids", choices=choices)
+
+
+def opinion_chunk_ids(opinion: SpecialistOpinion) -> set[str]:
+    """本科署名中实际采信、复核时可以沿用的片段。"""
+    return {c.chunk_id for c in opinion.cited_guidelines} | {
+        cid for finding in opinion.objective_findings for cid in finding.cited_chunk_ids
+    }
+
+
+def recheck_history(opinion: SpecialistOpinion, traces: Sequence[RetrievalResult]) -> list[RetrievalResult]:
+    """按片段筛选历史检索。同一次召回的其他片段不能随已采信内容一并转交。"""
+    allowed = opinion_chunk_ids(opinion)
+    result = []
+    for trace in traces:
+        chunks = [c for c in trace.chunks if c.chunk_id in allowed]
+        if chunks:
+            result.append(trace.model_copy(update={"chunks": chunks}))
+    return result
 
 
 def guideline_choices(prior: SpecialistOpinion | None = None) -> PrepareOutputTools:
     """本次检索可见的指南编号，复核时沿用原意见已经引用的片段。"""
-    visible = set()
-    if prior:
-        visible.update(c.chunk_id for c in prior.cited_guidelines)
-        visible.update(cid for f in prior.objective_findings for cid in f.cited_chunk_ids)
+    visible = opinion_chunk_ids(prior) if prior else set()
     return reference_choices(
         "chunk_id", "cited_chunk_ids", choices=lambda deps: visible | deps.seen_chunk_ids
     )
@@ -298,9 +341,9 @@ def collect_opinion_fact_ids(opinion: SpecialistOpinion) -> list[str]:
         for fid in item.supporting_fact_ids
     ] + [
         fid
-        for candidate in opinion.differential_diagnoses
+        for candidate in [*opinion.differential_diagnoses, *opinion.pattern_candidates]
         for fid in (*candidate.supporting_fact_ids, *candidate.opposing_fact_ids)
-    ]
+    ] + [fid for pair in [*opinion.comparisons, *opinion.pattern_comparisons] for fid in pair.fact_ids]
 
 
 def validate_fact_ids(
@@ -338,12 +381,29 @@ def validate_guideline_citations(
     return output.model_copy(update={"cited_guidelines": aligned_citations})
 
 
+def compact_rows(data: dict, field: str) -> dict:
+    """只对已经授权、列一致的多条记录合并表头，值与引用始终留在原行。"""
+    rows = data.get(field, [])
+    if len(rows) < 3 or any(row.keys() != rows[0].keys() for row in rows[1:]):
+        return data
+    columns = list(rows[0])
+    return {**data, field: {
+        "columns": columns, "rows": [[row[key] for key in columns] for row in rows],
+    }}
+
+
+def clinical_record_json(view: dict) -> str:
+    """只改变出站表示。极性、来源路径、数值及比较符与事实编号逐行对应。"""
+    field = "pathology_facts" if "pathology_facts" in view else "clinical_facts"
+    return json.dumps(compact_rows(view, field), ensure_ascii=False, separators=(",", ":"))
+
+
 def format_prior_opinion(opinion: SpecialistOpinion) -> str:
     """复核时按本次所见序号撤回，避免相同措辞误删其它部位的发现。"""
     data = opinion.model_dump(exclude_defaults=True)
     for n, finding in enumerate(data.get("objective_findings", []), 1):
         finding["序号"] = n
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(compact_rows(data, "objective_findings"), ensure_ascii=False, separators=(",", ":"))
 
 
 _PENDING_ASSERTION = re.compile(
@@ -356,6 +416,12 @@ def validate_pending_status(
     opinion: SpecialistOpinion, pending: dict[str, str], responses=(),
 ) -> None:
     """在途状态只取自 T0，不能把检查建议或待回报编号当作实际结果。"""
+    try:
+        check_clinical_text(opinion.clinical_summary)
+    except ValueError as exc:
+        raise ModelRetry(
+            f"{exc}。请修正 clinical_summary。用药史有临床意义时照实保留，具体历史剂量留在原始病史和客观发现中。"
+        ) from exc
     if set(collect_opinion_fact_ids(opinion)).intersection(pending):
         raise ModelRetry("待回报资料只能记录为在途，不能作为已回报所见或诊断依据。")
 
@@ -389,13 +455,23 @@ def validate_recheck_output(
     prior_opinion: SpecialistOpinion,
     expected_queries: Sequence[TargetedQuery],
     retrieval_traces: Sequence[RetrievalResult],
+    seen_chunk_ids: set[str] | None = None,
 ) -> SpecialistRecheckResult:
     """校验复核答复覆盖全部核查问题，且所有指南引用均真实可溯源。"""
     if any(i > len(prior_opinion.objective_findings) for i in draft.updated_opinion.withdrawn_findings):
         raise ModelRetry("请按本次提供的发现序号撤回旧所见。")
-    result = SpecialistRecheckResult(
-        responses=draft.responses, updated_opinion=draft.updated_opinion.apply(prior_opinion)
-    )
+    try:
+        result = SpecialistRecheckResult(
+            responses=draft.responses, updated_opinion=draft.updated_opinion.apply(prior_opinion)
+        )
+    except ValueError as exc:
+        raise ModelRetry(str(exc)) from exc
+    # 工具模式中的 enum 仅帮助模型填写。此处按实际输入重新检验回执和更新后的署名。
+    visible = opinion_chunk_ids(prior_opinion).union(seen_chunk_ids or ())
+    cited = opinion_chunk_ids(result.updated_opinion)
+    cited.update(cid for reply in result.responses for cid in reply.cited_chunk_ids)
+    if cited - visible:
+        raise ModelRetry("指南引用须来自本科上次署名中采信的片段或本次复核实际检索到的片段。")
     expected_ids = [q.query_id for q in expected_queries]
     responded_ids = [r.query_id for r in result.responses]
     if len(set(responded_ids)) != len(responded_ids):
@@ -456,21 +532,23 @@ def align_recheck_result(
     )
 
 
-def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
-    """将待核查问题格式化为去偏置的临床核查包。"""
-    payload = [
+def targeted_query_payload(queries: Sequence[TargetedQuery]) -> list[dict]:
+    """模型输入和科研记录共用同一组已获准的核查字段。"""
+    return [
         {
             "query_id": query.query_id,
             "intent": query.intent,
             "question": query.question,
             "objective_context": query.objective_context,
-            **({"clinical_hypothesis": query.clinical_hypothesis} if query.clinical_hypothesis else {}),
             **({"quantitative_only": True} if query.quantitative_only else {}),
             **({"required_ct_view": query.required_ct_view} if query.required_ct_view else {}),
         }
         for query in queries
     ]
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
+    return json.dumps(targeted_query_payload(queries), ensure_ascii=False, separators=(",", ":"))
 
 
 def run_clinical_recheck_session(
@@ -529,6 +607,7 @@ def run_clinical_recheck_session(
                 prior_opinion=prior_opinion,
                 expected_queries=queries,
                 retrieval_traces=[*prior_retrieval_trace, *ctx.deps.retrieval_trace],
+                seen_chunk_ids=ctx.deps.seen_chunk_ids,
             )
             validate_pending_status(validated.updated_opinion, pending, validated.responses)
             if fact_id_pool is not None:
@@ -540,7 +619,7 @@ def run_clinical_recheck_session(
 
         user_prompt = (
             f"case_id: {case_id}\n\n"
-            f"clinical_record:\n{view_json}\n\n"
+            f"clinical_record:\n{clinical_record_json(view)}\n\n"
             f"prior_opinion:\n{format_prior_opinion(prior_opinion)}\n\n"
             f"targeted_queries:\n{format_targeted_queries(queries)}"
         )

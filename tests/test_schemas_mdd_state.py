@@ -15,6 +15,7 @@ from schemas.mdd_state import (
     SharedMDDState,
     TreatmentGuidance,
 )
+from tests.admission_fixtures import assessment
 
 
 def _workup(priority: str = "essential") -> RecommendedWorkup:
@@ -39,9 +40,8 @@ def _treatment() -> TreatmentGuidance:
 
 def _conclusion(priority: str = "primary") -> DiagnosticConclusion:
     return DiagnosticConclusion(
-        diagnosis="特发性肺纤维化",
+        diagnosis="特发性肺纤维化" if priority == "primary" else "纤维化性过敏性肺炎",
         priority=priority,  # type: ignore[arg-type]
-        support_strength="strong" if priority == "primary" else "weak",
         rationale="多学科证据支持",
         supporting_fact_ids=["CT1", "P1"],
         supporting_specialties=["radiology", "pulmonology"],
@@ -58,7 +58,7 @@ def test_gating_decision_stage_1_rules() -> None:
     )
     assert valid_empty.final_stage == 1
 
-    # Stage 1 允许仅保留 secondary 弱待排方向
+    # Stage 1 允许仅保留 secondary 待排方向
     valid_secondary = GatingDecision(
         final_stage=1,
         stage_rationale="核心基线缺失，仅保留初步待排线索。",
@@ -136,10 +136,19 @@ def test_gating_decision_stage_2_and_3_rules() -> None:
             treatment_guidance=_treatment(),
         )
 
+    candidates = [_conclusion("primary"), _conclusion("secondary")]
+    with pytest.raises(ValidationError, match="两两比较"):
+        GatingDecision(final_stage=2, stage_rationale="有两个待鉴别方向", conclusions=candidates,
+                       recommended_workups=[_workup()])
     stage_2 = GatingDecision(
         final_stage=2,
         stage_rationale="需进一步补查",
-        conclusions=[_conclusion("primary"), _conclusion("secondary")],
+        conclusions=candidates,
+        comparisons=[dict(
+            left=candidates[0].diagnosis, right=candidates[1].diagnosis, common_ids=["P1"],
+            left_ids=["CT1"], preferred=candidates[0].diagnosis,
+            rationale="形态分布倾向首选，病程相容。", reconsider_if="获得新的暴露资料。",
+        )],
         recommended_workups=[_workup()],
     )
     assert len(stage_2.conclusions) == 2
@@ -158,6 +167,7 @@ def test_gating_decision_stage_2_and_3_rules() -> None:
             final_stage=3,
             stage_rationale="缺少用药指导",
             conclusions=[_conclusion("primary")],
+            admission=assessment("特发性肺纤维化", "CT1"),
             recommended_workups=[],
         )
 
@@ -165,6 +175,7 @@ def test_gating_decision_stage_2_and_3_rules() -> None:
         final_stage=3,
         stage_rationale="多学科证据闭环",
         conclusions=[_conclusion("primary")],
+        admission=assessment("特发性肺纤维化", "CT1"),
         recommended_workups=[],
         treatment_guidance=_treatment(),
     )
@@ -174,9 +185,9 @@ def test_gating_decision_stage_2_and_3_rules() -> None:
 
 def test_shared_mdd_state_defaults() -> None:
     state = SharedMDDState(case_id="03", active_specialties=["radiology", "pulmonology"])
-    assert state.ablation_mode == "A"
+    assert state.ablation_mode == "full"
     assert state.current_round == 0
-    assert state.max_rounds == 2
+    assert state.max_rounds is None
 
     merged = MergedEvidenceSummary(
         updated_conflicts=[
@@ -196,24 +207,28 @@ def test_shared_mdd_state_defaults() -> None:
 
 
 @pytest.mark.parametrize("override", [
-    {"supporting_fact_ids": []}, {"supporting_specialties": []}, {"support_strength": "weak"},
+    {"supporting_fact_ids": []}, {"supporting_specialties": []}, {"supporting_fact_ids": ["未支持判据的其他证据"]},
 ])
 def test_stage3_requires_supported_main_conclusion(override: dict) -> None:
     with pytest.raises(ValidationError):
         GatingDecision(final_stage=3, stage_rationale="已评估",
+                       admission=assessment("特发性肺纤维化", "CT1"),
                        conclusions=[_conclusion().model_dump() | override], treatment_guidance=_treatment())
+
+
+def test_stage3_cannot_be_enabled_by_a_self_rating_or_a_primary_alone():
+    assert "support_strength" not in DiagnosticConclusion.model_fields
+    with pytest.raises(ValidationError, match="admission"):
+        GatingDecision(final_stage=3, stage_rationale="已有主要候选。",
+                       conclusions=[_conclusion()], treatment_guidance=_treatment())
+    with pytest.raises(ValidationError, match="support_strength"):
+        DiagnosticConclusion.model_validate(_conclusion().model_dump() | {"support_strength": "strong"})
 
 
 def test_stage1_workup_requires_nonblank_feasibility() -> None:
     with pytest.raises(ValidationError):
         GatingDecision(final_stage=1, stage_rationale="缺乏依据",
                        recommended_workups=[_workup().model_dump() | {"feasibility_note": "  "}])
-
-
-def test_ablation_audit_contracts_default_none_on_shared_state() -> None:
-    state = SharedMDDState(case_id="03")
-    assert state.evidence_map is None
-    assert state.revision is None
 
 
 def test_individualized_dose_requires_patient_evidence_and_no_unknown_inputs() -> None:

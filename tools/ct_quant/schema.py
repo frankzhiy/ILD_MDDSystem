@@ -112,9 +112,9 @@ class CTQuantRecord(BaseModel):
 
 def format_quant_for_prompt(record: CTQuantRecord) -> str:
     """将定量测量清单格式化为供影像科 Agent 与主持人使用的结构化文本（不含直方图 bin 数组）。"""
-    v = record.vessels
-    l = record.lung
-    e = record.esophagus
+    vessels = record.vessels
+    lung = record.lung
+    esophagus = record.esophagus
     lobe_lines = [
         (
             f"  - {item.lobe_zh}（{item.lobe}）: 体积 {item.volume_ml:.1f} mL | "
@@ -122,15 +122,15 @@ def format_quant_for_prompt(record: CTQuantRecord) -> str:
             f"高衰减区间([-700,-200]HU) {item.high_attenuation_pct:.2f}% | "
             f"极高衰减区(>-200HU) {item.very_high_attenuation_pct:.2f}%"
         )
-        for item in l.lobes
+        for item in lung.lobes
     ]
     vessel_lines = [
-        "1. 大血管径线（主肺动脉 / 升主动脉，轴位测量层面 z=" + str(v.slice_z) + "）：",
-        f"  - 主肺动脉（MPA）最大内切径：3D={v.mpa_diameter_3d_mm:.1f} mm（2D截面={v.mpa_diameter_2d_mm:.1f} mm）",
-        f"  - 升主动脉（AAo）最大内切径：3D={v.aao_diameter_3d_mm:.1f} mm（2D截面={v.aao_diameter_2d_mm:.1f} mm）",
-        f"  - PA/Ao 比值：3D={v.pa_ao_ratio_3d:.2f}（2D={v.pa_ao_ratio_2d:.2f}）",
+        "1. 大血管径线（主肺动脉 / 升主动脉，轴位测量层面 z=" + str(vessels.slice_z) + "）：",
+        f"  - 主肺动脉（MPA）最大内切径：3D={vessels.mpa_diameter_3d_mm:.1f} mm（2D截面={vessels.mpa_diameter_2d_mm:.1f} mm）",
+        f"  - 升主动脉（AAo）最大内切径：3D={vessels.aao_diameter_3d_mm:.1f} mm（2D截面={vessels.aao_diameter_2d_mm:.1f} mm）",
+        f"  - PA/Ao 比值：3D={vessels.pa_ao_ratio_3d:.2f}（2D={vessels.pa_ao_ratio_2d:.2f}）",
     ]
-    discrepancy_note = vessel_discrepancy_warning(v)
+    discrepancy_note = vessel_discrepancy_warning(vessels)
     if discrepancy_note is not None:
         vessel_lines.append(f"  - 注意：{discrepancy_note}")
 
@@ -140,9 +140,9 @@ def format_quant_for_prompt(record: CTQuantRecord) -> str:
             *vessel_lines,
             "2. 五肺叶容积与密度统计：",
             (
-                f"  - 全肺总容积：{l.total_volume_ml:.1f} mL（右肺 {l.right_volume_ml:.1f} mL，"
-                f"左肺 {l.left_volume_ml:.1f} mL）；双下叶合计 {l.lower_lobes_volume_ml:.1f} mL"
-                f"（占全肺 {l.lower_lobes_ratio_pct:.1f}%）"
+                f"  - 全肺总容积：{lung.total_volume_ml:.1f} mL（右肺 {lung.right_volume_ml:.1f} mL，"
+                f"左肺 {lung.left_volume_ml:.1f} mL）；双下叶合计 {lung.lower_lobes_volume_ml:.1f} mL"
+                f"（占全肺 {lung.lower_lobes_ratio_pct:.1f}%）"
             ),
             *lobe_lines,
             (
@@ -151,14 +151,14 @@ def format_quant_for_prompt(record: CTQuantRecord) -> str:
             ),
             "3. 胸段食管分段口径（短轴内切径 / 等效圆径）：",
             (
-                f"  - 上中段（胸段上 2/3）：短轴中位数 {e.upper_mid.inscribed_median_mm:.1f} mm，"
-                f"P90 {e.upper_mid.inscribed_p90_mm:.1f} mm，最大 {e.upper_mid.inscribed_max_mm:.1f} mm"
-                f"（等效圆最大 {e.upper_mid.equiv_max_mm:.1f} mm，z={e.upper_mid.max_slice_z}）"
+                f"  - 上中段（胸段上 2/3）：短轴中位数 {esophagus.upper_mid.inscribed_median_mm:.1f} mm，"
+                f"P90 {esophagus.upper_mid.inscribed_p90_mm:.1f} mm，最大 {esophagus.upper_mid.inscribed_max_mm:.1f} mm"
+                f"（等效圆最大 {esophagus.upper_mid.equiv_max_mm:.1f} mm，z={esophagus.upper_mid.max_slice_z}）"
             ),
             (
-                f"  - 近膈肌下段（胸段下 1/3）：短轴中位数 {e.lower_third.inscribed_median_mm:.1f} mm，"
-                f"P90 {e.lower_third.inscribed_p90_mm:.1f} mm，最大 {e.lower_third.inscribed_max_mm:.1f} mm"
-                f"（等效圆最大 {e.lower_third.equiv_max_mm:.1f} mm，z={e.lower_third.max_slice_z}）"
+                f"  - 近膈肌下段（胸段下 1/3）：短轴中位数 {esophagus.lower_third.inscribed_median_mm:.1f} mm，"
+                f"P90 {esophagus.lower_third.inscribed_p90_mm:.1f} mm，最大 {esophagus.lower_third.inscribed_max_mm:.1f} mm"
+                f"（等效圆最大 {esophagus.lower_third.equiv_max_mm:.1f} mm，z={esophagus.lower_third.max_slice_z}）"
             ),
         ]
     )
@@ -170,28 +170,28 @@ def format_quant_markdown(
     qc_image_relpaths: dict[str, str] | None = None,
 ) -> str:
     """将定量测量清单格式化为面向临床医生展示的 Markdown 表格与可选质控图。"""
-    v = record.vessels
-    l = record.lung
-    e = record.esophagus
-    discrepancy_note = vessel_discrepancy_warning(v)
+    vessels = record.vessels
+    lung = record.lung
+    esophagus = record.esophagus
+    discrepancy_note = vessel_discrepancy_warning(vessels)
     lines = [
         f"- TotalSegmentator 三维分割及原图几何测量，原始序列体素间距为 `{record.spacing_mm[0]:.2f}×{record.spacing_mm[1]:.2f}×{record.spacing_mm[2]:.2f} mm`。",
         "",
         "### 1. 大血管径线与胸段食管口径",
         "| 测量项目 | 核心实测值 | 辅助参考 / 层面 |",
         "| :--- | :--- | :--- |",
-        f"| 主肺动脉直径（MPA） | **{v.mpa_diameter_3d_mm:.1f} mm**（3D 内切） | 2D 截面 {v.mpa_diameter_2d_mm:.1f} mm（z={v.slice_z}） |",
-        f"| 升主动脉直径（AAo） | **{v.aao_diameter_3d_mm:.1f} mm**（3D 内切） | 2D 截面 {v.aao_diameter_2d_mm:.1f} mm（z={v.slice_z}） |",
-        f"| 主肺动脉 / 升主动脉比值（PA/Ao） | **{v.pa_ao_ratio_3d:.2f}** | 2D 比值 {v.pa_ao_ratio_2d:.2f} |",
+        f"| 主肺动脉直径（MPA） | **{vessels.mpa_diameter_3d_mm:.1f} mm**（3D 内切） | 2D 截面 {vessels.mpa_diameter_2d_mm:.1f} mm（z={vessels.slice_z}） |",
+        f"| 升主动脉直径（AAo） | **{vessels.aao_diameter_3d_mm:.1f} mm**（3D 内切） | 2D 截面 {vessels.aao_diameter_2d_mm:.1f} mm（z={vessels.slice_z}） |",
+        f"| 主肺动脉 / 升主动脉比值（PA/Ao） | **{vessels.pa_ao_ratio_3d:.2f}** | 2D 比值 {vessels.pa_ao_ratio_2d:.2f} |",
         (
-            f"| 胸段食管（上中段 2/3） | 中位数 **{e.upper_mid.inscribed_median_mm:.1f} mm** / "
-            f"最大 **{e.upper_mid.inscribed_max_mm:.1f} mm** | P90 {e.upper_mid.inscribed_p90_mm:.1f} mm，"
-            f"等效圆最大 {e.upper_mid.equiv_max_mm:.1f} mm（z={e.upper_mid.max_slice_z}） |"
+            f"| 胸段食管（上中段 2/3） | 中位数 **{esophagus.upper_mid.inscribed_median_mm:.1f} mm** / "
+            f"最大 **{esophagus.upper_mid.inscribed_max_mm:.1f} mm** | P90 {esophagus.upper_mid.inscribed_p90_mm:.1f} mm，"
+            f"等效圆最大 {esophagus.upper_mid.equiv_max_mm:.1f} mm（z={esophagus.upper_mid.max_slice_z}） |"
         ),
         (
-            f"| 胸段食管（近膈肌下 1/3） | 中位数 **{e.lower_third.inscribed_median_mm:.1f} mm** / "
-            f"最大 **{e.lower_third.inscribed_max_mm:.1f} mm** | P90 {e.lower_third.inscribed_p90_mm:.1f} mm，"
-            f"等效圆最大 {e.lower_third.equiv_max_mm:.1f} mm（z={e.lower_third.max_slice_z}） |"
+            f"| 胸段食管（近膈肌下 1/3） | 中位数 **{esophagus.lower_third.inscribed_median_mm:.1f} mm** / "
+            f"最大 **{esophagus.lower_third.inscribed_max_mm:.1f} mm** | P90 {esophagus.lower_third.inscribed_p90_mm:.1f} mm，"
+            f"等效圆最大 {esophagus.lower_third.equiv_max_mm:.1f} mm（z={esophagus.lower_third.max_slice_z}） |"
         ),
     ]
     if discrepancy_note is not None:
@@ -201,15 +201,15 @@ def format_quant_markdown(
             "",
             "### 2. 五肺叶容积与密度统计",
             (
-                f"- **全肺总容积**：**{l.total_volume_ml:.1f} mL**（右肺 {l.right_volume_ml:.1f} mL，左肺 {l.left_volume_ml:.1f} mL）；"
-                f"**双下叶合计**：**{l.lower_lobes_volume_ml:.1f} mL**（占全肺 **{l.lower_lobes_ratio_pct:.1f}%**）"
+                f"- **全肺总容积**：**{lung.total_volume_ml:.1f} mL**（右肺 {lung.right_volume_ml:.1f} mL，左肺 {lung.left_volume_ml:.1f} mL）；"
+                f"**双下叶合计**：**{lung.lower_lobes_volume_ml:.1f} mL**（占全肺 **{lung.lower_lobes_ratio_pct:.1f}%**）"
             ),
             "",
             "| 肺叶 | 容积（mL） | 平均 CT 值（HU） | 低衰减区（<-950 HU） | 高衰减区间（[-700,-200] HU） | 极高衰减区（>-200 HU） |",
             "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
-    for item in l.lobes:
+    for item in lung.lobes:
         lines.append(
             f"| {item.lobe_zh} | {item.volume_ml:.1f} | {item.mean_hu:.1f} | "
             f"{item.low_attenuation_pct:.2f}% | {item.high_attenuation_pct:.2f}% | "

@@ -1,8 +1,10 @@
-"""按本地病例清单顺序运行完整有图会诊。VS Code 点击运行默认 A+B+C。"""
+"""按本地清单顺序运行 ILD-MDD 会诊，默认有图、单组 full。"""
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import csv
 from pathlib import Path
 import subprocess
@@ -12,7 +14,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from intake.run import run_intake
-from mdd_orchestrator import cli
+from mdd_orchestrator import cli, meta_run
+from schemas.protocol import GROUPS, PROTOCOL
 from mdd_orchestrator.reporter import read_published_trace
 
 
@@ -28,21 +31,64 @@ def _require_reader() -> None:
         raise SystemExit(f"NV-Reason-CT 无法加载 MLX/Metal。请在可访问 GPU 的 ILD 环境中运行。{reason}")
 
 
+@contextmanager
+def _job_status(
+    output: Path, key: str, case_id: str, arms: tuple[str, ...],
+) -> Iterator[tuple[str | None, bool]]:
+    """返回启动选项和是否仍需推理。调用方执行期间保留锁，任何时刻只持有一个病例的锁。"""
+    root = output / PROTOCOL
+    with meta_run.batch_slot(output.parent, key) as (execution, published):
+        pending = cli._latest_pending(root / ".pending" / key)
+        if execution and pending and pending.name != execution:
+            raise ValueError("批次启动编号与已有断点不一致")
+        if pending:
+            execution = pending.name
+        paired = len(arms) > 1
+        done = {}
+        for arm in arms:
+            for directory in (root / arm).glob("*"):
+                if not directory.is_dir() or directory.name.startswith(".staging-"):
+                    continue
+                trace = read_published_trace(directory, case_id, arm)
+                meta_run.verify_trace(trace, digest=key, paired=paired)
+                if execution and (trace.pair_id or trace.run_id) != (execution if paired else execution[:12]):
+                    raise ValueError("批次产物与任务的运行编号不一致")
+                if arm in done:
+                    raise ValueError("同一批次任务的组有多份产物")
+                done[arm] = trace.pair_id
+        if published - done.keys() or (execution and not pending and not done):
+            raise ValueError("已启动的批次任务缺失已发布产物或断点，禁止重新采样")
+        if done and (len(set(done.values())) != 1 or (not pending and set(done) != set(arms))):
+            raise ValueError("批次产物缺组或配对编号不一致，未找到可续跑的断点。")
+        if done and not pending:
+            print(f"保留已完成结果 {output}")
+            yield None, False
+        else:
+            yield "--resume" if pending else "--fresh", set(done) != set(arms)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cohort", type=Path, default=cli._DEFAULT_CASES_DIR.parent / "cohort.csv")
     parser.add_argument("--output-dir", type=Path, default=cli._REPO_ROOT / "outputs/mdd_batch")
-    experiment = parser.add_mutually_exclusive_group()
-    experiment.add_argument("--mode", choices=cli._ABLATION_MODES, default="A+B+C")
-    experiment.add_argument("--paired", dest="mode", action="store_const", const="paired")
+    cli._add_experiment_args(parser)
+    parser.add_argument("--limit", type=int, help="仅运行清单前 N 例。")
+    parser.add_argument("--no-dicom", action="store_true", help="明确整批无图运行。")
+    parser.add_argument("--resume", action="store_true", help="仅续跑相同清单及条件，可扩大 --limit。")
     args = parser.parse_args(argv)
+    budget = cli._experiment_budget(parser, args)
+    mode = args.mode or "full"
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit 必须为正数。")
+    cli.load_dotenv(cli._REPO_ROOT / ".env", override=False)
     with args.cohort.open(encoding="utf-8-sig", newline="") as fp:
-        rows = list(csv.DictReader(fp))
+        rows = list(csv.DictReader(fp))[:args.limit]
     if not rows:
         parser.error("病例清单为空。")
 
-    arms = cli._ABLATION_MODES if args.mode == "paired" else (args.mode,)
+    arms = tuple(GROUPS) if mode == "paired" else (mode,)
     jobs = []
+    keys = []
     seen_cases, seen_files = set(), set()
     for row in rows:
         case_id = (row.get("case_id") or "").strip()
@@ -54,41 +100,45 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("病例清单有重复编号或重复文件，请核对。")
         seen_cases.add(case_id)
         seen_files.add(source.resolve())
-        image = cli._find_matching_dicom(source)
-        if not image:
+        image = None if args.no_dicom else cli._find_matching_dicom(source)
+        if not args.no_dicom and not image:
             parser.error(f"{case_id} 未匹配到影像。已停止，补齐后可重新运行。")
         case, _ = cli._load_input(source, dicom_path=image, case_id_override=case_id)
         if case is not None:
             run_intake(case)
-        key = cli._checkpoint_root(args.output_dir, source, image, case_id, args.mode, 2, None).name
+        key = cli._checkpoint_root(
+            args.output_dir, source, image, case_id, mode, args.max_rounds,
+            args.max_ct_probes, budget=budget,
+        ).name
+        keys.append(key)
         output = args.output_dir / key[:16]
-        pending = cli._latest_pending(output / ".pending" / key)
-        if not pending:
-            published = {}
-            for arm in arms:
-                for directory in (output / arm).glob("*"):
-                    if directory.is_dir() and not directory.name.startswith("."):
-                        trace = read_published_trace(directory, case_id, arm)
-                        published.setdefault(trace.pair_id, set()).add(arm)
-            if published:
-                if len(published) != 1 or not all(
-                    set(arms) == done and bool(pair) == (args.mode == "paired")
-                    for pair, done in published.items()
-                ):
-                    raise ValueError("批次产物缺组或配对编号不一致，未找到可续跑的断点。")
-                print(f"保留已完成结果 {output}")
-                continue
-        jobs.append((case_id, source, image, output, pending))
+        # 先完整预检清单，后面的损坏也必须在第一例调用前发现。
+        with _job_status(output, key, case_id, arms) as (restart, _):
+            if restart:
+                jobs.append((case_id, source, image, output, key))
 
-    if jobs:
-        _require_reader()
-    for pos, (case_id, source, image, output, pending) in enumerate(jobs, 1):
-        print(f"\n[{pos}/{len(jobs)}] {case_id}  {args.mode}", flush=True)
-        flags = ["--paired"] if args.mode == "paired" else ["--mode", args.mode]
-        cli.main([
-            str(source), "--case-id", case_id, "--dicom", str(image),
-            "--output-dir", str(output), *flags, "--resume" if pending else "--fresh",
-        ])
+    flags = ["--paired"] if mode == "paired" else ["--mode", mode]
+    for name in cli._LIMIT_NAMES:
+        if (value := getattr(args, name)) is not None:
+            flags += ["--" + name.replace("_", "-"), str(value)]
+    meta_run.batch_identity(args.output_dir, args.cohort, keys, resume=args.resume)
+    for method in args.disable_strategy:
+        flags += ["--disable-strategy", method]
+    reader_checked = False
+    for pos, (case_id, source, image, output, key) in enumerate(jobs, 1):
+        # 预检后可能已有其它进程发布或中断。持锁重查后再选择跳过、续跑或首次启动。
+        with _job_status(output, key, case_id, arms) as (restart, needs_work):
+            if not restart:
+                continue
+            if image and needs_work and not reader_checked:
+                _require_reader()
+                reader_checked = True
+            print(f"\n[{pos}/{len(jobs)}] {case_id}  {mode}", flush=True)
+            image_flags = ["--dicom", str(image)] if image else ["--no-dicom"]
+            cli.main([
+                str(source), "--case-id", case_id, *image_flags,
+                "--output-dir", str(output), *flags, restart,
+            ], expected_digest=key)
     print(f"\n共 {len(rows)} 例会诊完成。结果目录 {args.output_dir}")
 
 

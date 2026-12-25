@@ -2,36 +2,27 @@
 
 from __future__ import annotations
 
-from intake.project import build_case_views
 from schemas.mdd_decision import MDDDecision, MDDRunMetrics, MDDTrace
 from schemas.mdd_state import (
     ConflictRecord,
     DiagnosticConclusion,
-    MergedEvidenceSummary,
     RecommendedWorkup,
     ResolvedFalseGap,
 )
-from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion
-from tests.factories import make_case_input, make_sample_intake
+from schemas.specialist_opinion import GuidelineCitation
+from tests.admission_fixtures import assessment
 
 
 def test_mdd_decision_and_trace_round_trip() -> None:
-    record = make_sample_intake("03")
-    views = build_case_views(make_case_input("03"), record)
-    op_rad = SpecialistOpinion(case_id="03", specialty="radiology", clinical_summary="NSIP 模式")
-    op_pul = SpecialistOpinion(case_id="03", specialty="pulmonology", clinical_summary="弥散减低")
-    op_rheu = SpecialistOpinion(case_id="03", specialty="rheumatology", clinical_summary="抗合成酶线索")
-
     decision = MDDDecision(
         case_id="03",
-        ablation_mode="A",
+        ablation_mode="usual",
         final_stage=2,
         stage_rationale="核心肌炎相关临床与抗体线索明确，尚待肌酶及肌电图进一步补全。",
         conclusions=[
             DiagnosticConclusion(
                 diagnosis="抗合成酶综合征相关 ILD",
                 priority="primary",
-                support_strength="strong",
                 rationale="抗 EJ 阳性伴雷诺现象及 NSIP 影像模式。",
                 supporting_fact_ids=["CT1"],
                 supporting_specialties=["rheumatology", "radiology"],
@@ -73,10 +64,10 @@ def test_mdd_decision_and_trace_round_trip() -> None:
             )
         ],
         cited_guideline_ids=["chk-1"],
-        narrative_report_md="# ILD-MDD 会诊纪要\n\nStage 2：抗合成酶综合征相关 ILD。",
+        narrative_report_md="# ILD-MDD 会诊纪要\n\n抗合成酶综合征相关 ILD。",
     )
     metrics = MDDRunMetrics(
-        ablation_mode="A",
+        ablation_mode="usual",
         active_specialties=["radiology", "pulmonology", "rheumatology"],
         has_hrct=False,
         arbitration_rounds_used=1,
@@ -89,27 +80,16 @@ def test_mdd_decision_and_trace_round_trip() -> None:
         elapsed_seconds_by_node={"intake": 0.1},
         total_elapsed_seconds=1.2,
     )
-    trace = MDDTrace(
-        run_id="abc123",
-        timestamp="20261209_120000",
-        case_id="03",
-        ablation_mode="A",
-        case_views=views,
-        initial_opinions={"radiology": op_rad, "pulmonology": op_pul, "rheumatology": op_rheu},
-        latest_opinions={"radiology": op_rad, "pulmonology": op_pul, "rheumatology": op_rheu},
-        merged_evidence=MergedEvidenceSummary(
-            resolved_false_gaps=decision.resolved_false_gaps,
-            confirmed_key_findings=["抗 EJ 阳性"],
-        ),
-        decision=decision,
-        metrics=metrics,
+    restored_decision = MDDDecision.model_validate_json(
+        decision.model_copy(update={"metrics": metrics}).model_dump_json()
     )
+    assert restored_decision.conclusions[0].diagnosis == "抗合成酶综合征相关 ILD"
+    assert restored_decision.metrics.false_gaps_resolved == 1
+    assert restored_decision.resolved_false_gaps == decision.resolved_false_gaps
 
-    restored = MDDTrace.model_validate_json(trace.model_dump_json())
-    assert restored.decision.conclusions[0].diagnosis == "抗合成酶综合征相关 ILD"
-    assert restored.metrics.false_gaps_resolved == 1
-    assert restored.integration is None
-    assert restored.revision is None
+    from tests.test_metacognition import run
+    trace = run()
+    assert MDDTrace.model_validate_json(trace.model_dump_json()) == trace
 
 
 def test_mdd_decision_requires_medication_chunk_in_cited_guidelines() -> None:
@@ -141,14 +121,14 @@ def test_mdd_decision_requires_medication_chunk_in_cited_guidelines() -> None:
     with pytest.raises(ValidationError, match="每项药物方案都须绑定已引用的用药指南"):
         MDDDecision(
             case_id="03",
-            ablation_mode="A",
+            ablation_mode="usual",
             final_stage=3,
+            admission=assessment("抗合成酶综合征相关 ILD", "P1"),
             stage_rationale="明确诊断。",
             conclusions=[
                 DiagnosticConclusion(
                     diagnosis="抗合成酶综合征相关 ILD",
                     priority="primary",
-                    support_strength="strong",
                     rationale="抗体阳性。",
                     supporting_fact_ids=["P1"],
                     supporting_specialties=["rheumatology"],
@@ -166,14 +146,13 @@ def test_phenotype_alone_cannot_promote_etiology_or_enable_treatment():
 
     phenotype = EstablishedPhenotype(
         diagnosis="间质性肺疾病",
-        support_strength="strong",
         rationale="已有形态学证据。",
         supporting_fact_ids=["CT1"],
         supporting_specialties=["radiology"],
     )
     payload = dict(
         case_id="03",
-        ablation_mode="A+C",
+        ablation_mode="feedback",
         stage_rationale="尚无明确病因。",
         conclusions=[phenotype],
         recommended_workups=[
@@ -191,3 +170,21 @@ def test_phenotype_alone_cannot_promote_etiology_or_enable_treatment():
     for stage in (2, 3):
         with pytest.raises(ValidationError, match=f"Stage {stage}"):
             MDDDecision(final_stage=stage, **payload)
+
+
+def test_stage3_admission_survives_round_trip_and_rejects_changed_anchor():
+    import pytest
+    from pydantic import ValidationError
+    from tests.test_schemas_mdd_state import _conclusion, _treatment
+
+    primary = _conclusion()
+    proof = assessment(primary.diagnosis, "CT1")
+    decision = MDDDecision(
+        case_id="synthetic", ablation_mode="usual", final_stage=3, stage_rationale="已核查判据。",
+        conclusions=[primary], admission=proof, treatment_guidance=_treatment(), narrative_report_md="合成纪要。",
+    )
+    assert MDDDecision.model_validate_json(decision.model_dump_json()).admission == proof
+    row = decision.model_dump()
+    row["admission"]["cases"][0]["any_of"][0]["all_of"][0]["fact_ids"] = ["F2"]
+    with pytest.raises(ValidationError, match="正向"):
+        MDDDecision.model_validate(row)

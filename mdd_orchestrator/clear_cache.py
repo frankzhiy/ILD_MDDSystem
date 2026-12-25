@@ -8,10 +8,8 @@ import shutil
 import sys
 from typing import Literal
 
-# 支持直接在 VS Code 点击运行或 python mdd_orchestrator/clear_cache.py 启动
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config

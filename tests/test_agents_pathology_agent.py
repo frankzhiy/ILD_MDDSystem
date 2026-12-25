@@ -24,11 +24,10 @@ from agents.pathology_agent import (
     run_pathology_review,
 )
 from configs.llm_config import LLMParams
-from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, ClinicalFact, PathologyView
+from schemas.case_views import BaseAnchors, ClinicalFact, PathologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import make_case_input
+from tests.factories import decode_clinical_record
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -125,7 +124,6 @@ def _opinion_payload(
     default_differentials = [
         {
             "diagnosis": "机化性肺炎伴非特异性慢性间质炎症（形态学模式）",
-            "support_strength": "moderate",
             "supporting_fact_ids": ["H1"],
             "against_or_limiting_points": ["TBLB 小标本取材受限，无法全面评估胸膜下空间异质性。"],
             "cross_specialty_dependencies": ["需影像确认分布范围及呼吸/风湿科明确潜在病因。"],
@@ -275,9 +273,10 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         )
 
     retriever = _StubRetriever(_make_retrieval_result("chk-path-01"))
+    view = _sample_pathology_view(age="47岁")
     run_result = run_pathology_review(
         "case_16",
-        _sample_pathology_view(age="47岁"),
+        view,
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6),
         retriever=retriever,
@@ -301,6 +300,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert "纤维化性ILD与IPF/PPF" in filt.allowed_domains
 
     prompt_text = captured_user_prompts[0]
+    assert decode_clinical_record(prompt_text.split("\n\n", 1)[1]) == view.model_dump(mode="json")
     assert "case_16" in prompt_text
     assert "右肺下叶基底段经支气管肺活检" in prompt_text
     assert "肺泡间隔增宽伴轻度淋巴细胞浸润" in prompt_text

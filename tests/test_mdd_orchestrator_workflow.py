@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -21,7 +23,7 @@ from intake.run import case_from_payload
 from llm.checkpoint import checkpoint_calls
 from mdd_orchestrator.workflow import run_mdd_workflow
 from schemas.case_views import CaseViews
-from schemas.mdd_state import AblationMode
+from schemas.protocol import GROUPS, PROTOCOL, SHARED_CALLS
 from tests.factories import make_case_input, make_ild_record_json
 from tools.ct_quant import (
     CTQuantRecord,
@@ -138,6 +140,7 @@ def _opinion_args(
     summary: str,
     *,
     fact_ids: list[str] | None = None,
+    patterns: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     chain = (
         [
@@ -154,9 +157,22 @@ def _opinion_args(
     return {
         "case_id": "03",
         "specialty": specialty,
-        "clinical_summary": summary,
-        "objective_findings": chain,
+        "clinical_summary": f"初评倾向{patterns[0]}。" if patterns else summary,
+        "objective_findings": chain + [
+            dict(dimension="形态", finding=f"第{i}项合成所见", supporting_fact_ids=[f"CT{i}"])
+            for i in range(2, len(patterns) + 1)
+        ],
         "differential_diagnoses": [],
+        "pattern_candidates": [
+            dict(pattern=name, supporting_fact_ids=[f"CT{i}"], rationale="合成形态依据。",
+                 reconsider_if="复核改变形态判断。")
+            for i, name in enumerate(patterns, 1)
+        ],
+        "pattern_comparisons": [
+            dict(left=f"P{i}", right=f"P{j}", preferred=f"P{i}", left_ids=[f"CT{i}"],
+                 right_ids=[f"CT{j}"], rationale="合成分布差异。", reconsider_if="重查分布。")
+            for i, j in combinations(range(1, len(patterns) + 1), 2)
+        ],
         "evidence_gaps": [],
         "cross_specialty_queries": [],
         "cited_guidelines": [],
@@ -166,7 +182,6 @@ def _opinion_args(
 def _reading_args(
     *,
     fact_ids: list[str] | None = None,
-    primary_pattern: str = "可能UIP型",
 ) -> dict[str, Any]:
     refs = ["CT1"] if fact_ids is None else fact_ids
     return {
@@ -306,16 +321,6 @@ def _reading_args(
                 "supporting_fact_ids": [],
             },
         },
-        "pattern_synthesis": {
-            "primary_pattern": primary_pattern,
-            "primary_mixed_components": [],
-            "primary_differentials": ["CTD-ILD"],
-            "secondary_pattern": None,
-            "secondary_mixed_components": [],
-            "secondary_differentials": [],
-            "summary_rationale": "双下肺胸膜下细网格伴磨玻璃影。",
-            "supporting_fact_ids": refs,
-        },
     }
 
 
@@ -326,16 +331,8 @@ def _role_configs() -> dict[str, LLMParams]:
         "rheumatology": LLMParams(max_steps=6),
         "pathology": LLMParams(max_steps=6),
         "chair": LLMParams(max_steps=6),
-        "reporter": LLMParams(max_steps=4),
+        "independent": LLMParams(max_steps=6),
     }
-
-
-def _reporter_model_for_workflow() -> FunctionModel:
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
-        return ModelResponse(parts=[ToolCallPart("final_result", {"assessment": "目前倾向纤维化性间质性肺疾病。"})])
-
-    return FunctionModel(respond)
 
 
 def _chair_model_for_workflow(
@@ -343,13 +340,14 @@ def _chair_model_for_workflow(
     dispatch_round1: list[dict[str, Any]],
     unresolved_on_stop: bool = False,
     conclusion_fact_ids: list[str] | None = None,
+    pattern_selection: dict[str, Any] | None = None,
 ) -> FunctionModel:
     arb_calls = 0
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal arb_calls
         tool_names = {t.name for t in info.function_tools}
-        # baseline_gating 和 arbitration 挂载了 search_guidelines；evidence_merge 无工具
+        # 终判 和 arbitration 挂载了 search_guidelines；evidence_merge 无工具
         if "search_guidelines" not in tool_names:
             merged_conflicts = (
                 [
@@ -361,13 +359,13 @@ def _chair_model_for_workflow(
                         "summary": (
                             "影像与呼吸仍存在不同解读"
                             if unresolved_on_stop
-                            else "影像 Pass 2 已排除小叶中心结节"
+                            else "影像复核已反馈核查结果"
                         ),
                         "resolved": not unresolved_on_stop,
                         "resolution_note": (
                             "已达讨论轮次上限保留分歧"
                             if unresolved_on_stop
-                            else "已由 CT2 核实排除"
+                            else "已结合影像复核答复处理"
                         ),
                     }
                 ]
@@ -380,7 +378,7 @@ def _chair_model_for_workflow(
                         tool_name="final_result",
                         args={
                             "established_phenotype": None,
-                            "working_pattern": None,
+                            **(pattern_selection or {}),
                             "working_diagnosis": None,
                             "resolved_false_gaps": [
                                 {
@@ -390,7 +388,6 @@ def _chair_model_for_workflow(
                                     "evidence_summary": "抗 EJ 阳性、抗 SSA/Ro52kD 阳性",
                                 }
                             ],
-                            "pending_gaps": [],
                             "true_gaps": [],
                             "confirmed_key_findings": ["抗 EJ 阳性", "胸膜下网格"],
                             "updated_conflicts": merged_conflicts,
@@ -399,7 +396,7 @@ def _chair_model_for_workflow(
                 ]
             )
 
-        # 区分 arbitration 与 baseline_gating（通过 final_result schema 中是否有 final_stage）
+        # 区分 arbitration 与 终判（通过 final_result schema 中是否有 final_stage）
         final_tool = next(t for t in info.output_tools if t.name == "final_result")
         is_gating = "final_stage" in str(final_tool.parameters_json_schema)
         if is_gating:
@@ -415,7 +412,6 @@ def _chair_model_for_workflow(
                                 {
                                     "diagnosis": "抗合成酶综合征相关 ILD",
                                     "priority": "primary",
-                                    "support_strength": "strong",
                                     "rationale": "抗 EJ 阳性与雷诺现象支持。",
                                     "supporting_fact_ids": (
                                         conclusion_fact_ids
@@ -489,13 +485,13 @@ def _chair_model_for_workflow(
                                     "summary": (
                                         "影像与呼吸仍存在不同解读"
                                         if unresolved_on_stop
-                                        else "影像 Pass 2 已排除小叶中心结节"
+                                        else "影像复核已反馈核查结果"
                                     ),
                                     "resolved": not unresolved_on_stop,
                                     "resolution_note": (
                                         "已达讨论轮次上限保留分歧"
                                         if unresolved_on_stop
-                                        else "已由 CT2 核实排除"
+                                        else "已结合影像复核答复处理"
                                     ),
                                 }
                             ]
@@ -511,7 +507,7 @@ def _chair_model_for_workflow(
     return FunctionModel(respond)
 
 
-def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel:
+def _specialist_model(specialty: str, *, has_hrct: bool = True, patterns: tuple[str, ...] = ()) -> FunctionModel:
     default_facts = {
         "radiology": ["CT1"] if has_hrct else [],
         "pulmonology": ["S1"],
@@ -520,25 +516,10 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         final_tool = next(t for t in info.output_tools if t.name == "final_result")
-        schema_str = str(final_tool.parameters_json_schema)
-        if "pattern_synthesis" in schema_str:
-            is_after_recheck = any(
-                "prior_hrct_reading_record:" in str(part.content)
-                for msg in messages
-                for part in getattr(msg, "parts", [])
-            )
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name="final_result",
-                        args=_reading_args(
-                            fact_ids=["CT1", "CT7"] if is_after_recheck else ["CT1"],
-                            primary_pattern="NSIP型" if is_after_recheck else "可能UIP型",
-                        ),
-                    )
-                ]
-            )
-        is_recheck = "updated_opinion" in schema_str
+        fields = final_tool.parameters_json_schema["properties"]
+        if "inspiratory_quality" in fields:
+            return ModelResponse(parts=[ToolCallPart("final_result", _reading_args())])
+        is_recheck = "updated_opinion" in fields
         if is_recheck:
             if specialty == "radiology":
                 has_probe = any(
@@ -556,7 +537,12 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
                             )
                         ]
                     )
-            recheck_facts = ["CT7"] if specialty == "radiology" else default_facts
+            recheck_facts = ["CT11"] if specialty == "radiology" else default_facts
+            summary = "复核未见小叶中心结节。" if specialty == "radiology" else f"{specialty} 复核更新结论"
+            update = _opinion_args(specialty, summary, fact_ids=recheck_facts)
+            changes = {"objective_findings": update["objective_findings"]}
+            if specialty != "radiology":
+                changes["clinical_summary"] = update["clinical_summary"]
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -572,11 +558,7 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
                                     "cited_chunk_ids": [],
                                 }
                             ],
-                            "updated_opinion": _opinion_args(
-                                specialty,
-                                f"{specialty} 复核更新结论",
-                                fact_ids=recheck_facts,
-                            ),
+                            "updated_opinion": changes,
                         },
                     )
                 ]
@@ -587,8 +569,8 @@ def _specialist_model(specialty: str, *, has_hrct: bool = True) -> FunctionModel
                     tool_name="final_result",
                     args=_opinion_args(
                         specialty,
-                        f"{specialty} 初评结论",
-                        fact_ids=default_facts,
+                        "双下肺胸膜下网格影。" if specialty == "radiology" else f"{specialty} 初评结论",
+                        fact_ids=default_facts, patterns=patterns,
                     ),
                 )
             ]
@@ -602,7 +584,7 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     views = _make_views(has_hrct=True)
     trace, out_dir = run_mdd_workflow(
         case_views=views,
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=2,
         output_dir=tmp_path,
         save_outputs=True,
@@ -610,11 +592,17 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
         ct_session=ct_session,
         role_configs=_role_configs(),
         role_models={
-            "radiology": _specialist_model("radiology"),
+            "radiology": _specialist_model("radiology", patterns=("可能UIP型", "NSIP型")),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(
+                pattern_selection=dict(
+                    pattern_choice="P2", pattern_order=["P2", "P1"], pattern_fact_ids=["CT2", "CT11"],
+                    pattern_reason="复核后结合所见改排第二候选。",
+                    pattern_comparisons=[dict(left="P1", right="P2", preferred="P2", left_ids=["CT1"],
+                                              right_ids=["CT2", "CT11"], rationale="复核后解释更多所见。",
+                                              reconsider_if="实证被推翻。")],
+                ),
                 dispatch_round1=[
                     {
                         "query_id": "Q1",
@@ -622,7 +610,6 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
                         "intent": "verify_conflict",
                         "question": "请核查是否存在小叶中心结节或胸膜下保留区。",
                         "context_fact_ids": ["S1"],
-                        "clinical_hypothesis": "请核查是否符合气道受累。",
                         "source_specialties": ["pulmonology"],
                     }
                 ]
@@ -631,11 +618,12 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     )
 
     assert out_dir is not None
-    assert "reporter" in trace.llm_metadata
-    assert any(c.label == "reporter" for c in trace.metrics.llm_calls)
+    assert set(trace.llm_metadata) == {"chair", "radiology", "pulmonology", "rheumatology", "pathology"}
+    assert [c.label for c in trace.metrics.llm_calls[-2:]] == ["chair:meta_final", "radiology:reading_sheet"]
+    assert (out_dir / "clinical.html").is_file()
     assert out_dir.name.endswith(trace.run_id)
     from mdd_orchestrator.reporter import read_published_trace
-    assert read_published_trace(out_dir, views.case_id, "A").run_id == trace.run_id
+    assert read_published_trace(out_dir, views.case_id, "usual").run_id == trace.run_id
     assert json.loads((out_dir / f"{out_dir.name}_decision.json").read_text())["metrics"] == trace.metrics.model_dump()
     assert trace.case_views.radiology_view.hrct_dicom_path is None
     for path in out_dir.iterdir():
@@ -647,7 +635,7 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
         f.content for f in views.pulmonology_view.clinical_facts if f.fact_id == "S1"
     )
     assert "[S1]" not in query.objective_context
-    assert query.clinical_hypothesis
+    assert "clinical_hypothesis" not in query.model_dump()
     assert ct_session.asked[-1].isascii()
     assert [rnd.conflicts[0].conflict_id for rnd in trace.arbitration_rounds] == ["D1", "D1"]
     assert not trace.arbitration_rounds[0].conflicts[0].resolved
@@ -660,35 +648,42 @@ def test_workflow_happy_path_pass2_merge_gating_and_outputs(tmp_path: Path) -> N
     html = (out_dir / f"{out_dir.name}.html").read_text()
     assert "视觉原始输入" not in md and "视觉原始输入" in html
     assert '<body class="blind-mode">' in html and 'class="stage-banner audit-only' in html
-    assert "radiology 复核更新结论" in md and "radiology 初评结论" not in md
+    assert "复核未见小叶中心结节" in md and "可能UIP型" not in md
+    assert md.count("NSIP型") == 1 and "初评 P1" in html and "P2 → P1" in html
 
     assert trace.metrics.active_specialties == ["radiology", "pulmonology", "rheumatology"]
     assert "pathology" not in trace.initial_opinions
     assert trace.metrics.arbitration_rounds_used == 2
     assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1}
-    assert trace.metrics.ct_probes_pass1 == 5
+    assert trace.metrics.ct_probes_pass1 == 9
     assert trace.metrics.ct_probes_pass2 == 1
-    assert [r.obs_id for r in trace.raw_ct_observations] == [
-        "CT1",
-        "CT2",
-        "CT3",
-        "CT4",
-        "CT5",
-        "CT6",
-        "CT7",
-    ]
+    assert [r.obs_id for r in trace.raw_ct_observations] == [f"CT{i}" for i in range(1, 12)]
+    assert trace.raw_ct_observations[-1].query_id == "Q1"
     assert trace.decision.final_stage == 2
     assert len(trace.decision.resolved_false_gaps) == 1
-    assert trace.radiology_reading_initial is not None
-    assert trace.radiology_reading_initial.pattern_synthesis.primary_pattern == "可能UIP型"
+    assert "radiology_reading_initial" not in trace.model_dump()
+    initial = trace.initial_opinions["radiology"]
+    assert [c.pattern for c in initial.pattern_candidates] == ["可能UIP型", "NSIP型"]
+    assert trace.latest_opinions["radiology"].pattern_candidates == initial.pattern_candidates
+    assert trace.latest_opinions["radiology"].pattern_comparisons == initial.pattern_comparisons
+    assert trace.decision.pattern_choice == "P2" and trace.decision.working_pattern == "NSIP型"
     assert trace.radiology_reading_latest is not None
     assert trace.radiology_reading_latest.pattern_synthesis.primary_pattern == "NSIP型"
+    assert trace.radiology_reading_latest.pattern_synthesis.supporting_fact_ids == ["CT2", "CT11"]
+    # 单改末端表单也不能引入新模式或推翻团队定稿。
+    tampered = trace.model_dump(mode="json")
+    tampered["radiology_reading_latest"]["pattern_synthesis"]["primary_pattern"] = "BIP型"
+    with pytest.raises(ValueError, match="模式"):
+        type(trace).model_validate(tampered)
     assert set(trace.latest_opinions["radiology"].model_dump().keys()) == {
         "case_id",
         "specialty",
         "clinical_summary",
         "objective_findings",
         "differential_diagnoses",
+        "comparisons",
+        "pattern_candidates",
+        "pattern_comparisons",
         "evidence_gaps",
         "cross_specialty_queries",
         "cited_guidelines",
@@ -700,7 +695,7 @@ def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
     views = _make_views(has_hrct=True)
     trace, out_dir = run_mdd_workflow(
         case_views=views,
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=1,
         save_outputs=False,
         retriever=_StubRetriever(),
@@ -710,7 +705,6 @@ def test_workflow_max_rounds_fuse_preserves_unresolved_conflicts() -> None:
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(
                 dispatch_round1=[
                     {
@@ -738,7 +732,7 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
     views = _make_views(has_hrct=True)
     trace, _ = run_mdd_workflow(
         case_views=views,
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=1,
         save_outputs=False,
         retriever=_StubRetriever(),
@@ -748,7 +742,6 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(
                 dispatch_round1=[
                     {
@@ -761,7 +754,7 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
                     }
                 ],
                 unresolved_on_stop=False,
-                conclusion_fact_ids=["R2", "CT7"],
+                conclusion_fact_ids=["R2", "CT11"],
             ),
         },
     )
@@ -774,7 +767,7 @@ def test_workflow_last_round_recheck_updates_conflicts_via_evidence_merge() -> N
     assert trace.metrics.conflicts_identified == 1
     assert trace.metrics.conflicts_resolved == 1
     assert trace.metrics.conflicts_unresolved == 0
-    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT7"]
+    assert trace.decision.conclusions[0].supporting_fact_ids == ["R2", "CT11"]
 
 
 @pytest.mark.parametrize("rounds", [0, 2])
@@ -782,7 +775,7 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
     views = _make_views(has_hrct=False)
     trace, _ = run_mdd_workflow(
         case_views=views,
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=rounds,
         save_outputs=False,
         retriever=_StubRetriever(),
@@ -791,208 +784,33 @@ def test_workflow_missing_hrct_never_triggers_pass2_and_does_not_hardcode_stage1
             "radiology": _specialist_model("radiology", has_hrct=False),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
         },
     )
     assert trace.metrics.arbitration_rounds_used == min(rounds, 1)
     assert trace.metrics.has_hrct is False
     assert trace.raw_ct_observations == []
-    assert trace.radiology_reading_initial is None
+    assert all(call.label != "radiology:reading_sheet" for call in trace.metrics.llm_calls)
     assert trace.radiology_reading_latest is None
     assert trace.metrics.ct_probes_pass1 == 0
     assert trace.metrics.ct_probes_pass2 == 0
     assert trace.decision.final_stage == 2
 
 
-def _fake_scopes(record):
-    assert set(record) == {"candidates", "passages"}
-    assert len({k.split(".")[0] for k in record["candidates"]}) == 1
-    return {"claims": [
-        dict(candidate_id=k, level="cause", target=record["passages"][k+":1"], stance="mentioned", passage=k+":1")
-        for k in record["candidates"]
-    ]}
+def test_workflow_defaults_to_full_and_rejects_invalid_groups_or_protocols():
+    from tests.meta_fixtures import models
 
-
-def _preliminary(payload):
-    assert set(payload) == {"anchors", "observations", "options"}
-    return dict(position="unranked", leading=None, alternative=None, basis=[next(iter(payload["observations"]))],
-                counterevidence=[], reason="无法单独鉴别。")
-
-
-def _ablation_models():
-    def _ablation_chair_model() -> FunctionModel:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            final_tool = next(t for t in info.output_tools if t.name == "final_result")
-            schema_props = final_tool.parameters_json_schema.get("properties", {})
-            if "position" in schema_props:
-                payload = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
-                return ModelResponse(parts=[ToolCallPart("final_result", _preliminary(payload))])
-            comparison = {"comparison": {"outcome": "revise", "reason": "恢复署名后重新排序。"}} if "comparison" in schema_props else {}
-            if "claims" in schema_props:
-                record = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
-                return ModelResponse(parts=[ToolCallPart("final_result", _fake_scopes(record))])
-            if "dependencies" in schema_props:
-                payload = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
-                return ModelResponse(parts=[ToolCallPart("final_result", {
-                    "dependencies": [], "unchanged": list(payload["events"]), "stop_reason": "已充分讨论。"
-                })])
-            def links(*refs):
-                if "ScopeSelection" in final_tool.parameters_json_schema.get("$defs", {}):
-                    return {"evidence": dict(proposition="本次判断", scope_ids=["b1"], links=refs, reservations=[], interpretation="综合病程与客观检查。")}
-                if "EvidenceSelection" in final_tool.parameters_json_schema.get("$defs", {}):
-                    return {"evidence": dict(proposition="本次判断", positions=[], same_claim=["pulmonology.d1"], links=refs, reservations=[], interpretation="综合病程与客观检查。")}
-                return {
-                    "supporting_fact_ids": [ref.split("@")[0] for ref in refs],
-                    "supporting_specialties": [ref.split("@")[1].split(".")[0] for ref in refs],
-                }
-            # Chair arbitration plan
-            if "dispatched_queries" in schema_props:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="final_result",
-                            args={
-                                **comparison,
-                                "consensus_points": ["同意初评"],
-                                "identified_conflicts": [],
-                                "auto_resolved_queries": [],
-                                "dispatched_queries": [],
-                                "conflicts": [],
-                                "chair_notes": "常规仲裁完成。",
-                            },
-                        )
-                    ]
-                )
-            # Evidence merge
-            if "resolved_false_gaps" in schema_props:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="final_result",
-                            args={
-                                **comparison,
-                                "established_phenotype": None,
-                                "working_pattern": None,
-                                "resolved_false_gaps": [],
-                                "pending_gaps": [],
-                                "true_gaps": [{"item":"抗Scl-70抗体", "reason_needed":"鉴别"}],
-                                "confirmed_key_findings": ["临床线索完整"],
-                                "working_diagnosis": {
-                                    "diagnosis": "抗合成酶综合征相关ILD", "priority": "primary",
-                                    "support_strength": "moderate", "rationale": "依据临床事实",
-                                    **links("S1@pulmonology.d1")
-                                },
-                                "updated_conflicts": [],
-                            },
-                        )
-                    ]
-                )
-            # Gating decision
-            if "final_stage" in schema_props or "treatment_guidance" in schema_props:
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="final_result",
-                            args={
-                                **comparison,
-                                "final_stage": 3,
-                                "stage_rationale": "主诊断稳固且无核心分歧。",
-                                "stage_cited_guidelines": [],
-                                "conclusions": [
-                                    {
-                                        "diagnosis": "抗合成酶综合征相关ILD",
-                                        "priority": "primary",
-                                        "support_strength": "moderate",
-                                        "rationale": "依据临床事实",
-                                        **links("S1@pulmonology.d1", "R2@rheumatology.f1"),
-                                        "limiting_points": [],
-                                        "cited_guidelines": [],
-                                    }
-                                ],
-                                "recommended_workups": [],
-                                "treatment_guidance": {
-                                    "withholding_reason": "待补齐用药前安全基线后启动个体化方案。",
-                                    "core_strategy": "控制炎症与监测呼吸状态。",
-                                    "pre_treatment_safety": "完善肝肾功与感染排查。",
-                                    "supportive_and_comorbidity_care": "监测氧合。",
-                                    "monitoring_and_followup": "安全条件齐备后复评。",
-                                    "cited_guidelines": [],
-                                },
-                            },
-                        )
-                    ]
-                )
-            raise AssertionError(f"Unexpected output schema keys: {sorted(schema_props)}")
-
-        return FunctionModel(respond)
-
-    def _pulm_with_candidate() -> FunctionModel:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            args = _opinion_args("pulmonology", "pulmonology 初评结论", fact_ids=["S1"])
-            args["differential_diagnoses"] = [
-                {
-                    "diagnosis": "抗合成酶综合征相关ILD",
-                    "support_strength": "moderate",
-                    "supporting_fact_ids": ["S1"],
-                    "against_or_limiting_points": [],
-                    "cross_specialty_dependencies": [],
-                    "rationale": "核心呼吸临床线索支持",
-                }
-            ]
-            return ModelResponse(parts=[ToolCallPart(tool_name="final_result", args=args)])
-
-        return FunctionModel(respond)
-
-    return {
-        "radiology": _specialist_model("radiology", has_hrct=False),
-        "pulmonology": _pulm_with_candidate(),
-        "rheumatology": _specialist_model("rheumatology", has_hrct=False),
-        "reporter": _reporter_model_for_workflow(),
-        "chair": _ablation_chair_model(),
-        "independent": _ablation_chair_model(),
-    }
-
-
-@pytest.mark.parametrize("mode", ["A", "A+B", "A+C", "A+B+C"])
-def test_workflow_supports_all_four_ablation_modes_decoupled(mode: AblationMode, tmp_path: Path) -> None:
-    def execute():
-        with checkpoint_calls(tmp_path):
-            return run_mdd_workflow(
-                case_views=_make_views(has_hrct=False),
-                ablation_mode=mode,
-                max_rounds=1,
-                save_outputs=False,
-                retriever=_StubRetriever(),
-                role_configs=_role_configs(),
-                role_models=_ablation_models(),
-            )[0]
-
-    trace = execute()
-    resumed = execute()
-    assert resumed.metrics.llm_calls and all(call.restored for call in resumed.metrics.llm_calls)
-    assert resumed.decision.model_dump(exclude={"metrics"}) == trace.decision.model_dump(exclude={"metrics"})
-    assert resumed.integration == trace.integration
-    assert resumed.revision == trace.revision
-    assert ("independent" in trace.llm_metadata) == (mode != "A")
-    assert trace.ablation_mode == mode
-    assert trace.metrics.ablation_mode == mode
-    expect_b = mode in ("A+B", "A+B+C")
-    expect_c = mode in ("A+C", "A+B+C")
-    assert trace.protocol == "deliberation-11"
-    assert (trace.consensus is not None) is expect_b
-    assert (trace.belief is not None) is expect_c
-    assert resumed.consensus == trace.consensus and resumed.belief == trace.belief
-    assert (trace.integration is not None) is expect_b
-    assert (trace.revision is not None) is expect_c
-    assert trace.decision.final_stage == 3
-    assert trace.discussion_opinions == trace.latest_opinions
-    if expect_b:
-        assert trace.integration.merge[0].sources == ["pulmonology.d1"]
-        assert trace.integration.decision[0].sources == ["pulmonology.d1", "rheumatology.f1"]
-    if expect_c:
-        assert not trace.revision.dispatched
-        assert trace.revision.plan.stop_reason
+    args = dict(case_views=_make_views(has_hrct=False), role_models=models(),
+                retriever=_StubRetriever(), save_outputs=False)
+    trace, _ = run_mdd_workflow(**args)
+    assert trace.protocol == trace.decision.protocol == trace.metrics.protocol == PROTOCOL
+    assert trace.ablation_mode == trace.decision.ablation_mode == trace.metrics.ablation_mode == "full"
+    assert trace.metacognition.reviews and trace.metacognition.states
+    assert trace.metrics == trace.decision.metrics
+    with pytest.raises(ValueError, match="消融"):
+        run_mdd_workflow(**args, ablation_mode="unknown")
+    with pytest.raises(ValueError, match="协议"):
+        run_mdd_workflow(**args, protocol="unknown")
 
 
 def test_workflow_propagates_tool_errors_without_swallowing() -> None:
@@ -1000,7 +818,7 @@ def test_workflow_propagates_tool_errors_without_swallowing() -> None:
         run_mdd_workflow(
             case_views=_make_views(has_hrct=True),
             ct_session=_StubCTSession(),
-            ablation_mode="A",
+            ablation_mode="usual",
             save_outputs=False,
             retriever=_StubRetriever(error=RuntimeError("RAGFlow down")),
             role_configs=_role_configs(),
@@ -1077,7 +895,7 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
     )
     trace, _ = run_mdd_workflow(
         case_views=_make_views(has_hrct=True),
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=1,
         save_outputs=False,
         retriever=_StubRetriever(),
@@ -1088,7 +906,6 @@ def test_workflow_propagates_ct_quant_to_trace() -> None:
             "radiology": _specialist_model("radiology", has_hrct=True),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
         },
     )
@@ -1116,24 +933,11 @@ def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal backfill_calls
             final_tool = next(t for t in info.output_tools if t.name == "final_result")
-            if "pattern_synthesis" in str(final_tool.parameters_json_schema):
+            if "inspiratory_quality" in final_tool.parameters_json_schema["properties"]:
                 backfill_calls += 1
-                is_after_recheck = any(
-                    "prior_hrct_reading_record:" in str(part.content)
-                    for msg in messages
-                    for part in getattr(msg, "parts", [])
-                )
-                return ModelResponse(
-                    parts=[
-                        ToolCallPart(
-                            tool_name="final_result",
-                            args=_reading_args(
-                                fact_ids=["CT1"],
-                                primary_pattern="NSIP型" if is_after_recheck else "可能UIP型",
-                            ),
-                        )
-                    ]
-                )
+                assert "pattern_synthesis" not in final_tool.parameters_json_schema["properties"]
+                assert "recheck_qa:" in str(messages)
+                assert "未见额外记录。" in str(messages)
             return base.function(messages, info)  # type: ignore[misc]
 
         return FunctionModel(respond)
@@ -1184,12 +988,10 @@ def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> 
             final_tool = next(t for t in info.output_tools if t.name == "final_result")
             schema_str = str(final_tool.parameters_json_schema)
             if "updated_opinion" in schema_str:
-                prompt_text = " ".join(
-                    str(part.content)
-                    for msg in messages
-                    for part in getattr(msg, "parts", [])
-                )
-                qid = "Q2" if '"query_id": "Q2"' in prompt_text else "Q1"
+                prompt_text = next(p.content for msg in messages for p in msg.parts if isinstance(p, UserPromptPart))
+                query, = json.loads(prompt_text.split("targeted_queries:\n", 1)[1])
+                qid = query["query_id"]
+                assert qid in {"Q1", "Q2"}
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
@@ -1205,11 +1007,7 @@ def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> 
                                         "cited_chunk_ids": [],
                                     }
                                 ],
-                                "updated_opinion": _opinion_args(
-                                    "radiology",
-                                    f"radiology {qid} 更新",
-                                    fact_ids=["CT1"],
-                                ),
+                                "updated_opinion": {},
                             },
                         )
                     ]
@@ -1220,7 +1018,7 @@ def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> 
 
     trace, _ = run_mdd_workflow(
         case_views=_make_views(has_hrct=True),
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=2,
         save_outputs=False,
         retriever=_StubRetriever(),
@@ -1230,17 +1028,15 @@ def test_workflow_deduplicates_rechecks_and_runs_final_backfill_once(repeat) -> 
             "radiology": _multi_q_rad_model(),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _two_round_chair(),
         },
     )
     assert trace.metrics.recheck_calls_by_specialty == {"radiology": 1 if repeat else 2}
-    # 初评与仲裁结束后各回填一次，跳过中间轮次。
-    assert backfill_calls == 2
-    assert trace.radiology_reading_initial is not None
+    assert backfill_calls == 1
+    assert trace.metrics.llm_calls[-1].label == "radiology:reading_sheet"
     assert trace.radiology_reading_latest is not None
-    assert trace.radiology_reading_initial.pattern_synthesis.primary_pattern == "可能UIP型"
-    assert trace.radiology_reading_latest.pattern_synthesis.primary_pattern == "NSIP型"
+    assert trace.decision.pattern_choice is None and trace.decision.working_pattern is None
+    assert trace.radiology_reading_latest.pattern_synthesis.primary_pattern is None
     assert len(trace.metrics.llm_calls) >= 7
     assert trace.metrics.total_llm_requests >= len(trace.metrics.llm_calls)
 
@@ -1256,7 +1052,7 @@ def test_workflow_case_input_preserves_registration_number_end_to_end(tmp_path: 
     )
     trace, out_dir = run_mdd_workflow(
         case_input=case_input,
-        ablation_mode="A",
+        ablation_mode="usual",
         max_rounds=0,
         output_dir=tmp_path,
         save_outputs=True,
@@ -1267,13 +1063,12 @@ def test_workflow_case_input_preserves_registration_number_end_to_end(tmp_path: 
             "radiology": _specialist_model("radiology"),
             "pulmonology": _specialist_model("pulmonology"),
             "rheumatology": _specialist_model("rheumatology"),
-            "reporter": _reporter_model_for_workflow(),
             "chair": _chair_model_for_workflow(dispatch_round1=[]),
         },
     )
     assert trace.case_id == "10128866"
     assert out_dir is not None
-    assert out_dir.name == f"10128866_{trace.timestamp}_A_{trace.run_id}"
+    assert out_dir.name == f"10128866_{trace.timestamp}_usual_{trace.run_id}"
     html_file = out_dir / f"{out_dir.name}.html"
     assert html_file.is_file()
     html_text = html_file.read_text(encoding="utf-8")
@@ -1290,15 +1085,24 @@ def test_workflow_case_input_preserves_registration_number_end_to_end(tmp_path: 
     for text in (html_text, md_text, dec_text, trace_text):
         assert "测试隐私姓名" not in text
 
+
 def test_resume_completed_parallel_reviews_and_ct_followup(tmp_path):
     from pydantic_ai.exceptions import ModelAPIError
 
-    def fail(messages, info):
-        raise ModelAPIError("test", "test failure")
+    def run(*, interrupt):
+        chair = _chair_model_for_workflow(dispatch_round1=[
+            dict(query_id="Q1", target_specialty="radiology", intent="verify_conflict",
+                 question="请核实小叶中心结节。", context_fact_ids=["S1"], source_specialties=["pulmonology"])
+        ])
 
-    def run(reporter):
-        with checkpoint_calls(tmp_path):
+        def respond(messages, info):
+            if interrupt and "final_stage" in info.output_tools[0].parameters_json_schema["properties"]:
+                raise ModelAPIError("test", "test failure")
+            return chair.function(messages, info)
+
+        with checkpoint_calls(tmp_path, mode="usual"):
             return run_mdd_workflow(
+                ablation_mode="usual",
                 case_views=_make_views(has_hrct=True),
                 ct_session=_StubCTSession(),
                 retriever=_StubRetriever(),
@@ -1308,110 +1112,66 @@ def test_resume_completed_parallel_reviews_and_ct_followup(tmp_path):
                     "radiology": _specialist_model("radiology"),
                     "pulmonology": _specialist_model("pulmonology"),
                     "rheumatology": _specialist_model("rheumatology"),
-                    "chair": _chair_model_for_workflow(
-                        dispatch_round1=[
-                            {
-                                "query_id": "Q1",
-                                "target_specialty": "radiology",
-                                "intent": "verify_conflict",
-                                "question": "请核实小叶中心结节。",
-                                "context_fact_ids": ["S1"],
-                                "source_specialties": ["pulmonology"],
-                            }
-                        ]
-                    ),
-                    "reporter": reporter,
+                    "chair": FunctionModel(respond),
                 },
             )[0]
 
     with pytest.raises(ModelAPIError, match="test failure"):
-        run(FunctionModel(fail))
+        run(interrupt=True)
     for path in tmp_path.glob("*.json"):
         assert "/fake/03" not in path.read_text()
-    trace = run(_reporter_model_for_workflow())
-    assert [c.label for c in trace.metrics.llm_calls if not c.restored] == ["reporter"]
+    trace = run(interrupt=False)
+    assert [c.label for c in trace.metrics.llm_calls if not c.restored] == ["chair:meta_final", "radiology:reading_sheet"]
     assert trace.metrics.ct_probes_pass2 == 1
     assert [o.obs_id for o in trace.raw_ct_observations] == [
-        f"CT{i}" for i in range(1, 8)
+        f"CT{i}" for i in range(1, 12)
     ]
-    assert (
-        trace.latest_opinions["radiology"].clinical_summary == "radiology 复核更新结论"
-    )
+    assert trace.latest_opinions["radiology"].clinical_summary == trace.initial_opinions["radiology"].clinical_summary
+    assert trace.latest_opinions["radiology"].objective_findings[-1].supporting_fact_ids == ["CT11"]
 
 
-@pytest.mark.parametrize("mode", ["A", "A+B", "A+C", "A+B+C"])
+@pytest.mark.parametrize("mode", tuple(GROUPS))
 def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
     from schemas.mdd_decision import MDDTrace
+    from tests.meta_fixtures import models
 
-    def respond(messages, info):
+    def respond(result, payload, messages, info):
         schema = info.output_tools[0].parameters_json_schema
         props = schema["properties"]
-        payload = json.loads(
-            next(
-                p.content
-                for m in messages
-                for p in m.parts
-                if p.part_kind == "user-prompt"
-            )
-        )
-        if "dispatched_queries" in props:
-            out = {"consensus_points": ["肺部病变性质已有依据。"]}
-        elif "position" in props:
-            out = _preliminary(payload)
-        elif "claims" in props:
-            out = _fake_scopes(payload)
-        elif "dependencies" in props:
-            out = dict(dependencies=[], unchanged=list(payload["events"]), stop_reason="已有判断。")
-        elif "established_phenotype" in props:
-            assert {
-                "established_phenotype",
-                "working_pattern",
-            } <= set(schema["required"])
+        evidence = {
+            "established_phenotype": {
+                "diagnosis": "纤维化性间质性肺疾病",
+                "rationale": "网状影伴牵拉性支气管扩张。",
+                "supporting_fact_ids": ["CT1"],
+                "supporting_specialties": ["radiology"],
+            },
+            "pattern_choice": "P1",
+            "pattern_order": ["P1"],
+            "pattern_fact_ids": ["CT1"],
+            "pattern_reason": "原观察与所选候选相容。",
+            "etiology_limitation": "尚未找到能区分主要病因的资料。",
+            "true_gaps": [
+                {"item": name, "reason_needed": "影响鉴别。"}
+                for name in ("核实既往暴露", "当前不可行的检查")
+            ],
+        }
+        if "established_phenotype" in props:
+            assert "established_phenotype" in schema["required"]
+            assert "working_pattern" not in props and "pattern_choice" in props
             assert "working_diagnosis" in props and "working_diagnosis" not in schema["required"]
-            out = {
-                "established_phenotype": {
-                    "diagnosis": "纤维化性间质性肺疾病",
-                    "support_strength": "strong",
-                    "rationale": "网状影伴牵拉性支气管扩张。",
-                    "supporting_fact_ids": ["CT1"],
-                    "supporting_specialties": ["radiology"],
-                },
-                "working_pattern": "可能UIP型",
-                "etiology_limitation": "尚未找到能区分主要病因的资料。",
-                "true_gaps": [
-                    {"item": name, "reason_needed": "影响鉴别。"}
-                    for name in ("核实既往暴露", "当前不可行的检查")
-                ],
-            }
-            if "EvidenceSelection" in schema.get("$defs", {}):
-                phenotype = out["established_phenotype"]
-                del phenotype["supporting_fact_ids"], phenotype["supporting_specialties"]
-                phenotype["evidence"] = dict(proposition="本次判断", positions=[], same_claim=[], links=["CT1@radiology.f1"], reservations=[], interpretation="影像表型。")
-        elif "final_stage" in props:
-            out = {
-                "final_stage": 1,
-                "stage_rationale": "病因未定。",
-                "recommended_workups": [
-                    dict(
-                        item="核实既往暴露",
-                        priority="essential",
-                        purpose="鉴别病因。",
-                        expected_impact="明确病因。",
-                        feasibility_note="核对原始资料。",
-                    )
-                ],
-            }
-        elif "assessment" in props:
-            assert "各科意见" not in payload and "初评结论" not in str(payload)
-            assert payload["影像模式"] == "可能UIP型" and payload["会诊结论"] == []
-            assert "纤维化性间质性肺疾病" in payload["已确认的肺部病变"]
-            out = {"assessment": "纤维化性间质性肺疾病，呈可能UIP型，病因待查。"}
-        else:
-            pytest.fail(f"未预期的模型任务 {list(props)}")
-        if "comparison" in props:
-            out["comparison"] = {"outcome": "open", "reason": "病因未定。"}
-        return ModelResponse(parts=[ToolCallPart("final_result", out)])
+            result.update(evidence)
+        elif "reviewed_stage" in props:
+            result.update(synthesis=evidence, action_items=["核实既往暴露"])
+        elif "final_stage" in props or "reopen" in props:
+            assert payload["merged_evidence"]["established_phenotype"]["supporting_fact_ids"] == ["CT1"]
+            result["recommended_workups"] = [
+                dict(item="核实既往暴露", priority="essential", purpose="鉴别病因。",
+                     expected_impact="明确病因。", feasibility_note="核对原始资料。")
+            ]
+        return result
 
+    specialists = models(respond, has_hrct=True)
+    specialists["radiology"] = _specialist_model("radiology", patterns=("可能UIP型",))
     trace, folder = run_mdd_workflow(
         case_views=_make_views(has_hrct=True),
         ct_session=_StubCTSession(),
@@ -1420,14 +1180,7 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
         role_configs=_role_configs(),
         output_dir=tmp_path,
         save_outputs=True,
-        role_models={
-            "radiology": _specialist_model("radiology"),
-            "pulmonology": _specialist_model("pulmonology"),
-            "rheumatology": _specialist_model("rheumatology"),
-            "chair": FunctionModel(respond),
-            "independent": FunctionModel(respond),
-            "reporter": FunctionModel(respond),
-        },
+        role_models=specialists,
     )
     saved = MDDTrace.model_validate_json(next(folder.glob("*_trace.json")).read_bytes())
     decision = saved.decision
@@ -1438,10 +1191,13 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
     assert decision.conclusions[0].supporting_fact_ids == ["CT1"]
     assert [w.item for w in decision.recommended_workups] == ["核实既往暴露"]
     md = next(folder.glob("*.md")).read_text()
-    assert md.count("纤维化性间质性肺疾病，呈可能UIP型，病因待查。") == 1
+    assert md.count("纤维化性间质性肺疾病。影像呈可能UIP型。病因尚未明确。") == 1
     assert "当前不可行的检查" not in md and "Stage" not in md
-    for op in trace.latest_opinions.values():
-        assert md.count(op.clinical_summary) == 1
+    for role, op in trace.latest_opinions.items():
+        if role == "radiology":
+            assert md.count(op.objective_findings[0].finding) == 1 and op.clinical_summary not in md
+        else:
+            assert md.count(op.clinical_summary) == 1
     assert "已确认的肺部病变" in (folder / f"{folder.name}.html").read_text()
 
 
@@ -1458,8 +1214,6 @@ def test_last_round_returns_only_verified_targets_to_dependent_specialist():
                          answer="呼气相无法核实。"),
                 ],
             })])
-        if "pattern_synthesis" in props:
-            return ModelResponse(parts=[ToolCallPart("final_result", _reading_args(fact_ids=["CT1"]))])
         return _specialist_model("radiology").function(messages, info)
 
     def clinical(messages, info):
@@ -1475,11 +1229,11 @@ def test_last_round_returns_only_verified_targets_to_dependent_specialist():
         return _specialist_model("rheumatology").function(messages, info)
 
     trace, _ = run_mdd_workflow(
-        case_views=_make_views(), ablation_mode="A", max_rounds=1, save_outputs=False,
+        case_views=_make_views(), ablation_mode="usual", max_rounds=1, save_outputs=False,
         retriever=_StubRetriever(), ct_session=_StubCTSession(), role_configs=_role_configs(),
         role_models={
             "radiology": FunctionModel(radiology), "rheumatology": FunctionModel(clinical),
-            "pulmonology": _specialist_model("pulmonology"), "reporter": _reporter_model_for_workflow(),
+            "pulmonology": _specialist_model("pulmonology"),
             "chair": _chair_model_for_workflow(dispatch_round1=[
                 dict(query_id="Q1", target_specialty="radiology", question="原观察有无该征象？",
                      additional_questions=["呼气相是否支持？"], reassess_by=["rheumatology"])
@@ -1524,7 +1278,7 @@ def test_partial_ct_catalog_answers_only_missing_requests_directly(include_avail
         if "updated_opinion" in props:
             assert include_available and "调阅呼气相核实" not in str(messages)
             calls.append("recheck")
-        if "pattern_synthesis" in props:
+        if "inspiratory_quality" in props:
             calls.append("sheet")
         return _specialist_model("radiology").function(messages, info)
 
@@ -1535,11 +1289,11 @@ def test_partial_ct_catalog_answers_only_missing_requests_directly(include_avail
         return chair_model.function(messages, info)
 
     trace, out_dir = run_mdd_workflow(
-        case_views=_make_views(), ablation_mode="A", max_rounds=2, save_outputs=True, output_dir=tmp_path,
+        case_views=_make_views(), ablation_mode="usual", max_rounds=2, save_outputs=True, output_dir=tmp_path,
         retriever=_StubRetriever(), ct_session=session, role_configs=_role_configs(),
         role_models={
             "radiology": FunctionModel(radiology), "rheumatology": _specialist_model("rheumatology"),
-            "pulmonology": _specialist_model("pulmonology"), "reporter": _reporter_model_for_workflow(),
+            "pulmonology": _specialist_model("pulmonology"),
             "chair": FunctionModel(chair),
         },
     )
@@ -1550,23 +1304,25 @@ def test_partial_ct_catalog_answers_only_missing_requests_directly(include_avail
     for response, target in [(answers[0], "呼气相"), (answers[-1], "俯卧位")]:
         assert response.status == "limited_by_exam" and not response.supporting_fact_ids
         assert f"本次未提供{target}序列" in response.answer
-    assert trace.metrics.ct_probes_pass1 == 5
+    assert trace.metrics.ct_probes_pass1 == 9
     assert trace.metrics.ct_probes_pass2 == int(include_available)
-    assert calls.count("sheet") == 1 + int(include_available)
+    assert calls.count("sheet") == 1 and calls[-1] == "sheet"
     assert trace.metrics.recheck_calls_by_specialty.get("radiology", 0) == int(include_available)
     scan = trace.radiology_reading_latest.scan_info
     assert scan.expiratory_phase == scan.prone_scan == "not_provided"
     assert scan.inspiratory_phase == scan.supine_scan == "reviewed"
     if include_available:
-        assert answers[1].supporting_fact_ids == ["CT7"]
+        assert answers[1].supporting_fact_ids == ["CT11"]
     else:
-        assert len(trace.arbitration_rounds) == 1
+        assert len(trace.arbitration_rounds) == 2
+        assert not trace.arbitration_rounds[-1].dispatched_queries
         assert trace.latest_opinions["radiology"] == trace.initial_opinions["radiology"]
 
 
 @pytest.mark.parametrize("failure", ["open_ct_session", "run_ct_quant"])
 def test_ct_preparation_failure_precedes_specialist_calls(monkeypatch, failure):
     import mdd_orchestrator.workflow as workflow
+    from tests.meta_fixtures import models
 
     started, closed = [], []
     session = _StubCTSession()
@@ -1582,7 +1338,7 @@ def test_ct_preparation_failure_precedes_specialist_calls(monkeypatch, failure):
     with pytest.raises(ValueError, match="影像准备失败"):
         run_mdd_workflow(
             case_views=_make_views(), retriever=_StubRetriever(), save_outputs=False,
-            role_configs=_role_configs(), role_models=_ablation_models(),
+            role_configs=_role_configs(), role_models=models(has_hrct=True),
         )
     assert not started
     assert closed == ([True] if failure == "run_ct_quant" else [])
@@ -1591,69 +1347,41 @@ def test_ct_preparation_failure_precedes_specialist_calls(monkeypatch, failure):
 def test_paired_workflow_rejects_changed_inputs_or_budget():
     from uuid import uuid4
     from mdd_orchestrator.workflow import PairedRun
+    from tests.meta_fixtures import models
 
     views = _make_views(has_hrct=False)
     with PairedRun(uuid4().hex) as paired:
         kwargs = dict(
             paired=paired, case_views=views, max_rounds=1, max_ct_probes=1, save_outputs=False,
-            retriever=_StubRetriever(), role_configs=_role_configs(), role_models=_ablation_models(),
+            retriever=_StubRetriever(), role_configs=_role_configs(), role_models=models(),
         )
-        run_mdd_workflow(**kwargs, ablation_mode="A")
-        shared, _ = run_mdd_workflow(**kwargs, ablation_mode="A+C")
-        assert any(c.shared_from == "A" for c in shared.metrics.llm_calls)
-        for change in ({"case_views": _make_views()}, {"max_rounds": 2}, {"max_ct_probes": 2}):
+        run_mdd_workflow(**kwargs, ablation_mode="usual")
+        shared, _ = run_mdd_workflow(**kwargs, ablation_mode="feedback")
+        assert any(c.shared_from == "usual" for c in shared.metrics.llm_calls)
+        altered = {**kwargs["role_configs"], "independent": LLMParams(model="different")}
+        for change in ({"case_views": _make_views()}, {"max_rounds": 2}, {"max_ct_probes": 2}, {"role_configs": altered}):
             with pytest.raises(ValueError, match="同一配对"):
-                run_mdd_workflow(**{**kwargs, **change}, ablation_mode="A+B")
+                run_mdd_workflow(**{**kwargs, **change}, ablation_mode="full")
 
 
-@pytest.mark.parametrize("with_b", [False, True])
-def test_paired_c_first_keeps_c_state_and_cost_out_of_other_arms(with_b):
-    from uuid import uuid4
-    from mdd_orchestrator.workflow import PairedRun
-
-    base = "A+B" if with_b else "A"
-    with PairedRun(uuid4().hex) as paired:
-        opts = dict(
-            paired=paired, case_views=_make_views(has_hrct=False), max_rounds=1, save_outputs=False,
-            retriever=_StubRetriever(), role_configs=_role_configs(), role_models=_ablation_models(),
-        )
-        with_c, _ = run_mdd_workflow(**opts, ablation_mode=base + "+C")
-        assert with_c.revision
-        common, _ = paired.branches["discussion"]
-        assert common["shared_state"].revision is None
-        assert paired.branches["revised"][0]["shared_state"].evidence_map is None
-        other, _ = run_mdd_workflow(**opts, ablation_mode=base)
-        assert other.revision is None and other.merged_evidence == with_c.merged_evidence
-        assert (other.integration is not None) == with_b
-        assert all("revision" not in call.label for call in other.metrics.llm_calls)
-        if not with_b:
-            assert not any(c.label.startswith("independent:") for c in other.metrics.llm_calls)
-        altered = {**opts["role_configs"], "independent": LLMParams(model="different")}
-        with pytest.raises(ValueError, match="独立评估配置"):
-            run_mdd_workflow(**{**opts, "role_configs": altered}, ablation_mode="A+B+C")
-
-
-@pytest.mark.parametrize("order", [
-    ("A", "A+B", "A+C", "A+B+C"),
-    ("A+B+C", "A+C", "A+B", "A"),
-])
+@pytest.mark.parametrize("order", [tuple(GROUPS), tuple(reversed(GROUPS))])
 def test_paired_all_arms_share_only_equivalent_work_and_restore_without_resampling(tmp_path, order):
     from uuid import uuid4
     from mdd_orchestrator.workflow import PairedRun
     from mdd_orchestrator.reporter import read_published_trace
+    from tests.meta_fixtures import models
 
     pair_id = uuid4().hex
-    from mdd_orchestrator.workflow import PRIVATE_CALLS
     journal = tmp_path / "calls"
     inputs = dict(
         case_views=_make_views(has_hrct=False), max_rounds=1,
-        retriever=_StubRetriever(), role_configs=_role_configs(), role_models=_ablation_models(),
+        retriever=_StubRetriever(), role_configs=_role_configs(), role_models=models(),
     )
     traces = {}
     for restore in (False, True):
         with PairedRun(pair_id) as paired:
             for mode in order:
-                with checkpoint_calls(journal, mode=mode, private_labels=PRIVATE_CALLS):
+                with checkpoint_calls(journal, mode=mode, shared_labels=SHARED_CALLS):
                     trace, folder = run_mdd_workflow(
                         **inputs, paired=paired, ablation_mode=mode,
                         output_dir=tmp_path / "results", save_outputs=not restore,
@@ -1665,26 +1393,19 @@ def test_paired_all_arms_share_only_equivalent_work_and_restore_without_resampli
                 assert read_published_trace(folder, trace.case_id, mode) == trace
                 assert trace.run_id == paired.run_id(mode)
                 calls = trace.metrics.llm_calls
-                private = [c for c in calls if c.label in ("chair:evidence_merge", "chair:evidence_gating", "reporter")]
-                assert len(private) == 3 and all(not c.shared_from for c in private)
-                assert ("B" in mode) == bool(trace.integration)
-                assert ("C" in mode) == bool(trace.revision)
-                assert ("C" in mode) == any(c.label == "independent:revision" for c in calls)
-                if "C" not in mode:
-                    assert all(not c.label.startswith("independent:") or c.label.startswith("independent:scope:") for c in calls)
-                assert ("B" in mode) == any(c.label.startswith("independent:scope:") for c in calls)
-                if "B" in mode:
-                    assert trace.integration.merge[0].links == ["S1@pulmonology.d1"]
-                    assert trace.integration.decision[0].links == ["S1@pulmonology.d1", "R2@rheumatology.f1"]
+                assert all(not call.shared_from for call in calls if call.label not in SHARED_CALLS)
+                assert sum(call.label == "chair:meta_final" for call in calls) == 1
+                assert GROUPS[mode].feedback == any(call.label == "independent:review:1" for call in calls)
+                assert GROUPS[mode].usual == any(call.label == "chair:evidence_merge" for call in calls)
+                assert ("independent" in trace.llm_metadata) == GROUPS[mode].feedback
                 traces[mode] = trace
-    assert len({t.run_id for t in traces.values()}) == 4
+    assert len({t.run_id for t in traces.values()}) == len(GROUPS)
     for t in traces.values():
-        assert t.initial_opinions == traces["A"].initial_opinions
-        assert [r for r in t.arbitration_rounds if r.round_source == "chair"] == traces["A"].arbitration_rounds
-    for base in ("A", "A+B"):
-        assert traces[base].merged_evidence == traces[base + "+C"].merged_evidence
-        assert traces[base].integration == traces[base + "+C"].integration
-    assert traces["A+B"].discussion_opinions == traces["A"].latest_opinions
+        assert t.initial_opinions == traces["usual"].initial_opinions
+        if t.ablation_mode != "usual":
+            assert t.metacognition.states == traces["base"].metacognition.states
+        assert bool(t.metacognition.reviews) == GROUPS[t.ablation_mode].feedback
+
 
 def test_ct_trace_export_removes_local_paths_without_changing_runtime_config():
     from mdd_orchestrator.workflow import _trace_ct_settings

@@ -1,4 +1,4 @@
-"""影像科完整 HRCT 结构化阅片记录的独立后置回填、代码直填、记忆格式化与表单渲染。"""
+"""报告阶段回填客观观察，写入最终选定的模式并渲染医生阅片表。"""
 
 from __future__ import annotations
 
@@ -15,13 +15,15 @@ from agents.specialist_runtime import fact_choices, reference_choices
 from schemas.case_views import RadiologyView, normalize_case_id
 from schemas.radiology_reading import (
     FindingStatus,
-    HRCTPattern,
+    HRCTPatternSynthesis,
     HRCTReadingAssessment,
     HRCTReadingRecord,
     HRCTScanInfo,
+    PatternCandidate,
     SubfieldYesNo,
     SubpleuralSparingStatus,
     collect_reading_fact_ids,
+    validate_pattern_candidates,
 )
 from schemas.mdd_state import QueryResponse, TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
@@ -40,43 +42,6 @@ from tools.ct_quant.schema import (
 )
 from tools.ct_reader.cache import CTObservationRecord
 from tools.ct_reader.dicom import CTSeriesInfo
-
-# 原表第 5 页前 9 项冒号后的经典形态提示（仅用于面向人类医生的表单渲染，禁止写入 LLM 提示词）
-PATTERN_PROTOTYPE_HINTS: dict[HRCTPattern, str] = {
-    "UIP型": "胸膜下、基底段为主的蜂窝+网状影+牵拉性支扩",
-    "可能UIP型": "胸膜下、基底段为主的网状影+牵拉性支扩",
-    "NSIP型": "弥漫 GGO+细网状影，胸膜下豁免常见",
-    "BIP型": "马赛克灌注+三密度征+支气管血管周围 GGO/网状影",
-    "OP型": "实变+反晕征，游走性或多灶性，支气管血管周围及或胸膜下分布",
-    "DAD型": "弥漫 GGO+实变，伴早期纤维化（牵拉性支扩）",
-    "PPFE型": "上叶胸膜下致密实变+胸膜增厚+肺容积缩小",
-    "LIP型": "弥漫薄壁囊肿+GGO+淋巴管周分布",
-    "RB-ILD/AMP型": "小叶中心性 GGO 结节（RB-ILD）或弥漫 GGO 伴囊肿（AMP）",
-}
-
-_ALL_PATTERNS: tuple[HRCTPattern, ...] = (
-    "UIP型",
-    "可能UIP型",
-    "NSIP型",
-    "BIP型",
-    "OP型",
-    "DAD型",
-    "PPFE型",
-    "LIP型",
-    "RB-ILD/AMP型",
-    "结节病模式",
-    "LAM模式",
-    "LCH模式",
-    "混合型",
-    "无法归类",
-)
-
-_STATUS_LABELS: dict[FindingStatus, str] = {
-    "present": "有",
-    "absent": "明确无",
-    "not_reported": "未见报告",
-    "unassessable": "受限无法评估",
-}
 
 _SUBFIELD_YN_LABELS: dict[SubfieldYesNo, str] = {
     "yes": "是",
@@ -220,15 +185,16 @@ _ESOPH_STATUS = {
     "unassessable": "受限无法评估",
 }
 
-_BACKFILL_SYSTEM_PROMPT = """将本次图像观察、三维测量和定向复核结果整理为医生可逐项核对的 HRCT 阅片记录。模式与鉴别顺序沿用影像科定稿。记录每项判断的实际来源，临床说明使用自然中文，编号单独溯源。
+_BACKFILL_SYSTEM_PROMPT = """将本次图像观察、三维测量和定向复核结果整理为医生可逐项核对的 HRCT 阅片记录。只整理技术条件与客观所见，模式由程序从已定稿的结论写入。记录每项判断的实际来源，临床说明使用自然中文，编号单独溯源。
 
-先分清来源。原始图像观察和三维测量记录实际所见，病例讨论、复核答复和既往阅片表记录医师对资料的解释。复核可以修订判断，新增所见则需要对应的原始观察。核对文末的对照表，直接按同一行引用的原始记录判断每个事实有无出处。征象定义、空间关系、相对分布和时间变化各自需要对应记录。原句混入病因解释、判断或未经证实的细节时，列出差异，给出可据实引用的客观所见和局限。
+先分清来源。原始图像观察和三维测量记录实际所见，复核答复可澄清原始记录的适用范围。复核可以修订判断，新增所见则需要对应的原始观察。核对文末的对照表，直接按同一行引用的原始记录判断每个事实有无出处。征象定义、空间关系、相对分布和时间变化各自需要对应记录。原句混入病因解释、判断或未经证实的细节时，列出差异，给出可据实引用的客观所见和局限。
 
 先核对所见的解剖范围与成像条件，再区分记录状态。明确观察到的征象记为有。相关区域能够可靠评价且明确未见时才记为明确无。能够评价但材料中没有肯定或否定描述时记为未见报告。采集、显示或证据本身不足以分辨目标征象时记为受限无法评估。只为受限的项目简述直接原因，局部限制仅作用于它所影响的判断。以本次目录和实际观察为准。标注不明、疑似或尚未调阅均不能写成未提供。确认时相相关所见时引用对应序列的观察。
 
 主要征象存在时再记录其细分特征，未描述的属性保留为未细化。主要征象未确立时留空下属属性。分布与吸气质量同样区分未明确和客观受限。血管径线与比值结合实际测量方法、扫描条件、患者特征和图像形态综合判断。不同测量口径明显不一致时，保留影响判读的差异。
 
-复核时按部位和征象对照既往记录。当新增观察支持修正或明确指出无法可靠分辨时，同步更新该项状态、属性、局限和来源。未受影响的既有记录完整保留。"""
+如有复核答复，按部位和征象对照初评与复核的原始观察，保留修正依据和仍未澄清的限制。"""
+
 
 def _format_recheck_qa_for_backfill(
     queries: Sequence[TargetedQuery],
@@ -280,18 +246,6 @@ def _status_boxes(status: FindingStatus) -> str:
 
 def _format_reason(reason: str | None) -> str:
     return f"（受限原因：{reason.strip()}）" if reason and reason.strip() else ""
-
-
-def _map_single(mapping: dict[str, str], value: str | None) -> str:
-    if value is None:
-        return "未细化"
-    return mapping.get(value, value)
-
-
-def _map_multi(mapping: dict[str, str], values: Sequence[str]) -> str:
-    if not values:
-        return "未细化"
-    return "、".join(mapping.get(v, v) for v in values)
 
 
 def _append_unique(items: Sequence[str], extra: str) -> list[str]:
@@ -367,6 +321,8 @@ def finalize_reading_record(
     series: CTSeriesInfo | None,
     quant_record: CTQuantRecord | None,
     ct_trace: Sequence[CTObservationRecord] = (),
+    final_candidate: PatternCandidate | None,
+    final_fact_ids: list[str] | None = None,
 ) -> HRCTReadingRecord:
     """将代码确定的扫描技术信息与 Q1 肺动脉客观实测备注合并到结构化阅片记录中（不覆写判定状态）。"""
     scan_info = build_scan_info(case_id, view, series, ct_trace)
@@ -422,7 +378,7 @@ def finalize_reading_record(
         small_airway=airway,
         cystic_emphysema=assessment.cystic_emphysema,
         other_findings=other,
-        pattern_synthesis=assessment.pattern_synthesis,
+        pattern_synthesis=HRCTPatternSynthesis.from_candidate(final_candidate, final_fact_ids),
         clarifications=assessment.clarifications,
     )
 
@@ -437,7 +393,8 @@ def backfill_hrct_reading(
     opinion: SpecialistOpinion,
     model: Model,
     params: LLMParams,
-    prior_reading: HRCTReadingRecord | None = None,
+    final_candidate: PatternCandidate | None,
+    final_fact_ids: list[str] | None = None,
     recheck_queries: Sequence[TargetedQuery] = (),
     recheck_responses: Sequence[QueryResponse] = (),
     on_progress: ProgressCallback | None = None,
@@ -446,6 +403,11 @@ def backfill_hrct_reading(
     valid_ids = {rec.obs_id for rec in ct_trace if is_usable_observation(rec)}
     if quant_record is not None:
         valid_ids.add(quant_record.obs_id)
+
+    if final_candidate is not None:
+        if final_candidate not in opinion.pattern_candidates:
+            raise ValueError("最终影像模式须来自初评候选")
+        validate_pattern_candidates([final_candidate], valid_ids)
 
     findings = {
         str(i): {
@@ -491,17 +453,11 @@ def backfill_hrct_reading(
     parts.append(f"ct_observations:\n{obs_block}")
     if quant_record is not None:
         parts.append(f"ct_quant_measurements:\n{format_quant_for_prompt(quant_record)}")
-    if prior_reading is not None:
-        prior_reading = prior_reading.model_copy(update={
-            "scan_info": build_scan_info(case_id, view, series, ct_trace),
-        })
-        parts.append(f"prior_hrct_reading_record:\n{format_reading_for_prompt(prior_reading)}")
     if recheck_responses:
         parts.append(
             f"recheck_qa:\n{_format_recheck_qa_for_backfill(recheck_queries, recheck_responses)}"
         )
-    parts.append(f"radiology_opinion:\n{opinion.model_dump_json(exclude={'objective_findings'})}")
-    parts.append("所见与原始记录对照表\n" + json.dumps(findings, ensure_ascii=False))
+    parts.append("所见与原始记录对照表\n" + json.dumps(findings, ensure_ascii=False, separators=(",", ":")))
 
     run_result = run_agent_sync(
         agent,
@@ -518,211 +474,8 @@ def backfill_hrct_reading(
         series=series,
         quant_record=quant_record,
         ct_trace=ct_trace,
+        final_candidate=final_candidate, final_fact_ids=final_fact_ids,
     )
-
-
-def _format_refs(fact_ids: Sequence[str]) -> str:
-    return f" [依据: {', '.join(fact_ids)}]" if fact_ids else ""
-
-
-def format_reading_for_prompt(record: HRCTReadingRecord) -> str:
-    """将完整 HRCTReadingRecord 格式化为供影像 Pass 2 与追问助手读取的内部记忆文本。"""
-    s = record.scan_info
-    d = record.distribution
-    f = record.fibrosis
-    inf = record.infiltrative_active
-    sa = record.small_airway
-    ce = record.cystic_emphysema
-    ot = record.other_findings
-    ps = record.pattern_synthesis
-
-    qual_label = dict(_QUALITY_OPTIONS).get(record.inspiratory_quality, record.inspiratory_quality)
-    cran_label = dict(_CRANIOCAUDAL_OPTIONS).get(d.craniocaudal, d.craniocaudal)
-    if d.craniocaudal == "other" and d.craniocaudal_other:
-        cran_label = f"其他（{d.craniocaudal_other}）"
-    sym_label = dict(_SYMMETRY_OPTIONS).get(d.symmetry, d.symmetry)
-    ax_label = dict(_AXIAL_OPTIONS).get(d.axial, d.axial)
-    if d.axial == "other" and d.axial_other:
-        ax_label = f"其他（{d.axial_other}）"
-
-    subpleural_label = dict(_SUBPLEURAL_SPARING_OPTIONS).get(
-        d.subpleural_sparing, d.subpleural_sparing
-    )
-    lines = [
-        "【一、患者基础锚点与扫描技术参数】",
-        f"- 病例标识: {s.case_id} | 性别: {s.sex or '未提供'} | 年龄: {s.age or '未提供'} | 检查日期: {s.exam_date or '未提供'}",
-        f"- 设备: {s.device or '未提供'} | 排数: {s.detector_rows or '未标注'} | 重建核: {s.reconstruction_kernel or '未标注'}",
-        f"- 扫描技术: {s.position_and_technique} | 层厚: {s.slice_thickness_mm if s.slice_thickness_mm is not None else '未知'} mm | 层间距: {s.slice_spacing_mm if s.slice_spacing_mm is not None else '未知'} mm",
-        "【二、影像学技术评估】",
-        f"- 吸气相质量: {qual_label}" + (f"（{record.inspiratory_quality_note}）" if record.inspiratory_quality_note else ""),
-        f"- 吸气相: {VIEW_LABELS[s.inspiratory_phase]}",
-        f"- 呼气相: {VIEW_LABELS[s.expiratory_phase]}",
-        f"- 仰卧位扫描: {VIEW_LABELS[s.supine_scan]}",
-        f"- 俯卧位扫描: {VIEW_LABELS[s.prone_scan]}",
-        "【三、肺部病变分布与定位】",
-        f"- 上下轴分布: {cran_label}{_format_refs(d.supporting_fact_ids)}",
-        f"- 左右对称性: {sym_label}",
-        f"- 轴向分布: {ax_label}",
-        f"- 胸膜下豁免: {subpleural_label}" + _format_reason(d.unassessable_reason),
-        "【四、关键影像征象详述】",
-        "（1）纤维化相关征象：",
-        f"  - 网状影: {_STATUS_LABELS[f.reticulation.status]}"
-        + (
-            f"（类型: {_map_single(_RETIC_TYPE, f.reticulation.reticulation_type)}；"
-            f"分布: {_map_multi(_RETIC_DIST, f.reticulation.distribution)}）"
-            if f.reticulation.status == "present"
-            else _format_reason(f.reticulation.unassessable_reason)
-        )
-        + _format_refs(f.reticulation.supporting_fact_ids),
-        f"  - 牵拉性支气管/细支气管扩张: {_STATUS_LABELS[f.traction_bronchiectasis.status]}"
-        + (
-            f"（程度: {_map_single(_TB_SEV, f.traction_bronchiectasis.severity)}；"
-            f"分布: {_map_multi(_TB_DIST, f.traction_bronchiectasis.distribution)}）"
-            if f.traction_bronchiectasis.status == "present"
-            else _format_reason(f.traction_bronchiectasis.unassessable_reason)
-        )
-        + _format_refs(f.traction_bronchiectasis.supporting_fact_ids),
-        f"  - 蜂窝样改变: {_STATUS_LABELS[f.honeycombing.status]}"
-        + (
-            f"（形态: {_map_single(_HC_MORPH, f.honeycombing.morphology)}；"
-            f"囊壁: {_map_single(_HC_WALL, f.honeycombing.wall)}；"
-            f"分布: {_map_multi(_HC_DIST, f.honeycombing.distribution)}；"
-            f"大小: {_map_single(_HC_SIZE, f.honeycombing.size)}）"
-            if f.honeycombing.status == "present"
-            else _format_reason(f.honeycombing.unassessable_reason)
-        )
-        + _format_refs(f.honeycombing.supporting_fact_ids),
-        f"  - 结构扭曲: {_STATUS_LABELS[f.architectural_distortion.status]}"
-        + (
-            f"（表现: {_map_multi(_AD_MANIF, f.architectural_distortion.manifestations)}；"
-            f"程度: {_map_single(_AD_SEV, f.architectural_distortion.severity)}）"
-            if f.architectural_distortion.status == "present"
-            else _format_reason(f.architectural_distortion.unassessable_reason)
-        )
-        + _format_refs(f.architectural_distortion.supporting_fact_ids),
-        f"  - 肺叶体积缩小: {_STATUS_LABELS[f.lobar_volume_loss.status]}"
-        + (
-            f"（侧别: {_map_single(_LOBE_LAT, f.lobar_volume_loss.laterality)}）"
-            if f.lobar_volume_loss.status == "present"
-            else _format_reason(f.lobar_volume_loss.unassessable_reason)
-        )
-        + _format_refs(f.lobar_volume_loss.supporting_fact_ids),
-        "（2）浸润/活动性病变征象：",
-        f"  - 磨玻璃影（GGO）: {_STATUS_LABELS[inf.ggo.status]}"
-        + (
-            f"（密度: {_map_single(_GGO_DENS, inf.ggo.density)}；"
-            f"边界: {_map_single(_GGO_MARGIN, inf.ggo.margin)}；"
-            f"分布: {_map_multi(_GGO_DIST, inf.ggo.distribution)}；"
-            f"合并细网状影: {_SUBFIELD_YN_LABELS[inf.ggo.with_fine_reticulation] if inf.ggo.with_fine_reticulation else '未细化'}）"
-            if inf.ggo.status == "present"
-            else _format_reason(inf.ggo.unassessable_reason)
-        )
-        + _format_refs(inf.ggo.supporting_fact_ids),
-        f"  - 实变: {_STATUS_LABELS[inf.consolidation.status]}"
-        + (
-            f"（形态: {_map_multi(_CONS_MORPH, inf.consolidation.morphology)}；"
-            f"分布: {_map_multi(_CONS_DIST, inf.consolidation.distribution)}；"
-            f"空气支气管征: {_SUBFIELD_YN_LABELS[inf.consolidation.air_bronchogram] if inf.consolidation.air_bronchogram else '未细化'}）"
-            if inf.consolidation.status == "present"
-            else _format_reason(inf.consolidation.unassessable_reason)
-        )
-        + _format_refs(inf.consolidation.supporting_fact_ids),
-        f"  - 结节影: {_STATUS_LABELS[inf.nodules.status]}"
-        + (
-            f"（分布: {_map_multi(_NOD_DIST, inf.nodules.distribution)}；"
-            f"形态: {_map_multi(_NOD_MORPH, inf.nodules.morphology)}）"
-            if inf.nodules.status == "present"
-            else _format_reason(inf.nodules.unassessable_reason)
-        )
-        + _format_refs(inf.nodules.supporting_fact_ids),
-        "（3）小气道与空气潴留征象：",
-        f"  - 马赛克灌注: {_STATUS_LABELS[sa.mosaic_attenuation.status]}"
-        + (
-            f"（类型: {_map_single(_MOSAIC_TYPE, sa.mosaic_attenuation.mosaic_type)}；"
-            f"分布: {_map_multi(_MOSAIC_DIST, sa.mosaic_attenuation.distribution)}）"
-            if sa.mosaic_attenuation.status == "present"
-            else _format_reason(sa.mosaic_attenuation.unassessable_reason)
-        )
-        + _format_refs(sa.mosaic_attenuation.supporting_fact_ids),
-        f"  - 空气潴留: {_STATUS_LABELS[sa.air_trapping.status]}"
-        + (
-            f"（呼气相确认: {_SUBFIELD_YN_LABELS[sa.air_trapping.expiratory_confirmed] if sa.air_trapping.expiratory_confirmed else '未细化'}；"
-            f"程度: {_map_single(_AIRTRAP_SEV, sa.air_trapping.severity)}）"
-            if sa.air_trapping.status == "present"
-            else _format_reason(sa.air_trapping.unassessable_reason)
-        )
-        + _format_refs(sa.air_trapping.supporting_fact_ids),
-        f"  - 三密度征: {_STATUS_LABELS[sa.three_density_sign.status]}"
-        + _format_reason(sa.three_density_sign.unassessable_reason)
-        + _format_refs(sa.three_density_sign.supporting_fact_ids),
-        "（4）囊性/空洞性病变：",
-        f"  - 囊肿: {_STATUS_LABELS[ce.cysts.status]}"
-        + (
-            f"（形态: {_map_single(_CYST_SHAPE, ce.cysts.shape)}；"
-            f"壁: {_map_single(_CYST_WALL, ce.cysts.wall)}；"
-            f"分布: {_map_multi(_CYST_DIST, ce.cysts.distribution)}；"
-            f"大小: {_map_single(_CYST_SIZE, ce.cysts.size)}）"
-            if ce.cysts.status == "present"
-            else _format_reason(ce.cysts.unassessable_reason)
-        )
-        + _format_refs(ce.cysts.supporting_fact_ids),
-        f"  - 肺气肿/肺大疱: {_STATUS_LABELS[ce.emphysema_bullae.status]}"
-        + (
-            f"（类型: {_map_multi(_EMPH_TYPE, ce.emphysema_bullae.emphysema_types)}；"
-            f"分布: {_map_multi(_EMPH_DIST, ce.emphysema_bullae.distribution)}）"
-            if ce.emphysema_bullae.status == "present"
-            else _format_reason(ce.emphysema_bullae.unassessable_reason)
-        )
-        + _format_refs(ce.emphysema_bullae.supporting_fact_ids),
-        "（5）其他相关征象：",
-        f"  - 淋巴结肿大: {_STATUS_LABELS[ot.lymphadenopathy.status]}"
-        + (
-            f"（部位: {_map_multi(_LYMPH_LOC, ot.lymphadenopathy.locations)}）"
-            if ot.lymphadenopathy.status == "present"
-            else _format_reason(ot.lymphadenopathy.unassessable_reason)
-        )
-        + _format_refs(ot.lymphadenopathy.supporting_fact_ids),
-        f"  - 胸腔积液: {_STATUS_LABELS[ot.pleural_effusion.status]}"
-        + (
-            f"（量: {_map_single(_EFF_AMT, ot.pleural_effusion.amount)}）"
-            if ot.pleural_effusion.status == "present"
-            else _format_reason(ot.pleural_effusion.unassessable_reason)
-        )
-        + _format_refs(ot.pleural_effusion.supporting_fact_ids),
-        f"  - 胸膜增厚: {_STATUS_LABELS[ot.pleural_thickening.status]}"
-        + (
-            f"（范围: {_map_single(_PLEURA_EXT, ot.pleural_thickening.extent)}）"
-            if ot.pleural_thickening.status == "present"
-            else _format_reason(ot.pleural_thickening.unassessable_reason)
-        )
-        + _format_refs(ot.pleural_thickening.supporting_fact_ids),
-        f"  - 胸膜钙化: {_STATUS_LABELS[ot.pleural_calcification.status]}"
-        + _format_reason(ot.pleural_calcification.unassessable_reason)
-        + _format_refs(ot.pleural_calcification.supporting_fact_ids),
-        f"  - 主肺动脉直径增宽: {_STATUS_LABELS[ot.pulmonary_artery.mpa_enlarged]}"
-        + (f"（{ot.pulmonary_artery.mpa_measured_note}）" if ot.pulmonary_artery.mpa_measured_note else "")
-        + _format_refs(ot.pulmonary_artery.supporting_fact_ids),
-        f"  - 肺动脉/主动脉比值增宽: {_STATUS_LABELS[ot.pulmonary_artery.pa_ao_ratio_enlarged]}"
-        + (f"（{ot.pulmonary_artery.pa_ao_measured_note}）" if ot.pulmonary_artery.pa_ao_measured_note else "")
-        + _format_reason(ot.pulmonary_artery.unassessable_reason),
-        f"  - 食管: {_ESOPH_STATUS[ot.esophagus.status]}"
-        + (f"（{ot.esophagus.note}）" if ot.esophagus.note else "")
-        + _format_reason(ot.esophagus.unassessable_reason)
-        + _format_refs(ot.esophagus.supporting_fact_ids),
-        "【五、综合模式识别与鉴别提示】",
-        f"- 主要考虑模式: {ps.primary_pattern}"
-        + (f"（{' + '.join(ps.primary_mixed_components)}）" if ps.primary_mixed_components else "")
-        + f" | 主要鉴别方向: {'、'.join(ps.primary_differentials) or '待临床结合'}",
-    ]
-    if ps.secondary_pattern:
-        lines.append(
-            f"- 次要考虑模式: {ps.secondary_pattern}"
-            + (f"（{' + '.join(ps.secondary_mixed_components)}）" if ps.secondary_mixed_components else "")
-            + f" | 次要鉴别方向: {'、'.join(ps.secondary_differentials) or '无'}"
-        )
-    if ps.summary_rationale:
-        lines.append(f"- 模式收敛依据: {ps.summary_rationale}{_format_refs(ps.supporting_fact_ids)}")
-    return "\n".join(lines)
 
 
 def format_reading_markdown(record: HRCTReadingRecord) -> str:
@@ -737,7 +490,7 @@ def format_reading_markdown(record: HRCTReadingRecord) -> str:
     ps = record.pattern_synthesis
 
     lines: list[str] = [
-        "### 间质性肺疾病高分辨率 CT 影像结构化报告（完整内部阅片表单）",
+        "### 间质性肺疾病高分辨率 CT 影像结构化报告（医生审阅）",
         "",
         "#### 一、患者基本信息与扫描参数",
         f"- **病例 ID**：`{s.case_id}`",
@@ -957,29 +710,8 @@ def format_reading_markdown(record: HRCTReadingRecord) -> str:
         + _format_reason(ot.esophagus.unassessable_reason)
     )
 
-    lines.extend(["", "##### 3. 综合模式识别（基于上述征象）"])
-    for pat in _ALL_PATTERNS:
-        hint = PATTERN_PROTOTYPE_HINTS.get(pat)
-        label = f"{pat}：{hint}" if hint else pat
-        if pat == "混合型" and ps.primary_pattern == "混合型" and ps.primary_mixed_components:
-            label = f"混合型：{' + '.join(ps.primary_mixed_components)}"
-        lines.append(f"- {_box(ps.primary_pattern == pat, label)}")
-
-    lines.extend(["", "#### 四、主要考虑模式与鉴别提示"])
-    primary_desc = ps.primary_pattern
+    pattern = ps.primary_pattern or "未定"
     if ps.primary_mixed_components:
-        primary_desc += f"（{' + '.join(ps.primary_mixed_components)}）"
-    lines.append(
-        f"1. **主要考虑模式**：{primary_desc} ｜ **主要鉴别诊断**：{'；'.join(ps.primary_differentials) or '待临床结合'}"
-    )
-    if ps.secondary_pattern:
-        sec_desc = ps.secondary_pattern
-        if ps.secondary_mixed_components:
-            sec_desc += f"（{' + '.join(ps.secondary_mixed_components)}）"
-        lines.append(
-            f"2. **次要考虑模式**：{sec_desc} ｜ **主要鉴别诊断**：{'；'.join(ps.secondary_differentials) or '无'}"
-        )
-    if ps.summary_rationale:
-        lines.append(f"- **综合判断依据**：{ps.summary_rationale}")
-
+        pattern += "（" + " + ".join(ps.primary_mixed_components) + "）"
+    lines.extend(["", "#### 四、影像模式", f"- **主导模式**　{pattern}"])
     return "\n".join(lines)

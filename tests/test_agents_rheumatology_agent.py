@@ -25,10 +25,10 @@ from agents.rheumatology_agent import (
 )
 from configs.llm_config import LLMParams
 from intake.project import build_case_views
-from schemas.case_views import BaseAnchors, CaseInput, RheumatologyView
+from schemas.case_views import BaseAnchors, RheumatologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
-from tests.factories import make_case_input
+from tests.factories import decode_clinical_record, make_case_input
 from tools.ragflow.retrieve import (
     DocumentMeta,
     RetrievalFilter,
@@ -115,7 +115,6 @@ def _opinion_payload(
     default_differentials = [
         {
             "diagnosis": "抗合成酶综合征相关间质性肺疾病（CTD-ILD）",
-            "support_strength": "strong",
             "supporting_fact_ids": ["R1", "R2", "S1"],
             "against_or_limiting_points": ["尚缺肌酶与肌无力评估记录"],
             "cross_specialty_dependencies": ["需影像确认双下肺胸膜下 NSIP 或 OP 形态特征"],
@@ -260,9 +259,10 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
         )
 
     retriever = _StubRetriever(_make_retrieval_result("chk-ctd-01"))
+    view = _sample_rheumatology_view(age="47岁")
     run_result = run_rheumatology_review(
         "case_16",
-        _sample_rheumatology_view(age="47岁"),
+        view,
         model=FunctionModel(respond),
         config=LLMParams(max_steps=6),
         retriever=retriever,
@@ -283,6 +283,7 @@ def test_tool_use_loop_isolation_and_case_alignment() -> None:
     assert filt.allowed_domains == ["风湿免疫相关ILD", "通用ILD"]
 
     prompt_text = captured_user_prompts[0]
+    assert decode_clinical_record(prompt_text.split("\n\n", 1)[1]) == view.model_dump(mode="json")
     assert "case_16" in prompt_text
     assert "胸闷气短伴发烧1周" in prompt_text
     assert "MPO阳性" in prompt_text

@@ -1,0 +1,45 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "ILD 会诊 · 选择病例和组别",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "/opt/anaconda3/envs/ILD/bin/python",
+      "program": "${workspaceFolder}/mdd_orchestrator/cli.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": ["--case-id", "${input:studyId}"],
+      "justMyCode": true
+    },
+    {
+      "name": "ILD 会诊 · 继续上次中断的单例或配对",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "/opt/anaconda3/envs/ILD/bin/python",
+      "program": "${workspaceFolder}/mdd_orchestrator/cli.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": ["--case-id", "${input:studyId}", "--resume"],
+      "justMyCode": true
+    },
+    {
+      "name": "ILD 会诊 · 离线工程回归",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "/opt/anaconda3/envs/ILD/bin/python",
+      "module": "pytest",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": ["-q"],
+      "justMyCode": true
+    }
+  ],
+  "inputs": [
+    {
+      "id": "studyId",
+      "type": "promptString",
+      "description": "请填写本次病例对应的脱敏研究编号，续跑须与上次相同"
+    }
+  ]
+}

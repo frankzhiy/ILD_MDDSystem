@@ -1,14 +1,16 @@
-"""影像科完整 HRCT 结构化阅片记录契约（仅作为影像科内部记忆与 Trace 审计，不进共享板）。"""
+"""影像模式候选、报告末端的客观所见及供医生审阅的 HRCT 结构化记录。"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Literal
+import re
+from collections.abc import Collection, Sequence
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from schemas.case_views import CaseId
 
+CT_OBSERVATION_ID = re.compile(r"CT[1-9]\d*")
 FindingStatus = Literal["present", "absent", "not_reported", "unassessable"]
 SubfieldYesNo = Literal["yes", "no", "not_specified"]
 SubpleuralSparingStatus = Literal["yes", "no", "not_specified", "unassessable"]
@@ -60,7 +62,6 @@ HRCTPattern = Literal[
     "LAM模式",
     "LCH模式",
     "混合型",
-    "无法归类",
 ]
 
 HRCTSignKey = Literal[
@@ -88,8 +89,6 @@ HRCTSignKey = Literal[
     "pulmonary_artery",
     "esophagus",
 ]
-
-_NON_COMPONENT_PATTERNS = frozenset({"混合型", "无法归类"})
 
 
 def _clear_nonapplicable_subfields(
@@ -763,81 +762,92 @@ class OtherThoracicFindings(BaseModel):
     esophagus: EsophagusFinding
 
 
-class HRCTPatternSynthesis(BaseModel):
-    """3. 综合模式识别与鉴别提示（保留完整 14 项模式，不含诊断信心）。"""
+_NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
-    primary_pattern: HRCTPattern = Field(
-        description=(
-            "主要考虑影像模式（14 项闭集）；其中 BIP型=支气管中心性间质性肺炎"
-            "（Bronchiolocentric Interstitial Pneumonia），"
-            "RB-ILD/AMP型 含肺泡巨噬细胞肺炎（Alveolar Macrophage Pneumonia, AMP）。"
-        )
-    )
-    primary_mixed_components: list[HRCTPattern] = Field(
-        default_factory=list,
-        description="仅当 primary_pattern='混合型' 时填写至少 2 个组成基础模式（不含混合型/无法归类）。",
-    )
-    primary_differentials: list[str] = Field(
-        default_factory=list,
-        description="针对主要考虑模式的相容临床鉴别方向列表（待临床核实）。",
-    )
-    secondary_pattern: HRCTPattern | None = Field(
-        default=None,
-        description="次要考虑影像模式（可选）。",
-    )
-    secondary_mixed_components: list[HRCTPattern] = Field(
-        default_factory=list,
-        description="仅当 secondary_pattern='混合型' 时填写至少 2 个组成基础模式。",
-    )
-    secondary_differentials: list[str] = Field(
-        default_factory=list,
-        description="针对次要考虑模式的相容临床鉴别方向列表（仅 secondary_pattern 非空时填写）。",
-    )
-    summary_rationale: str = Field(
-        default="",
-        description="基于分布与关键征象收敛至上述综合影像模式的简要依据。",
-    )
+
+def _check_components(pattern: HRCTPattern | None, components: list[HRCTPattern]) -> None:
+    if pattern != "混合型":
+        if components:
+            raise ValueError("仅混合型可包含组成模式")
+        return
+    if len(components) < 2 or len(set(components)) != len(components):
+        raise ValueError("混合型须包含至少两个互不重复的基础模式")
+    if "混合型" in components:
+        raise ValueError("混合成分不得包含混合型")
+
+
+class PatternCandidate(BaseModel):
+    """初评一次署名的完整形态候选。顺序即初始排序，标识由程序分配。"""
+
+    model_config = ConfigDict(extra="forbid")
+    pattern: HRCTPattern = Field(description="本次 CT 直接支持的一种标准影像模式。无可支持模式时不列候选。")
+    components: list[HRCTPattern] = Field(default_factory=list, description="仅混合型填写全部共同存在的基础模式。")
+    supporting_fact_ids: list[_NonBlank] = Field(min_length=1, description="支持该解释的有效图像观察及必要测量编号。")
+    opposing_fact_ids: list[_NonBlank] = Field(default_factory=list, description="与该解释相悖的观察或测量编号。")
+    rationale: _NonBlank = Field(description="联系分布、形态和反证说明排序依据。混合型逐一说明成分及并存依据。")
+    limitations: list[_NonBlank] = Field(default_factory=list, description="影响判断的成像条件、缺失信息和矛盾。")
+    reconsider_if: _NonBlank = Field(description="哪些可核实的事实会削弱这一解释或改变排序。")
+
+    @property
+    def label(self) -> str:
+        return "混合型（" + " + ".join(self.components) + "）" if self.components else self.pattern
+
+    @model_validator(mode="after")
+    def _validate_candidate(self) -> PatternCandidate:
+        _check_components(self.pattern, self.components)
+        if not any(CT_OBSERVATION_ID.fullmatch(fid) for fid in self.supporting_fact_ids):
+            raise ValueError("模式候选须有直接图像观察依据，定量值不能单独判型")
+        for refs in (self.supporting_fact_ids, self.opposing_fact_ids):
+            if len(refs) != len(set(refs)):
+                raise ValueError("同一栏内的影像依据编号不得重复")
+        return self
+
+
+def validate_pattern_candidates(
+    candidates: Sequence[PatternCandidate], allowed_ids: Collection[str] | None = None,
+) -> None:
+    """排序只容纳实际提名的候选。混合型内部顺序变化仍是同一解释。"""
+    if len(candidates) > 3:
+        raise ValueError("独立初评最多提出三个影像模式候选")
+    seen = set()
+    for item in candidates:
+        key = (item.pattern, frozenset(item.components))
+        if key in seen:
+            raise ValueError("影像模式候选不得重复")
+        seen.add(key)
+        if allowed_ids is not None:
+            unknown = set(item.supporting_fact_ids + item.opposing_fact_ids).difference(allowed_ids)
+            if unknown:
+                raise ValueError(f"影像候选引用了不可用的观察或测量编号：{sorted(unknown)}")
+
+
+class HRCTPatternSynthesis(BaseModel):
+    """报告只投影最终选择的一个模式。未确定时保留空值。"""
+
+    model_config = ConfigDict(extra="forbid")
+    primary_pattern: HRCTPattern | None
+    primary_mixed_components: list[HRCTPattern] = Field(default_factory=list)
     supporting_fact_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_patterns(self) -> HRCTPatternSynthesis:
-        self.primary_mixed_components = self._normalize_mixed_field(
-            self.primary_pattern,
-            self.primary_mixed_components,
-            label="primary",
-        )
-        if self.secondary_pattern is None:
-            if self.secondary_mixed_components:
-                self.secondary_mixed_components = []
-            if self.secondary_differentials:
-                self.secondary_differentials = []
-        else:
-            self.secondary_mixed_components = self._normalize_mixed_field(
-                self.secondary_pattern,
-                self.secondary_mixed_components,
-                label="secondary",
-            )
+    def _validate_pattern(self) -> HRCTPatternSynthesis:
+        _check_components(self.primary_pattern, self.primary_mixed_components)
+        if self.primary_pattern is None and self.supporting_fact_ids:
+            raise ValueError("未定模式不得附加已采纳模式的证据")
         return self
 
-    @staticmethod
-    def _normalize_mixed_field(
-        pattern: HRCTPattern,
-        components: list[HRCTPattern],
-        *,
-        label: str,
-    ) -> list[HRCTPattern]:
-        if pattern == "混合型":
-            if len(components) < 2:
-                raise ValueError(
-                    f"{label}_pattern 为 '混合型' 时，{label}_mixed_components 必须至少包含 2 个组成模式"
-                )
-            invalid = [c for c in components if c in _NON_COMPONENT_PATTERNS]
-            if invalid:
-                raise ValueError(
-                    f"{label}_mixed_components 不得包含 {invalid}，请填写具体基础模式"
-                )
-            return components
-        return []
+    @classmethod
+    def from_candidate(cls, candidate: PatternCandidate | None, final_fact_ids: list[str] | None = None) -> HRCTPatternSynthesis:
+        if candidate is None:
+            return cls(primary_pattern=None)
+        return cls(
+            primary_pattern=candidate.pattern,
+            primary_mixed_components=candidate.components,
+            # 单科独立出表取初评。会诊按本版实际选用的图像依据，不恢复已撤回的旧引用。
+            supporting_fact_ids=candidate.supporting_fact_ids if final_fact_ids is None else [
+                fid for fid in final_fact_ids if CT_OBSERVATION_ID.fullmatch(fid) or fid == "Q1"
+            ],
+        )
 
 
 class ObservationClarification(BaseModel):
@@ -849,7 +859,9 @@ class ObservationClarification(BaseModel):
 
 
 class HRCTReadingAssessment(BaseModel):
-    """影像科后置回填的完整结构化阅片表单内容（仅客观映射实际已观测与已判定内容）。"""
+    """报告末端仅回填客观观察，模式由程序写入。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     inspiratory_quality: InspiratoryQuality = Field(
         description="吸气相质量：excellent（优）/ good（良）/ poor（差，存在运动伪影或剂量不足）/ not_specified（未明确）/ unassessable（受限无法评估）。"
@@ -864,7 +876,6 @@ class HRCTReadingAssessment(BaseModel):
     small_airway: SmallAirwayFindings
     cystic_emphysema: CysticEmphysemaFindings
     other_findings: OtherThoracicFindings
-    pattern_synthesis: HRCTPatternSynthesis
     clarifications: list[ObservationClarification] = Field(
         default_factory=list, description="仅列原意见中将推断写成实见的观察。区分征象本身与其位置、相互关系、累及范围和时间变化。"
     )
@@ -898,6 +909,7 @@ class HRCTReadingRecord(HRCTReadingAssessment):
     """完整 HRCT 结构化阅片记录（代码填充扫描技术与定量值 + 客观回填阅片表单）。"""
 
     scan_info: HRCTScanInfo
+    pattern_synthesis: HRCTPatternSynthesis
 
 
 def collect_reading_fact_ids(reading: HRCTReadingAssessment) -> list[str]:
@@ -923,6 +935,8 @@ def collect_reading_fact_ids(reading: HRCTReadingAssessment) -> list[str]:
         reading.other_findings.pleural_calcification,
         reading.other_findings.pulmonary_artery,
         reading.other_findings.esophagus,
-        reading.pattern_synthesis,
     )
-    return [fid for node in nodes for fid in node.supporting_fact_ids]
+    refs = [fid for node in nodes for fid in node.supporting_fact_ids]
+    if isinstance(reading, HRCTReadingRecord):
+        refs.extend(reading.pattern_synthesis.supporting_fact_ids)
+    return refs

@@ -7,16 +7,18 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from pydantic_ai import Agent, RunContext, UsageLimits
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from agents import load_shared_mental_model
 from agents.specialist_runtime import (
+    clinical_record_json,
     GuidelineRetriever,
     SpecialistRagDeps,
     SpecialistRecheckRunResult,
     SpecialistRunResult,
     collect_opinion_fact_ids,
+    clinical_output,
     fact_choices,
     guideline_choices,
     execute_guideline_search,
@@ -125,7 +127,7 @@ def _build_agent(
         model=model,
         deps_type=SpecialistRagDeps,
         output_type=SpecialistOpinion,
-        capabilities=[fact_choices(valid_fact_ids), guideline_choices()],
+        capabilities=[clinical_output("pathology"), fact_choices(valid_fact_ids), guideline_choices()],
         system_prompt=build_system_prompt("initial"),
         retries=retries,
     )
@@ -136,6 +138,8 @@ def _build_agent(
         ctx: RunContext[SpecialistRagDeps],
         output: SpecialistOpinion,
     ) -> SpecialistOpinion:
+        if output.pattern_candidates:
+            raise ModelRetry("请仅登记本科鉴别与事实，不另行提名影像模式")
         validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
         validate_pending_status(validated, pending)
         validate_fact_ids(
@@ -177,7 +181,7 @@ def run_pathology_review(
             pending={f.fact_id: f.content for f in view.pathology_facts if f.polarity == "pending"},
             retries=params.max_retries,
         )
-        user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
+        user_prompt = f"case_id: {case_id}\n\n{clinical_record_json(view.model_dump(mode='json'))}"
         population_group = infer_population_group(view.base_anchors.age)
 
         cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
@@ -227,7 +231,7 @@ def run_pathology_recheck(
         role="pathology",
         case_id=case_id,
         age=view.base_anchors.age,
-        view_json=view.model_dump_json(indent=2),
+        view_json=view.model_dump_json(),
         prior_opinion=prior_opinion,
         queries=queries,
         system_prompt=build_system_prompt("recheck"),

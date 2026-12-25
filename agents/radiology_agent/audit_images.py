@@ -8,15 +8,14 @@ from pathlib import Path
 import sys
 from typing import Literal
 
-# 支持直接点击或 python agents/radiology_agent/audit_images.py 启动
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pydantic import BaseModel, Field
 
 from tools.ct_input import DicomSeriesInfo, SeriesParameters, StudyAuditReport, inspect_dicom_directory
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_IMAGES_DIR = _REPO_ROOT / "data" / "images"
 _DEFAULT_CASES_DIR = _REPO_ROOT / "data" / "cases"
 

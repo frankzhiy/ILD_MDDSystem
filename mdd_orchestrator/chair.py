@@ -1,4 +1,4 @@
-"""专科中立主持人（Chair）：团队仲裁组织、全局证据合并与基线决策深度裁决。"""
+"""主持人组织常规会诊仲裁与证据合并，并核对五组的临床决策。"""
 
 from __future__ import annotations
 
@@ -10,17 +10,17 @@ from pathlib import Path
 import re
 from typing import Any, get_args
 
-from pydantic import BaseModel, Field, ValidationError, create_model, model_validator
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
 from agents.specialist_runtime import (
+    compact_rows,
     validate_patient_description,
     fact_choices,
     reference_choices,
     GuidelineRetriever,
     SpecialistRagDeps,
-    collect_opinion_fact_ids,
     collect_valid_chunks_by_id,
     execute_guideline_search,
     infer_population_group,
@@ -31,33 +31,22 @@ from agents.specialist_runtime import (
 )
 from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
-from mdd_orchestrator.decision_review import check_answers, for_chair
-from schemas.decision_review import Answer, FinalDraft, ReviewInput
-from schemas.process_review import ReviewResponse
-from mdd_orchestrator.mechanism_b import (
-    AlignedDiagnosis, SourcedDiagnosis, SourcedPhenotype, candidate_keys, evidence_index, resolve_scopes,
-    resolve_selection, supporting_links, verify_positions,
-)
-from mdd_orchestrator.mechanism_c import record_shifts, verify_resolutions, verify_updates
-from schemas.deliberation import (
-    Comparison, RecordedDisposition, TrackedDisposition,
-    Attribution, ConditionalImpact, Disposition, ImpactAudit, PremiseResolution, ScopedResolution, Text,
-)
 from schemas.mdd_state import (
     ConflictRecord,
+    DiagnosticConclusion,
     GatingDecision,
     GatingDraft,
     EstablishedPhenotype,
     EvidenceSynthesis,
     GlobalEvidenceGap,
     QueryResponse,
-    RecommendedWorkup,
     workup_name,
     MergedEvidenceSummary,
     SharedMDDState,
     TargetedQuery,
 )
-from schemas.radiology_reading import HRCTPattern, HRCTPatternSynthesis
+from schemas.comparison import check_pattern_question
+from mdd_orchestrator.reasoning import active_fact_ids, check_evidence
 from schemas.specialist_opinion import GuidelineCitation
 from tools.ct_quant.schema import format_quant_for_prompt
 from tools.ragflow.retrieve import (
@@ -65,9 +54,7 @@ from tools.ragflow.retrieve import (
     DiagnosticClinicalStage,
     DiseaseDomain,
     RagFlowRetriever,
-    RetrievalFilter,
     RetrievalResult,
-    select_documents,
     SpecialScenario,
 )
 
@@ -122,280 +109,15 @@ class EvidenceMergeDraft(EvidenceSynthesis):
     established_phenotype: EstablishedPhenotype | None = Field(
         description="已确认的肺部病变及其直接证据，病因未定时仍需回答。依据不足时填空值。"
     )
-    working_pattern: HRCTPattern | None = Field(description="影像科支持的主导模式，无依据时填空值。")
 
 
 class EvidenceMergeRunResult(BaseModel):
     """全局证据合并产出。"""
 
     merged: MergedEvidenceSummary
-    process_responses: list[ReviewResponse] = Field(default_factory=list)
-    attributions: list[Attribution] = Field(default_factory=list)
-    comparison: Comparison | None = None
-    updates: list[RecordedDisposition | Disposition] = Field(default_factory=list)
-    resolutions: list[PremiseResolution] = Field(default_factory=list)
-
-
-class BaselineGatingRunResult(BaseModel):
-    """基线决策深度裁决产出及检索留痕。"""
-
-    decision: GatingDecision
-    process_responses: list[ReviewResponse] = Field(default_factory=list)
-    impact_audit: ImpactAudit | None = None
-    attributions: list[Attribution] = Field(default_factory=list)
-    comparison: Comparison | None = None
-    updates: list[RecordedDisposition | Disposition] = Field(default_factory=list)
-    resolutions: list[PremiseResolution] = Field(default_factory=list)
-    retrieval_trace: list[RetrievalResult] = Field(default_factory=list)
-
-
-class ReviewedGatingRunResult(BaselineGatingRunResult):
-    answers: list[Answer]
-
-
-class WithUpdates(BaseModel):
-    updates: list[Disposition]
-
-    @model_validator(mode="before")
-    @classmethod
-    def _require_actual_concern(cls, data):
-        if "resolutions" not in cls.model_fields and isinstance(data, dict) and data.get("resolutions"):
-            raise ValueError("本轮没有提出复议疑点，不填写 resolutions。")
-        return data
-
-
-class WithConcerns(BaseModel):
-    resolutions: list[ScopedResolution] = Field(min_length=1)
-
-
-class AttributedMerge(EvidenceMergeDraft):
-    established_phenotype: SourcedPhenotype | None = Field(description="已确认的肺部病变，依据不足时填空值。")
-    working_diagnosis: SourcedDiagnosis | None = Field(
-        default=None, description="有依据的主要病因，无法确定时留空并说明局限。"
-    )
-
-
-class RevisedMerge(EvidenceMergeDraft, WithUpdates):
-    pass
-
-
-class JointMerge(AttributedMerge, WithUpdates):
-    pass
-
-
-class AttributedDecision(GatingDraft):
-    conclusions: list[AlignedDiagnosis] = Field(
-        default_factory=list, description="仅列主诊断与影响处理的鉴别诊断，已确认病变单列在合并记录中。"
-    )
-
-
-class ConditionalWorkup(RecommendedWorkup):
-    expected_impact: ConditionalImpact | Text = Field(description="关键分流用条件对象，其他安排简述影响。")
-
-
-class RevisedDecision(GatingDraft, WithUpdates):
-    recommended_workups: list[ConditionalWorkup] = Field(default_factory=list)
-    no_fork_reason: Text | None = Field(description="只有未采用条件对象时说明理由，其余填 null。")
-
-
-class JointDecision(RevisedDecision):
-    conclusions: list[AlignedDiagnosis] = Field(default_factory=list)
-
-
-class ReviewedMerge(RevisedMerge, WithConcerns):
-    pass
-
-
-class ReviewedJointMerge(JointMerge, WithConcerns):
-    pass
-
-
-class ReviewedDecision(RevisedDecision, WithConcerns):
-    pass
-
-
-class ReviewedJointDecision(JointDecision, WithConcerns):
-    pass
-
-
-class _ProcessAnswers(BaseModel):
-    process_responses: list[ReviewResponse]
 
 
 @cache
-def _with_process_answers(base):
-    return create_model("Examined" + base.__name__, __base__=(base, _ProcessAnswers))
-
-
-@cache
-def _with_trajectory(base, comparison: bool, shifts: bool):
-    fields = {}
-    if comparison:
-        fields["comparison"] = (Comparison, ...)
-    if shifts:
-        fields["updates"] = (list[TrackedDisposition], ...)
-    return create_model("Staged" + base.__name__, __base__=base, **fields)
-
-
-def _protocol(state: SharedMDDState, *, final: bool):
-    drafts = (GatingDraft, AttributedDecision, RevisedDecision, JointDecision) if final else (
-        EvidenceMergeDraft, AttributedMerge, RevisedMerge, JointMerge
-    )
-    extra = {}
-    files = ["baseline_gating.md", "rag_tool.md"] if final else ["evidence_merge.md"]
-    index = 0
-    if state.evidence_map is not None:
-        index += 1
-        files.append("scope_decision.md" if final else "integration.md")
-        extra["evidence_map"] = evidence_index(state.evidence_map)
-        if final:
-            extra["scopes"] = {key: row.model_dump() for key, row in state.scopes.items()}
-    audit = state.revision
-    if audit and audit.plan.dependencies:
-        index += 2
-        files.append("disposition.md")
-        if final:
-            files.append("reassessment.md")
-            if audit.fresh_review:
-                extra["independent_review"] = audit.fresh_review.model_dump()
-        # 只给主持人受影响的主张和实际事件。建议和真实回执分开。
-        extra["revision"] = {
-            "dependencies": [d.model_dump() for d in audit.plan.dependencies],
-            "events": {d.event: audit.events[d.event].model_dump(exclude_none=True) for d in audit.plan.dependencies},
-            "claims": {d.claim: audit.claims[d.claim] for d in audit.plan.dependencies},
-            "dispatched": audit.dispatched,
-        }
-        # 保留合并出的临床判断，但不把逐条更新草稿作为终判答案提供。
-        # 保留比对原话，检查者的单向质疑只存审计记录，避免预设应当收紧。
-        concerns = {
-            c.query_id: c.concern.model_dump(include={"statement", "source"})
-            for c in audit.checks if c.concern
-        }
-        if concerns:
-            extra["revision"]["concerns"] = concerns
-            files.append("resolve_premises.md")
-            reviewed = (ReviewedDecision, ReviewedJointDecision) if final else (ReviewedMerge, ReviewedJointMerge)
-            drafts = (*drafts[:2], *reviewed)
-    draft = drafts[index]
-    comparison = bool(state.consensus and state.consensus.preliminary)
-    shifts = bool(state.belief and audit and audit.plan.dependencies)
-    if comparison:
-        extra["evidence_first"] = state.consensus.chair_input()
-        files.append("compare_evidence.md")
-    if shifts:
-        extra["propagation"] = state.belief.chair_input()
-        files.append("compare_changes.md")
-    if comparison or shifts:
-        draft = _with_trajectory(draft, comparison, shifts)
-    process = state.process_review
-    if process is not None:
-        files.append("speaker.md")
-        points = process.points()
-        if points:
-            files.append("process_points.md")
-            if "B1" in points:
-                files.append("process_b.md")
-            if "C1" in points:
-                files.append("process_c.md")
-            if "B1" in points and "C1" in points:
-                files.append("process_joint.md")
-            # 两次裁决核实同一批原话。后一次不能拿上一次的解释作为新依据。
-            extra["process_points"] = {k: row.model_dump() for k, row in points.items()}
-            extra["passages"] = {k: row.model_dump() for k, row in process.passages.items()}
-            draft = _with_process_answers(draft)
-    return draft, _load_chair_prompt(*files), extra
-
-
-def _protocol_choices(state, board_ids):
-    choices = [fact_choices(board_ids), specialty_choices(state)]
-    if state.process_review and state.process_review.points():
-        choices.append(reference_choices("point", choices=state.process_review.points()))
-    graph = state.evidence_map
-    if graph is not None:
-        choices.extend([
-            reference_choices("scope_ids", choices=state.scopes),
-            reference_choices("same_claim", choices=candidate_keys(graph)),
-            reference_choices("candidate_id", choices=candidate_keys(graph)),
-            reference_choices("links", choices=supporting_links(graph)),
-            reference_choices("reservations", choices=graph.statements),
-            reference_choices("source", choices=[k for k, item in graph.statements.items() if item.opposing]),
-            reference_choices("fact", choices=graph.by_fact),
-        ])
-    if state.revision and state.revision.plan.dependencies:
-        deps = state.revision.plan.dependencies
-        choices.extend([
-            reference_choices("event", choices={d.event for d in deps}),
-            reference_choices("claim", choices={d.claim for d in deps}),
-            reference_choices("review_id", choices=[c.query_id for c in state.revision.checks if c.concern]),
-        ])
-    return choices
-
-
-def _render_impacts(draft: RevisedDecision) -> tuple[list[RecommendedWorkup], ImpactAudit]:
-    branches = []
-    workups = []
-    for w in draft.recommended_workups:
-        impact = w.expected_impact
-        structured = isinstance(impact, ConditionalImpact)
-        if structured and impact.first.condition == impact.alternative.condition:
-            raise ModelRetry("同一安排的两个分流条件必须不同。")
-        branches.append(impact if structured else None)
-        workups.append(RecommendedWorkup(
-            **w.model_dump(exclude={"expected_impact"}),
-            expected_impact=impact.describe() if structured else impact,
-        ))
-    if any(branches) == bool(draft.no_fork_reason):
-        raise ModelRetry("若无条件对象请填写 no_fork_reason，否则填 null。无需追加检查。")
-    return workups, ImpactAudit(branches=branches, no_fork_reason=draft.no_fork_reason)
-
-
-def _verify_protocol(state, draft):
-    uses = []
-    updates = getattr(draft, "updates", [])
-    # 当前输出契约要求拆分三个判断，存档与断点统一使用可兼容旧记录的类型。
-    resolutions = [PremiseResolution(**row.model_dump()) for row in getattr(draft, "resolutions", [])]
-    if state.revision and state.revision.plan.dependencies:
-        verify_updates(state.revision, updates)
-        verify_resolutions(state.revision, resolutions)
-    if state.belief and updates:
-        updates = record_shifts(state.belief, updates)
-    review = dict(attributions=uses, updates=updates, resolutions=resolutions, comparison=getattr(draft, "comparison", None))
-    if state.process_review is not None:
-        responses = getattr(draft, "process_responses", [])
-        try:
-            state.process_review.check_responses(responses)
-        except ValueError as exc:
-            raise ModelRetry(str(exc)) from exc
-        review["process_responses"] = responses
-    graph = state.evidence_map
-    if graph is not None:
-        def resolve(item):
-            if isinstance(item, AlignedDiagnosis):
-                conclusion, use = resolve_scopes(graph, item, state.scopes)
-            else:
-                conclusion, use = resolve_selection(graph, item)
-            verify_positions(state, graph, use)
-            uses.append(use)
-            return conclusion
-
-        if isinstance(draft, AttributedMerge):
-            draft = EvidenceMergeDraft(
-                **draft.model_dump(exclude={"established_phenotype", "working_diagnosis", "updates", "resolutions", "comparison"}),
-                established_phenotype=resolve(draft.established_phenotype) if draft.established_phenotype else None,
-                working_diagnosis=resolve(draft.working_diagnosis) if draft.working_diagnosis else None,
-            )
-    if isinstance(draft, GatingDraft) and (graph is not None or isinstance(draft, RevisedDecision)):
-        workups = draft.recommended_workups
-        if isinstance(draft, RevisedDecision):
-            workups, review["impact_audit"] = _render_impacts(draft)
-        draft = GatingDraft(
-            **draft.model_dump(exclude={"conclusions", "updates", "resolutions", "comparison", "recommended_workups", "no_fork_reason"}),
-            conclusions=[resolve(c) for c in draft.conclusions] if graph is not None else draft.conclusions,
-            recommended_workups=workups,
-        )
-    return draft, review
-
-
 def _load_chair_prompt(*filenames: str) -> str:
     sections = [
         (_PROMPTS_DIR / name).read_text(encoding="utf-8").strip()
@@ -472,23 +194,10 @@ def validate_active_specialties(
         )
 
 
-_validate_active_specialties = validate_active_specialties
-
-
 def collect_board_fact_ids(state: SharedMDDState) -> set[str]:
     """汇总共享状态板上各参会专科已引用的全部合法事实、CT 观察及三维定量编号。"""
-    fact_ids: set[str] = set()
-    if state.ct_quant is not None:
-        fact_ids.add(state.ct_quant.obs_id)
-    for opinion in state.latest_opinions.values():
-        fact_ids.update(collect_opinion_fact_ids(opinion))
-    for rnd in state.arbitration_rounds:
-        for resp in rnd.responses:
-            fact_ids.update(resp.supporting_fact_ids)
+    fact_ids = active_fact_ids(state.latest_opinions, state.arbitration_rounds, state.ct_quant)
     return fact_ids.difference(state.pending_facts)
-
-
-_collect_board_fact_ids = collect_board_fact_ids
 
 
 def _board_records(state: SharedMDDState, board_ids: set[str]) -> dict[str, str]:
@@ -527,6 +236,12 @@ def radiology_query_error(state: SharedMDDState, query: TargetedQuery) -> str | 
         return None
     if not state.has_hrct:
         return "当前病例缺失本次胸部 HRCT 影像，禁止向影像科派发影像复核请求。"
+    opinion = state.initial_opinions.get("radiology")
+    try:
+        for text in (query.question, *query.additional_questions):
+            check_pattern_question(text, opinion.pattern_candidates if opinion else [])
+    except ValueError as exc:
+        return str(exc)
     if query.quantitative_only and state.ct_quant is None:
         return "没有可复核的定量记录。只询问能从图像核实的形态问题，另需测量时列为后续安排。"
     return None
@@ -542,7 +257,6 @@ def normalize_non_radiology_query(query: TargetedQuery) -> TargetedQuery:
         return query
     return query.model_copy(
         update={
-            "clinical_hypothesis": None,
             "context_fact_ids": [],
             "quantitative_only": False,
             "required_ct_view": None,
@@ -582,7 +296,7 @@ def _align_and_validate_conflicts(
             errors.append(f"同一分歧只保留一条，编号不得重复：{conflict.conflict_id}")
             continue
         try:
-            _validate_active_specialties(
+            validate_active_specialties(
                 conflict.involved_specialties, active_set, field_label=f"分歧 {conflict.topic!r} "
             )
         except ModelRetry as exc:
@@ -612,14 +326,29 @@ def _align_and_validate_conflicts(
     return aligned
 
 
+def compact_findings(opinion: dict) -> dict:
+    return compact_rows(opinion, "objective_findings")
+
+
 def _serialize_opinions(state: SharedMDDState) -> dict[str, Any]:
     return {
-        specialty: opinion.model_dump(exclude={"case_id", "specialty"}, exclude_defaults=True)
+        specialty: compact_findings(opinion.model_dump(exclude={"case_id", "specialty"}, exclude_defaults=True))
         for specialty, opinion in state.latest_opinions.items()
     }
 
 
-def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
+def evidence_payload(fields: dict, *, ordered: Sequence[DiagnosticConclusion] = ()) -> dict:
+    """仅移除综合顶层未填写的可选项，不影响嵌套的反证、分歧和否定状态。"""
+    first = next((item for item in ordered if item.priority == "primary"), None)
+    result = {key: value for key, value in fields.items() if value not in (None, [], {}, "")}
+    if first is not None and result.get("working_diagnosis") == first.model_dump():
+        del result["working_diagnosis"]
+    return result
+
+
+def _serialize_gating_payload(
+    state: SharedMDDState, *, ordered: Sequence[DiagnosticConclusion] = (),
+) -> dict[str, Any]:
     """精简裁决阶段输入，去掉重复快照与空字段，保留全部有效证据与溯源编号。"""
     assert state.merged_evidence is not None
     compact_opinions: dict[str, Any] = {}
@@ -633,9 +362,9 @@ def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
             },
             exclude_none=True,
         )
-        compact_opinions[specialty] = {
+        compact_opinions[specialty] = compact_findings({
             k: v for k, v in dumped.items() if v != [] and v != ""
-        }
+        })
 
     recheck_responses: list[dict[str, Any]] = []
     for rnd in state.arbitration_rounds:
@@ -664,11 +393,8 @@ def _serialize_gating_payload(state: SharedMDDState) -> dict[str, Any]:
         "base_anchors": state.base_anchors.model_dump(exclude_none=True),
         "source_facts": _board_records(state, collect_board_fact_ids(state)),
         "latest_opinions": compact_opinions,
-        "merged_evidence": state.merged_evidence.model_dump(exclude_none=True),
+        "merged_evidence": evidence_payload(state.merged_evidence.model_dump(), ordered=ordered),
     }
-    if state.revision and state.revision.plan.dependencies:
-        # 只隐藏暂定病因及其排序，不移除病变、冲突、安全限制或原有意见。
-        payload["merged_evidence"].pop("working_diagnosis", None)
     if state.ct_availability:
         payload["ct_availability"] = state.ct_availability
     if state.pending_facts:
@@ -722,11 +448,11 @@ def run_chair_arbitration(
     ):
         effective_max_steps = resolve_effective_max_steps("chair", params, max_steps)
         next_round = state.current_round + 1
-        can_dispatch = next_round <= state.max_rounds
+        can_dispatch = state.max_rounds is None or next_round <= state.max_rounds
         active_set = set(state.active_specialties)
 
         board_ids = collect_board_fact_ids(state)
-        clinical_ids = {fid for fid in board_ids if not fid.startswith("CT") and fid != "Q1"}
+        clinical_ids = board_ids.intersection(state.source_facts)
         agent: Agent[SpecialistRagDeps, ChairArbitrationPlan] = Agent(
             model=resolved_model,
             deps_type=SpecialistRagDeps,
@@ -737,7 +463,7 @@ def run_chair_arbitration(
                 specialty_choices(state),
                 reference_choices("context_fact_ids", choices=clinical_ids),
             ],
-            system_prompt=_load_chair_prompt("arbitration.md", "rag_tool.md"),
+            system_prompt=_load_chair_prompt("arbitration.md", "pattern_review.md", "rag_tool.md"),
             retries=params.max_retries,
         )
         _register_chair_rag_tool(agent)
@@ -777,7 +503,7 @@ def run_chair_arbitration(
                 if error := radiology_query_error(state, query):
                     errors.append(error)
                 try:
-                    _validate_active_specialties(
+                    validate_active_specialties(
                         query.source_specialties,
                         active_set,
                         field_label=f"核查请求 {query.query_id} 的 source_specialties ",
@@ -793,12 +519,8 @@ def run_chair_arbitration(
                         )
                     except ModelRetry as exc:
                         errors.append(exc.message)
-                    for text in (query.question, query.clinical_hypothesis or ""):
-                        if DEBIAS_QUERY_RE.search(text):
-                            errors.append("请去除他科判断、置信度或要求改判的措辞，保留独立核查问题")
-                            break
-                    if query.clinical_hypothesis and not query.context_fact_ids:
-                        errors.append("请为影像复核的鉴别假设提供相关临床事实编号")
+                    if DEBIAS_QUERY_RE.search(query.question):
+                        errors.append("请去除他科判断或要求改判的措辞，保留独立核查问题")
                     # 影像复核背景后续由工作流按 context_fact_ids 确定性回填，直接清空模型草填内容。
                     query = query.model_copy(update={"objective_context": ""})
                 else:
@@ -853,6 +575,8 @@ def run_chair_arbitration(
             ],
             "current_conflicts": [c.model_dump() for c in state.conflicts],
         }
+        if state.max_rounds is None:
+            board_payload["round_policy"] = "未设仲裁轮数上限。根据能否进一步核实影响决定的信息自主继续或结束。"
         if state.ct_quant is not None:
             board_payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
         user_prompt = json.dumps(board_payload, ensure_ascii=False, separators=(",", ":"))
@@ -883,7 +607,6 @@ def run_chair_arbitration(
 def run_evidence_merge(
     state: SharedMDDState,
     *,
-    pattern: HRCTPatternSynthesis | None = None,
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
     max_steps: int | None = None,
@@ -898,18 +621,16 @@ def run_evidence_merge(
         active_set = set(state.active_specialties)
 
         board_ids = collect_board_fact_ids(state)
-        draft_type, instructions, extra = _protocol(state, final=False)
         agent = Agent(
             model=resolved_model,
-            output_type=draft_type,
-            capabilities=_protocol_choices(state, board_ids),
-            system_prompt=instructions,
+            output_type=EvidenceMergeDraft,
+            capabilities=[fact_choices(board_ids), specialty_choices(state)],
+            system_prompt=_load_chair_prompt("meta_usual_merge.md", "pattern_review.md"),
             retries=params.max_retries,
         )
 
         @agent.output_validator
         def _validate_merged(merged: EvidenceMergeDraft) -> EvidenceMergeRunResult:
-            merged, review = _verify_protocol(state, merged)
             errors: list[str] = []
             citations = {c.chunk_id: c for op in state.latest_opinions.values() for c in op.cited_guidelines}
             for label, working in (("肺部病变", merged.established_phenotype), ("主要病因", merged.working_diagnosis)):
@@ -918,10 +639,10 @@ def run_evidence_merge(
                 validate_patient_description(state.base_anchors.sex, working.rationale, *working.limiting_points)
                 working.cited_guidelines = [citations[c.chunk_id] for c in working.cited_guidelines if c.chunk_id in citations]
                 validate_fact_ids(working.supporting_fact_ids, board_ids, context_label="共享状态板")
-                _validate_active_specialties(working.supporting_specialties, active_set, field_label=label)
+                validate_active_specialties(working.supporting_specialties, active_set, field_label=label)
             for fg in merged.resolved_false_gaps:
                 try:
-                    _validate_active_specialties(
+                    validate_active_specialties(
                         [fg.original_specialty, fg.resolved_by_specialty],
                         active_set,
                         field_label=f"假缺失核销 {fg.item!r} ",
@@ -936,7 +657,7 @@ def run_evidence_merge(
             ]
             for gap in aligned_true:
                 try:
-                    _validate_active_specialties(
+                    validate_active_specialties(
                         gap.source_specialties,
                         active_set,
                         field_label=f"证据缺口 {gap.item!r} 的 source_specialties ",
@@ -953,21 +674,21 @@ def run_evidence_merge(
             _raise_collected_retries(errors)
             merged.updated_conflicts = aligned_conflicts
             merged.true_gaps = aligned_true
-            if not state.has_hrct:
-                merged.working_pattern = None
-            merged.align_pattern(pattern)
+            try:
+                merged.selected_pattern(state.initial_opinions.get("radiology"), board_ids)
+            except ValueError as exc:
+                raise ModelRetry(str(exc)) from exc
             summary = MergedEvidenceSummary(
-                **merged.model_dump(exclude={"updates", "attributions", "resolutions"}),
+                **merged.model_dump(),
                 pending_gaps=[
                     GlobalEvidenceGap(item=text, is_pending=True, reason_needed="追踪已送检结果。")
                     for text in state.pending_facts.values()
                 ],
             )
 
-            return EvidenceMergeRunResult(merged=summary, **review)
+            return EvidenceMergeRunResult(merged=summary)
 
         merge_payload: dict[str, Any] = {
-            **extra,
             "case_id": state.case_id,
             "active_specialties": list(state.active_specialties),
             "has_hrct": state.has_hrct,
@@ -980,15 +701,10 @@ def run_evidence_merge(
             ],
             "conflicts": [c.model_dump() for c in state.conflicts],
         }
-        if state.process_review is not None:
-            for record, row in zip(state.arbitration_rounds, merge_payload["arbitration_rounds"]):
-                row["round"] = record.round_index
         if state.ct_availability:
             merge_payload["ct_availability"] = state.ct_availability
         if state.ct_quant is not None:
             merge_payload["ct_quant_summary"] = format_quant_for_prompt(state.ct_quant)
-        if pattern and "clinical_summary" in merge_payload["latest_opinions"].get("radiology", {}):
-            merge_payload["radiology_pattern"] = pattern.model_dump(exclude_defaults=True)
         user_prompt = json.dumps(merge_payload, ensure_ascii=False, separators=(",", ":"))
         run_result = run_agent_sync(
             agent,
@@ -1002,216 +718,150 @@ def run_evidence_merge(
     return run_result.output
 
 
-def run_baseline_gating(
+def _clinical_gate(
     state: SharedMDDState,
-    *,
-    call_label: str = "chair:evidence_gating",
-    review_input: ReviewInput | None = None,
-    age: str | None = None,
-    prior_retrieval_traces: Sequence[RetrievalResult] = (),
-    model: Model | None = None,
-    config: LLMConfig | LLMParams | None = None,
-    retriever: GuidelineRetriever | None = None,
-    max_steps: int | None = None,
-    on_progress: ProgressCallback | None = None,
-) -> BaselineGatingRunResult:
-    """主持人按当前证据独立终判，四组沿用同一临床边界。"""
-    if state.merged_evidence is None:
-        raise ValueError("执行决策深度裁决前必须先完成全局证据合并（merged_evidence 不能为空）")
+    output: GatingDraft,
+    board_fact_ids: set[str],
+    all_traces: Sequence[RetrievalResult],
+) -> GatingDecision:
+    """核对五组的决策深度、用药安全和依据。调用者须先筛选适用指南。"""
+    active_set = set(state.active_specialties)
+    # Stage 1 的首选候选仍是待排方向。保留次序与全部证据，由阶段决定其临床定位。
+    if output.final_stage == 1:
+        output.conclusions = [
+            c.model_copy(update={"priority": "secondary"}) for c in output.conclusions
+        ]
+    try:
+        decision = GatingDecision(**output.model_dump())
+    except ValidationError as exc:
+        raise ModelRetry(str(exc)) from exc
+    errors: list[str] = []
+    chunks = collect_valid_chunks_by_id(all_traces)
 
-    with managed_specialist_model("chair", model, config) as (
-        resolved_model,
-        params,
-    ):
-        effective_max_steps = resolve_effective_max_steps("chair", params, max_steps)
-        active_set = set(state.active_specialties)
-        board_fact_ids = collect_board_fact_ids(state)
+    def _align_citations(citations: Sequence[GuidelineCitation]) -> list[GuidelineCitation]:
+        try:
+            return validate_guideline_citation_items(citations, all_traces)
+        except ModelRetry as exc:
+            errors.append(exc.message)
+            return list(citations)
 
-        result_type, instructions, extra = _protocol(state, final=True)
-        if review_input is not None:
-            result_type = FinalDraft
-            instructions += "\n\n" + _load_chair_prompt("ratify.md")
-            extra = for_chair(state, review_input)
-        agent = Agent(
-            model=resolved_model,
-            deps_type=SpecialistRagDeps,
-            output_type=result_type,
-            capabilities=_protocol_choices(state, board_fact_ids),
-            system_prompt=instructions,
-            retries=params.max_retries,
+    assert state.merged_evidence is not None
+    try:
+        check_evidence(decision, facts=board_fact_ids, pending=state.pending_facts, opinions=state.latest_opinions,
+                       polarities=state.polarities, guidelines=chunks, conflicts=state.merged_evidence.updated_conflicts,
+                       gaps=state.merged_evidence.true_gaps)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    holds = list(state.merged_evidence.safety_holds)
+    if decision.admission:
+        for gap in decision.admission.treatment_holds:
+            item = state.pending_facts.get(gap.item) if gap.source == "pending" else gap.item
+            if item and item not in holds:
+                holds.append(item)
+
+    aligned_stage_citations = _align_citations(decision.stage_cited_guidelines)
+    aligned_conclusions = []
+    for item in decision.conclusions:
+        validate_patient_description(state.base_anchors.sex, item.rationale, *item.limiting_points)
+        item_citations = _align_citations(item.cited_guidelines)
+        try:
+            validate_active_specialties(
+                item.supporting_specialties,
+                active_set,
+                field_label=f"诊断结论 {item.diagnosis!r} 的 supporting_specialties ",
+            )
+        except ModelRetry as exc:
+            errors.append(exc.message)
+        try:
+            validate_fact_ids(
+                item.supporting_fact_ids,
+                board_fact_ids,
+                context_label="共享状态板",
+            )
+        except ModelRetry as exc:
+            errors.append(exc.message)
+        aligned_conclusions.append(item.model_copy(update={"cited_guidelines": item_citations}))
+
+    tracked = set(state.pending_facts.values())
+    aligned_workups = [
+        workup.model_copy(update={
+            "item": workup_name(workup.item, is_pending=workup.item in tracked),
+            "cited_guidelines": _align_citations(workup.cited_guidelines),
+        })
+        for workup in decision.recommended_workups
+    ]
+
+    aligned_treatment = decision.treatment_guidance
+    if aligned_treatment is not None:
+        tx_citations = _align_citations(aligned_treatment.cited_guidelines)
+        aligned_treatment = aligned_treatment.model_copy(
+            update={"cited_guidelines": tx_citations}
         )
-        _register_chair_rag_tool(agent, allow_treatment=True)
 
-        @agent.output_validator
-        def _validate_decision(
-            ctx: RunContext[SpecialistRagDeps],
-            output: GatingDraft,
-        ) -> BaselineGatingRunResult:
-            output, review = _verify_protocol(state, output)
-            if review_input is not None:
-                assert isinstance(output, FinalDraft)
-                check_answers(review_input, output.answers)
-                review["answers"] = output.answers
-            # Stage 1 的首选候选仍是待排方向。保留次序与全部证据，由阶段决定其临床定位。
-            if output.final_stage == 1:
-                output.conclusions = [
-                    c.model_copy(update={"priority": "secondary"}) for c in output.conclusions
-                ]
-            try:
-                decision = GatingDecision(**output.model_dump(exclude={"updates", "attributions", "resolutions", "answers"}))
-            except ValidationError as exc:
-                raise ModelRetry(str(exc)) from exc
-            errors: list[str] = []
-            all_traces = [*applicable_prior, *ctx.deps.retrieval_trace]
-            chunks = collect_valid_chunks_by_id(all_traces)
-
-            def _align_citations(citations: Sequence[GuidelineCitation]) -> list[GuidelineCitation]:
-                try:
-                    return validate_guideline_citation_items(citations, all_traces)
-                except ModelRetry as exc:
-                    errors.append(exc.message)
-                    return list(citations)
-
-            aligned_stage_citations = _align_citations(decision.stage_cited_guidelines)
-            aligned_conclusions = []
-            for item in decision.conclusions:
-                validate_patient_description(state.base_anchors.sex, item.rationale, *item.limiting_points)
-                item_citations = _align_citations(item.cited_guidelines)
-                try:
-                    validate_active_specialties(
-                        item.supporting_specialties,
-                        active_set,
-                        field_label=f"诊断结论 {item.diagnosis!r} 的 supporting_specialties ",
-                    )
-                except ModelRetry as exc:
-                    errors.append(exc.message)
+    if decision.final_stage == 3:
+        latest_conflicts = {c.conflict_id: c for c in state.conflicts}
+        assert state.merged_evidence is not None
+        for c in state.merged_evidence.updated_conflicts:
+            latest_conflicts[c.conflict_id] = c
+        if any(c.is_core and not c.resolved for c in latest_conflicts.values()):
+            errors.append("尚有核心诊断分歧未解决，请依据现有证据重新判断决策深度")
+        if aligned_treatment is not None:
+            existing_tx_ids = {c.chunk_id for c in aligned_treatment.cited_guidelines}
+            appended_tx_citations = list(aligned_treatment.cited_guidelines)
+            for medication in aligned_treatment.medications:
                 try:
                     validate_fact_ids(
-                        item.supporting_fact_ids,
+                        medication.supporting_fact_ids,
                         board_fact_ids,
                         context_label="共享状态板",
                     )
                 except ModelRetry as exc:
                     errors.append(exc.message)
-                aligned_conclusions.append(item.model_copy(update={"cited_guidelines": item_citations}))
-
-            tracked = set(state.pending_facts.values())
-            aligned_workups = [
-                workup.model_copy(update={
-                    "item": workup_name(workup.item, is_pending=workup.item in tracked),
-                    "cited_guidelines": _align_citations(workup.cited_guidelines),
-                })
-                for workup in decision.recommended_workups
-            ]
-
-            aligned_treatment = decision.treatment_guidance
-            if aligned_treatment is not None:
-                tx_citations = _align_citations(aligned_treatment.cited_guidelines)
-                aligned_treatment = aligned_treatment.model_copy(
-                    update={"cited_guidelines": tx_citations}
-                )
-
-            if decision.final_stage == 3:
-                latest_conflicts = {c.conflict_id: c for c in state.conflicts}
-                assert state.merged_evidence is not None
-                for c in state.merged_evidence.updated_conflicts:
-                    latest_conflicts[c.conflict_id] = c
-                if any(c.is_core and not c.resolved for c in latest_conflicts.values()):
-                    errors.append("尚有核心诊断分歧未解决，请依据现有证据重新判断决策深度")
-                if aligned_treatment is not None:
-                    existing_tx_ids = {c.chunk_id for c in aligned_treatment.cited_guidelines}
-                    appended_tx_citations = list(aligned_treatment.cited_guidelines)
-                    for medication in aligned_treatment.medications:
-                        try:
-                            validate_fact_ids(
-                                medication.supporting_fact_ids,
-                                board_fact_ids,
-                                context_label="共享状态板",
-                            )
-                        except ModelRetry as exc:
-                            errors.append(exc.message)
-                        if medication.scope == "individualized":
-                            if state.merged_evidence.safety_holds:
-                                errors.append("尚有启动治疗前须核实的安全条件，请给出参考方案或说明暂缓原因。")
-                            if not any(
-                                fid in state.source_facts and not fid.startswith("B")
-                                for fid in medication.supporting_fact_ids
-                            ):
-                                errors.append("个体化用药还需要已核实的患者临床安全依据。")
-                        chunk = chunks.get(medication.chunk_id)
-                        if chunk is None:
-                            errors.append(
-                                f"用药方案 {medication.drug!r} 引用了未实际检索返回过的 chunk_id: {medication.chunk_id!r}"
-                            )
-                            continue
-                        if "治疗与干预" not in chunk.meta.clinical_stages:
-                            errors.append(
-                                f"具体用药 {medication.drug!r} 必须引用包含治疗与干预阶段的指南（当前 {medication.chunk_id!r}）"
-                            )
-                            continue
-                        if medication.chunk_id not in existing_tx_ids:
-                            existing_tx_ids.add(medication.chunk_id)
-                            appended_tx_citations.append(
-                                GuidelineCitation(
-                                    chunk_id=chunk.chunk_id,
-                                    document_name=chunk.document_name,
-                                    key_point=(
-                                        medication.dose_excerpt
-                                        or f"{medication.drug} {medication.dose} {medication.frequency}（{medication.route}）"
-                                    ),
-                                )
-                            )
-                    aligned_treatment = aligned_treatment.model_copy(
-                        update={"cited_guidelines": appended_tx_citations}
+                if medication.scope == "individualized":
+                    if holds:
+                        errors.append("尚有启动治疗前须核实的安全条件，请给出参考方案或说明暂缓原因。")
+                    if not state.clinical_fact_ids.intersection(medication.supporting_fact_ids):
+                        errors.append("个体化用药还需要已核实的患者临床安全依据。")
+                chunk = chunks.get(medication.chunk_id)
+                if chunk is None:
+                    errors.append(
+                        f"用药方案 {medication.drug!r} 引用了未实际检索返回过的 chunk_id: {medication.chunk_id!r}"
                     )
-
-            _raise_collected_retries(errors)
-            if aligned_treatment and state.merged_evidence.safety_holds:
-                conditions = "、".join(state.merged_evidence.safety_holds)
-                aligned_treatment = aligned_treatment.model_copy(update={
-                    "pre_treatment_safety": f"{aligned_treatment.pre_treatment_safety}\n启动治疗前需核实{conditions}。"
-                })
-            validated = decision.model_copy(
-                update={
-                    "stage_cited_guidelines": aligned_stage_citations,
-                    "conclusions": aligned_conclusions,
-                    "recommended_workups": aligned_workups,
-                    "treatment_guidance": aligned_treatment,
-                }
+                    continue
+                if "治疗与干预" not in chunk.meta.clinical_stages:
+                    errors.append(
+                        f"具体用药 {medication.drug!r} 必须引用包含治疗与干预阶段的指南（当前 {medication.chunk_id!r}）"
+                    )
+                    continue
+                if medication.chunk_id not in existing_tx_ids:
+                    existing_tx_ids.add(medication.chunk_id)
+                    appended_tx_citations.append(
+                        GuidelineCitation(
+                            chunk_id=chunk.chunk_id,
+                            document_name=chunk.document_name,
+                            key_point=(
+                                medication.dose_excerpt
+                                or f"{medication.drug} {medication.dose} {medication.frequency}（{medication.route}）"
+                            ),
+                        )
+                    )
+            aligned_treatment = aligned_treatment.model_copy(
+                update={"cited_guidelines": appended_tx_citations}
             )
 
-            if review_input is not None:
-                return ReviewedGatingRunResult(decision=validated, **review)
-            return BaselineGatingRunResult(decision=validated, **review)
-
-        gating_payload = {**_serialize_gating_payload(state), **extra}
-        user_prompt = json.dumps(gating_payload, ensure_ascii=False, separators=(",", ":"))
-        population_group = infer_population_group(age if age is not None else state.base_anchors.age)
-        applicable_prior = []
-        if population_group:
-            policy = RetrievalFilter(population_group=population_group, allow_treatment_stages=True)
-            for trace in prior_retrieval_traces:
-                eligible = [c for c in trace.chunks if select_documents([c.meta], policy)]
-                if eligible:
-                    applicable_prior.append(trace.model_copy(update={"chunks": eligible}))
-
-        cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-        with cm as active_retriever:
-            deps = SpecialistRagDeps(
-                retriever=active_retriever,
-                population_group=population_group,
-            )
-            run_result = run_agent_sync(
-                agent,
-                user_prompt,
-                deps=deps,
-                model_settings=params.model_settings(),
-                usage_limits=UsageLimits(request_limit=effective_max_steps),
-                on_progress=on_progress,
-                label=call_label,
-                validated_type=ReviewedGatingRunResult if review_input is not None else BaselineGatingRunResult,
-            )
-
-    return run_result.output.model_copy(
-        update={"retrieval_trace": list(deps.retrieval_trace)}
+    _raise_collected_retries(errors)
+    if aligned_treatment and holds:
+        conditions = "、".join(holds)
+        aligned_treatment = aligned_treatment.model_copy(update={
+            "pre_treatment_safety": f"{aligned_treatment.pre_treatment_safety}\n启动治疗前需核实{conditions}。"
+        })
+    validated = decision.model_copy(
+        update={
+            "stage_cited_guidelines": aligned_stage_citations,
+            "conclusions": aligned_conclusions,
+            "recommended_workups": aligned_workups,
+            "treatment_guidance": aligned_treatment,
+        }
     )
+    return validated

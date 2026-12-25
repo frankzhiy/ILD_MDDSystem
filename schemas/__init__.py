@@ -1,5 +1,7 @@
 """Shared Pydantic schemas for ILD-MDD view isolation, specialist outputs, and orchestration."""
 
+from schemas.admission import Stage3Assessment
+from schemas.comparison import PairComparison
 from schemas.case_views import (
     BaseAnchors,
     CaseInput,
@@ -40,6 +42,7 @@ from schemas.mdd_state import (
 from schemas.radiology_reading import (
     FindingStatus,
     HRCTPattern,
+    PatternCandidate,
     HRCTPatternSynthesis,
     HRCTReadingAssessment,
     HRCTReadingRecord,
@@ -57,10 +60,11 @@ from schemas.specialist_opinion import (
     ObjectiveFinding,
     SpecialistOpinion,
     Specialty,
-    SupportStrength,
 )
 
 __all__ = [
+    "Stage3Assessment",
+    "PairComparison",
     "AblationMode",
     "ArbitrationRoundRecord",
     "BaseAnchors",
@@ -81,6 +85,7 @@ __all__ = [
     "GlobalEvidenceGap",
     "GuidelineCitation",
     "HRCTPattern",
+    "PatternCandidate",
     "HRCTPatternSynthesis",
     "HRCTReadingAssessment",
     "HRCTReadingRecord",
@@ -109,7 +114,6 @@ __all__ = [
     "StructuredCaseRecord",
     "SubfieldYesNo",
     "SubpleuralSparingStatus",
-    "SupportStrength",
     "TargetedQuery",
     "TreatmentGuidance",
     "WorkupPriority",

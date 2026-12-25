@@ -7,7 +7,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from agents.radiology_agent.agent import run_radiology_review
-from agents.radiology_agent.reading_sheet import format_reading_markdown
+from agents.radiology_agent.reading_sheet import backfill_hrct_reading, format_reading_markdown
+from agents.specialist_runtime import managed_specialist_model
 from configs.ct_quant_config import load_ct_quant_config
 from configs.ct_reader_config import load_ct_reader_config
 from configs.llm_config import load_llm_config
@@ -119,9 +120,22 @@ def main() -> None:
         print(format_scan_metadata(run_result.series, run_result.ct_trace, run_result.ct_quant))
     print("=== Radiology SpecialistOpinion ===")
     print(run_result.opinion.model_dump_json(indent=2))
-    if run_result.reading_record is not None:
+    if run_result.ct_trace:
+        opinion = run_result.opinion
+        with managed_specialist_model("radiology", None, cfg) as (model, params):
+            record = backfill_hrct_reading(
+                case_id=case_id,
+                view=view,
+                series=run_result.series,
+                ct_trace=run_result.ct_trace,
+                quant_record=run_result.ct_quant,
+                opinion=opinion,
+                final_candidate=opinion.pattern_map.get("P1"),
+                model=model,
+                params=params,
+            )
         print("\n=== HRCT Structured Reading Record ===")
-        print(format_reading_markdown(run_result.reading_record))
+        print(format_reading_markdown(record))
     if run_result.ct_quant is not None:
         print("\n=== CT Quantitative Measurements (Q1) ===")
         print(format_quant_for_prompt(run_result.ct_quant))

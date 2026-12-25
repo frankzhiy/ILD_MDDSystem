@@ -4,7 +4,7 @@
 * 凭据（`RAGFLOW_API_KEY`）与可选地址覆盖（`RAGFLOW_BASE_URL`）只来自环境变量；
 * 检索参数（`base_url`、`dataset_id`、`page_size`、`top_k` 等）只来自 `configs/ragflow.yaml`。
 
-本模块不解析 `.env` 文件。本地开发需要时由 shell 载入，参考 `.env.example`。
+团队入口自动载入根目录的 `.env`。直接调用本模块时需先设置环境变量。
 """
 
 from __future__ import annotations

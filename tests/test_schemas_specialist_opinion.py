@@ -32,7 +32,6 @@ def _make_valid_opinion() -> SpecialistOpinion:
         differential_diagnoses=[
             DifferentialCandidate(
                 diagnosis="机会性或虫媒感染诱发的急性呼吸恶化",
-                support_strength="strong",
                 supporting_fact_ids=["P6", "S1", "S2", "S5"],
                 against_or_limiting_points=["血、尿培养及常规病毒筛查阴性"],
                 cross_specialty_dependencies=["需影像核查是否出现新发双肺磨玻璃或实变等 DAD 征象"],

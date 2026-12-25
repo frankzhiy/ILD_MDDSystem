@@ -66,7 +66,6 @@ def test_env_credentials_plus_yaml_params(
         "pathology",
         "chair",
         "independent",
-        "reporter",
     ):
         role_cfg = load_llm_config(role)
         assert role_cfg.model
@@ -90,11 +89,6 @@ def test_env_credentials_plus_yaml_params(
         assert sp_params.reasoning_effort == "low"
         assert sp_params.temperature == 0.6
         assert sp_params.max_steps == (14 if specialist_role == "radiology" else 10)
-    reporter_params = load_llm_params("reporter")
-    assert reporter_params.provider == "apiyi"
-    assert reporter_params.model == "gemini-4-neon"
-    assert reporter_params.timeout == 240.0
-    assert reporter_params.max_steps == 4
 
 
 def test_custom_yaml_and_explicit_overrides(tmp_path: Path) -> None:

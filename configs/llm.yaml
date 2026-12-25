@@ -28,8 +28,3 @@ chair:
 
 independent:
   profile: gpt-6.2-sol
-
-reporter:
-  profile: gemini-4-neon
-  timeout: 240.0
-  max_steps: 4

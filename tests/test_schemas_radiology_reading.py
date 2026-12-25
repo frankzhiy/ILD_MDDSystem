@@ -8,16 +8,16 @@ import pytest
 from pydantic import ValidationError
 
 from agents.radiology_agent.reading_sheet import (
-    PATTERN_PROTOTYPE_HINTS,
     build_scan_info,
     finalize_reading_record,
-    format_reading_for_prompt,
     format_reading_markdown,
 )
 from schemas.case_views import BaseAnchors, RadiologyView
 from schemas.ct_observation import VisualObservation
 from schemas.radiology_reading import (
-    HRCTPattern,
+    HRCTPatternSynthesis,
+    PatternCandidate,
+    validate_pattern_candidates,
     HRCTReadingAssessment,
     collect_reading_fact_ids,
 )
@@ -36,10 +36,6 @@ from tools.ct_quant import (
 def _assessment_payload(
     *,
     fact_ids: list[str] | None = None,
-    primary_pattern: HRCTPattern = "可能UIP型",
-    primary_mixed_components: list[HRCTPattern] | None = None,
-    secondary_pattern: HRCTPattern | None = None,
-    secondary_differentials: list[str] | None = None,
 ) -> dict[str, Any]:
     refs = ["CT1"] if fact_ids is None else fact_ids
     return {
@@ -179,16 +175,6 @@ def _assessment_payload(
                 "supporting_fact_ids": [],
             },
         },
-        "pattern_synthesis": {
-            "primary_pattern": primary_pattern,
-            "primary_mixed_components": primary_mixed_components or [],
-            "primary_differentials": ["特发性肺纤维化", "CTD-ILD"],
-            "secondary_pattern": secondary_pattern,
-            "secondary_mixed_components": [],
-            "secondary_differentials": secondary_differentials or [],
-            "summary_rationale": "双下肺胸膜下粗网格伴中度牵拉支扩。",
-            "supporting_fact_ids": refs,
-        },
     }
 
 
@@ -247,7 +233,7 @@ def _sample_quant() -> CTQuantRecord:
     )
 
 
-def test_assessment_validates_four_state_reasons_subfields_other_and_14_patterns() -> None:
+def test_assessment_validates_four_state_reasons_subfields_other() -> None:
     model = HRCTReadingAssessment.model_validate(_assessment_payload())
     assert "CT1" in collect_reading_fact_ids(model)
     assert model.infiltrative_active.ggo.margin == "not_specified"
@@ -297,35 +283,42 @@ def test_assessment_validates_four_state_reasons_subfields_other_and_14_patterns
     other_extra["distribution"]["axial_other"] = "不应填写"
     assert HRCTReadingAssessment.model_validate(other_extra).distribution.axial_other is None
 
-    # 混合型必须提供至少 2 个有效基础模式，非混合型多余 mixed_components 自动清空
-    bad_mixed = _assessment_payload(primary_pattern="混合型", primary_mixed_components=["UIP型"])
-    with pytest.raises(ValidationError, match="至少包含 2 个组成模式"):
-        HRCTReadingAssessment.model_validate(bad_mixed)
+    assert "pattern_synthesis" not in HRCTReadingAssessment.model_fields
+    with pytest.raises(ValidationError, match="pattern_synthesis"):
+        HRCTReadingAssessment.model_validate({**_assessment_payload(), "pattern_synthesis": {}})
 
-    bad_mixed_invalid = _assessment_payload(
-        primary_pattern="混合型",
-        primary_mixed_components=["UIP型", "无法归类"],
-    )
-    with pytest.raises(ValidationError, match="不得包含"):
-        HRCTReadingAssessment.model_validate(bad_mixed_invalid)
 
-    good_mixed = HRCTReadingAssessment.model_validate(
-        _assessment_payload(
-            primary_pattern="混合型",
-            primary_mixed_components=["NSIP型", "OP型"],
-            secondary_pattern="BIP型",
-            secondary_differentials=["纤维化性过敏性肺炎"],
-        )
-    )
-    assert good_mixed.pattern_synthesis.primary_mixed_components == ["NSIP型", "OP型"]
+def _candidate(**values):
+    data = dict(pattern="混合型", components=["NSIP型", "OP型"], supporting_fact_ids=["CT1"],
+                rationale="不同肺区存在独立表现。", reconsider_if="复核后不支持独立分布。")
+    return PatternCandidate.model_validate({**data, **values})
 
-    extra_sec_diff = _assessment_payload(
-        secondary_pattern=None,
-        secondary_differentials=["孤立鉴别"],
-    )
-    parsed_sec = HRCTReadingAssessment.model_validate(extra_sec_diff)
-    assert parsed_sec.pattern_synthesis.secondary_differentials == []
-    assert parsed_sec.pattern_synthesis.secondary_mixed_components == []
+
+@pytest.mark.parametrize("bad", [
+    dict(pattern="无法归类", components=[]), dict(pattern="UIP型"), dict(components=["UIP型"]),
+    dict(components=["NSIP型", "NSIP型"]), dict(components=["NSIP型", "无法归类"]),
+    dict(components=["混合型", "OP型"]), dict(supporting_fact_ids=["Q1"]),
+    dict(supporting_fact_ids=["CT1", "CT1"]), dict(rationale=" "), dict(reconsider_if=""),
+    dict(support_strength="strong"),
+])
+def test_pattern_candidate_is_an_explicit_complete_visual_interpretation(bad):
+    with pytest.raises(ValidationError):
+        _candidate(**bad)
+
+
+def test_ranked_patterns_are_distinct_and_traceable():
+    c = _candidate()
+    assert c.label == "混合型（NSIP型 + OP型）"
+    assert HRCTPatternSynthesis.from_candidate(None).primary_pattern is None
+    assert HRCTPatternSynthesis.from_candidate(c).primary_mixed_components == c.components
+    validate_pattern_candidates([c], {"CT1"})
+    validate_pattern_candidates([])
+    with pytest.raises(ValueError, match="重复"):
+        validate_pattern_candidates([c, _candidate(components=["OP型", "NSIP型"])])
+    with pytest.raises(ValueError, match="三个"):
+        validate_pattern_candidates([_candidate(pattern=a, components=[]) for a in ("UIP型", "OP型", "NSIP型", "BIP型")])
+    with pytest.raises(ValueError, match="CT3"):
+        validate_pattern_candidates([_candidate(opposing_fact_ids=["CT3"])], {"CT1"})
 
 
 @pytest.fixture
@@ -388,6 +381,7 @@ def test_build_scan_info_finalize_quant_and_render_sheet(dicom_series) -> None:
         view=view,
         series=series,
         quant_record=_sample_quant(),
+        final_candidate=_candidate(),
     )
     pa = record.other_findings.pulmonary_artery
     assert pa.mpa_enlarged == "unassessable"
@@ -407,15 +401,9 @@ def test_build_scan_info_finalize_quant_and_render_sheet(dicom_series) -> None:
     assert "[依据:" not in md
     # 主项为 present 且子项为 None 时自动勾选 [x] 未细化
     assert "[x] 未细化" in md
-    for pat, hint in PATTERN_PROTOTYPE_HINTS.items():
-        assert pat in md
-        assert hint in md
-
-    prompt_text = format_reading_for_prompt(record)
-    assert "UIP型：胸膜下" not in prompt_text
-    assert "主肺动脉直径增宽: 受限无法评估" in prompt_text
-    assert "（受限原因：现有观察无法直接确认空气潴留。）" in prompt_text
-    assert "[依据:" in prompt_text
+    assert "混合型（NSIP型 + OP型）" in md
+    assert "UIP型" not in md and "主要鉴别诊断" not in md and "次要考虑模式" not in md
+    assert "CT1" in collect_reading_fact_ids(record)
 
 
 @pytest.mark.parametrize(("label", "ref", "expected"), [
@@ -434,14 +422,14 @@ def test_phase_confirmation_requires_a_matching_observation(dicom_series, label,
     )
     record = finalize_reading_record(
         HRCTReadingAssessment.model_validate(data), case_id="case_03", view=view, series=series,
-        quant_record=None, ct_trace=[VisualObservation(obs_id="CT1", kind="overview",
+        quant_record=None, final_candidate=None, ct_trace=[VisualObservation(obs_id="CT1", kind="overview",
             prompt="overview", text="Air trapping.", series_ref=params.reference)],
     )
     assert record.small_airway.air_trapping.expiratory_confirmed == expected
     if label == "吸气、仰卧":
         md = format_reading_markdown(record)
         assert "**呼气相**：本次未提供" in md and "**俯卧位扫描**：本次未提供" in md
-        assert "呼气相: 本次未提供" in format_reading_for_prompt(record)
+        assert "主导模式**　未定" in md
     elif label == "呼气、俯卧":
         assert record.inspiratory_quality == "unassessable"
         assert record.inspiratory_quality_note == "本次未提供吸气相序列。"
