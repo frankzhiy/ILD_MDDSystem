@@ -139,6 +139,8 @@ def _resolve_case_file(raw_target: str) -> Path:
 
 
 _ABLATION_MODES: tuple[AblationMode, ...] = ("A", "A+B", "A+C", "A+B+C")
+# 在看到实际答复前锁定 C 的条件预期。A 和 A+B 从不含任何预期的讨论分支启动。
+_PAIRED_ORDER: tuple[AblationMode, ...] = ("A+C", "A+B+C", "A", "A+B")
 
 
 Experiment = AblationMode | Literal["paired"]
@@ -230,10 +232,12 @@ def _load_input(
 def _checkpoint_root(
     output_dir: Path | None, input_file: Path, image: Path | None, case_id: str,
     mode: Experiment, max_rounds: int, max_ct_probes: int | None,
+    *, process_review: bool = False,
 ) -> Path:
     """病例及实验条件隔离。目录名和断点均不保存患者文件名或影像路径。"""
     digest = sha256(input_file.read_bytes())
     digest.update(json.dumps([case_id, mode, max_rounds, max_ct_probes]).encode())
+    digest.update(b"deliberation-10" if process_review else b"deliberation-11")
     if image:
         files = (
             [image]
@@ -310,6 +314,7 @@ def main(argv: list[str] | None = None) -> None:
         help="Ablation mode: A, A+B, A+C, or A+B+C (default: A).",
     )
     parser.add_argument("--max-rounds", type=int, default=2, help="Max arbitration rounds (default: 2).")
+    parser.add_argument("--process-review", action="store_true", help="试验专科分歧与复议变化核查，四组沿用同一协议。")
     parser.add_argument(
         "--max-ct-probes",
         type=int,
@@ -372,6 +377,7 @@ def main(argv: list[str] | None = None) -> None:
         mode,
         max_rounds,
         max_ct_probes,
+        process_review=args.process_review,
     )
     pending = _latest_pending(root)
     if args.resume and not pending:
@@ -406,7 +412,8 @@ def main(argv: list[str] | None = None) -> None:
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 (directory / "paired").touch()
                 print(f"配对编号 {paired.pair_id}")
-            for arm in _ABLATION_MODES if paired else (mode,):
+            order = _ABLATION_MODES if args.process_review else _PAIRED_ORDER
+            for arm in order if paired else (mode,):
                 if paired:
                     print(f"\n正在运行配对组 {arm}")
                 run_uuid = None if paired else UUID(directory.name)
@@ -417,6 +424,8 @@ def main(argv: list[str] | None = None) -> None:
                         raise ValueError("同一运行编号存在多份结果，请核对输出目录。")
                     if saved:
                         trace = read_published_trace(saved[0], case_id, arm)
+                        if trace.protocol != ("deliberation-10" if args.process_review else "deliberation-11"):
+                            raise ValueError("已发布结果的核查协议与当前任务不匹配")
                         if trace.pair_id != (paired.pair_id if paired else None) or trace.run_id != expected:
                             raise ValueError("已发布结果与当前任务编号不匹配")
                         _append_local_case_index(
@@ -437,6 +446,7 @@ def main(argv: list[str] | None = None) -> None:
                         case_views=case_views,
                         ablation_mode=arm,
                         paired=paired,
+                        process_review=args.process_review,
                         run_uuid=run_uuid,
                         max_rounds=max_rounds,
                         max_ct_probes=max_ct_probes,

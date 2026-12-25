@@ -48,8 +48,13 @@ from mdd_orchestrator.chair import (
 )
 from mdd_orchestrator.decision_review import audit_review, run_check
 from schemas.decision_review import AttributionCheck, DecisionReview, ReviewInput, UpdateCheck
+from mdd_orchestrator.belief import anticipate, propagate
+from mdd_orchestrator.consensus import form_consensus
+from schemas.belief import ForecastRound
 from mdd_orchestrator.mechanism_b import build_evidence_map, extract_scopes
 from mdd_orchestrator.mechanism_c import check_premises, plan_revision, review_without_ranking, revision_queries
+from mdd_orchestrator.process_review import change_sources, current_sources, review_sources
+from schemas.process_review import ProcessReview
 from mdd_orchestrator.reporter import generate_narrative_report, save_mdd_outputs
 from schemas.case_views import CaseInput, CaseViews
 from schemas.mdd_decision import LLMCallMetrics, MDDDecision, MDDRunMetrics, MDDTrace
@@ -76,6 +81,7 @@ REVIEW_PRIVATE_CALLS = frozenset({"chair:ratify", "reporter"})
 
 PRIVATE_CALLS = frozenset({
     "chair:ratify",
+    "independent:process:B", "chair:evidence_first",
     "chair:evidence_merge", "chair:evidence_gating", "reporter",
     *(f"independent:scope:{role}" for role in ("pulmonology", "rheumatology", "radiology", "pathology")),
 })
@@ -126,6 +132,7 @@ class PairedRun(ExitStack):
         self._independent: dict[str, Any] | None = None
         self.ct_session: CTReadSession | CTStudySession | None = None
         self.checks: dict[str, tuple[AttributionCheck | UpdateCheck, LLMCallMetrics]] = {}
+        self.before_queries: list[tuple[SharedMDDState, list[TargetedQuery]]] = []
         self.branches: dict[str, tuple[_GraphState, list[LLMCallMetrics]]] = {}
 
     def check_inputs(self, *inputs: Any, independent: dict[str, Any] | None = None) -> None:
@@ -150,6 +157,7 @@ class PairedRun(ExitStack):
         origin = state["shared_state"].ablation_mode
         self.branches[key] = deepcopy(state), [
             c.model_copy(update={"shared_from": c.shared_from or origin, "restored": False}) for c in calls
+            if key != "discussion" or not c.label.startswith("independent:anticipate:")
         ]
 
 
@@ -368,6 +376,8 @@ def run_mdd_workflow(
     case_views: CaseViews | None = None,
     ablation_mode: AblationMode = "A",
     review_draft: bool = False,
+    process_review: bool = False,
+    legacy: bool = False,
     paired: PairedRun | None = None,
     run_uuid: UUID | None = None,
     max_rounds: int = 2,
@@ -386,7 +396,11 @@ def run_mdd_workflow(
     """执行确定性 ILD-MDD 状态机，返回完整 Trace 及可选落盘目录。"""
     if ablation_mode not in ("A", "A+B", "A+C", "A+B+C"):
         raise ValueError(f"不支持的消融模式: {ablation_mode!r}")
-    # 同稿复审在四组常规初稿完成后才分叉，不走第七版专属分支。
+    if sum((review_draft, process_review, legacy)) > 1:
+        raise ValueError("各版会诊协议须分别运行")
+    staged = not (legacy or process_review or review_draft)
+    forecasts: list[ForecastRound] = []
+    # 同稿复审在四组常规初稿完成后才分叉。
     use_b = not review_draft and "B" in ablation_mode
     use_c = not review_draft and "C" in ablation_mode
     if (case_input is None) == (case_views is None):
@@ -407,7 +421,7 @@ def run_mdd_workflow(
     if paired:
         paired.check_inputs(
             case_input, case_views, max_rounds, max_ct_probes, ct_config, ct_quant_config, review_draft,
-            ct_quant_record, id(ct_session), {r: llm_metadata[r] for r in _ALL_ROLES},
+            process_review, legacy, ct_quant_record, id(ct_session), {r: llm_metadata[r] for r in _ALL_ROLES},
             independent=llm_metadata.get("independent"),
         )
 
@@ -758,6 +772,13 @@ def run_mdd_workflow(
                     on_progress=on_progress,
                 )
 
+        def _anticipate(before: SharedMDDState, batch: list[TargetedQuery]) -> None:
+            _notify(on_progress, "[anticipate] 固定本轮核查前的判断、依赖与条件预期……")
+            forecasts.append(anticipate(
+                before, batch, model=models_map.get("independent"),
+                config=configs_map.get("independent"), on_progress=on_progress,
+            ))
+
         def _node_chair_arbitration(state: _GraphState, *, revision: bool = False) -> dict[str, Any]:
             t0 = time.perf_counter()
             views = state["case_views"]
@@ -786,11 +807,21 @@ def run_mdd_workflow(
             audit = None
             if revision:
                 _notify(on_progress, "[revision] 复核哪些判断受到新信息或未决问题的影响……")
+                if staged:
+                    # CLI 的配对从 C 组启动。API 先运行 A 时只能在封存的派发前视图上回放。
+                    masked = bool(state.get("replayed_from") or (paired and paired.before_queries and not forecasts))
+                    if masked and paired:
+                        for before, batch in paired.before_queries:
+                            _anticipate(before, batch)
+                    shared = shared.model_copy(update={
+                        "belief": propagate(shared, forecasts),
+                        "forecast_timing": "masked_replay" if masked else "prospective",
+                    })
                 audit = plan_revision(
                     shared, model=models_map.get("independent"),
                     config=configs_map.get("independent"), on_progress=on_progress,
                 )
-                dispatched = revision_queries(shared, audit, views=views)
+                dispatched = revision_queries(shared, audit, views=views, process_review=process_review)
             else:
                 _notify(
                     on_progress,
@@ -819,6 +850,11 @@ def run_mdd_workflow(
                     else []
                 )
                 dispatched = _fill_radiology_context(dispatched, views)
+                if staged and dispatched:
+                    if use_c:
+                        _anticipate(shared, dispatched)
+                    elif paired:
+                        paired.before_queries.append(deepcopy((shared, dispatched)))
             all_responses, pass2_probes, rad_rechecked = _dispatch_recheck_batch(
                 dispatched,
                 views=views,
@@ -892,6 +928,12 @@ def run_mdd_workflow(
                     updated_shared, _board_records(updated_shared, collect_board_fact_ids(updated_shared)),
                     model=models_map.get("independent"), config=configs_map.get("independent"), on_progress=on_progress,
                 )
+            if process_review and revision:
+                compared = review_sources(
+                    change_sources(updated_shared, shared.latest_opinions), "C",
+                    model=models_map.get("independent"), config=configs_map.get("independent"), on_progress=on_progress,
+                )
+                updated_shared = updated_shared.model_copy(update={"process_review": compared})
             elapsed = dict(state.get("elapsed_seconds_by_node", {}))
             node = "revision" if revision else "chair_arbitration"
             elapsed[node] = round(
@@ -967,6 +1009,25 @@ def run_mdd_workflow(
             reading = state.get("radiology_reading_latest")
             if use_b:
                 shared = shared.model_copy(update={"evidence_map": build_evidence_map(shared)})
+                if staged:
+                    _notify(on_progress, "[evidence_first] 按来源合并观察，隐藏专科立场后独立综合……")
+                    consensus = form_consensus(
+                        shared, raw_ct_observations=state.get("raw_ct_observations", []),
+                        model=models_map.get("chair"), config=configs_map.get("chair"), on_progress=on_progress,
+                    )
+                    shared = shared.model_copy(update={"consensus": consensus})
+            if process_review:
+                process = shared.process_review or ProcessReview()
+                if use_b:
+                    contrast = review_sources(
+                        current_sources(shared), "B", model=models_map.get("independent"),
+                        config=configs_map.get("independent"), on_progress=on_progress,
+                    )
+                    process = ProcessReview(
+                        dissent=contrast.dissent, reconsideration=process.reconsideration,
+                        passages={**process.passages, **contrast.passages},
+                    )
+                shared = shared.model_copy(update={"process_review": process})
             _notify(on_progress, "[evidence_merge] 正在合并专科意见与全局证据……")
             result = run_evidence_merge(
                 shared, pattern=reading.pattern_synthesis if reading else None,
@@ -974,7 +1035,10 @@ def run_mdd_workflow(
             )
             updated = shared.model_copy(update={
                 "merged_evidence": result.merged, "conflicts": list(result.merged.updated_conflicts),
-                "merge_attributions": result.attributions,
+                "merge_attributions": result.attributions, "merge_comparison": result.comparison,
+                "process_review": shared.process_review.model_copy(update={
+                    "merge": result.process_responses,
+                }) if process_review else None,
                 "revision": shared.revision.model_copy(update={
                     "merge": result.updates, "merge_resolutions": result.resolutions,
                 }) if shared.revision else None,
@@ -1017,7 +1081,11 @@ def run_mdd_workflow(
             retrieval_traces.setdefault("chair", []).extend(gating_res.retrieval_trace)
             updated_shared = shared.model_copy(
                 update={
+                    "decision_comparison": gating_res.comparison,
                     "gating_decision": gating_res.decision, "final_attributions": gating_res.attributions,
+                    "process_review": shared.process_review.model_copy(update={
+                        "decision": gating_res.process_responses,
+                    }) if process_review else None,
                     "revision": shared.revision.model_copy(update={
                         "impact_audit": gating_res.impact_audit,
                         "decision": gating_res.updates, "decision_resolutions": gating_res.resolutions,
@@ -1166,7 +1234,12 @@ def run_mdd_workflow(
                 arbitration_rounds=shared.arbitration_rounds,
                 conflicts=shared.conflicts,
                 merged_evidence=shared.merged_evidence,
-                protocol="deliberation-8" if review_draft else "deliberation-7",
+                protocol=("deliberation-11" if staged else "deliberation-10" if process_review else
+                          "deliberation-8" if review_draft else "deliberation-7"),
+                consensus=shared.consensus, merge_comparison=shared.merge_comparison,
+                decision_comparison=shared.decision_comparison,
+                belief=shared.belief, forecast_timing=shared.forecast_timing,
+                process_review=shared.process_review,
                 decision_review=state.get("decision_review"),
                 replayed_from=state.get("replayed_from"),
                 discussion_opinions=state["discussion_opinions"],

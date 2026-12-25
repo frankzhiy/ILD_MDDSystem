@@ -229,6 +229,11 @@ def test_cli_accepts_all_four_ablation_modes(
     monkeypatch.setattr(cli, "run_mdd_workflow", fake_run)
     cli.main([str(case_path), "--mode", mode, "--no-dicom"])
     assert captured["ablation_mode"] == mode
+    assert captured["process_review"] is False
+    cli.main([str(case_path), "--mode", mode, "--no-dicom", "--process-review"])
+    assert captured["process_review"] is True
+    args = tmp_path, case_path, None, "03", mode, 2, None
+    assert cli._checkpoint_root(*args) != cli._checkpoint_root(*args, process_review=True)
 
 
 @pytest.mark.parametrize("bad_args", [["--mode", "INVALID"], ["--no-ct-cache"]])
@@ -430,7 +435,7 @@ def test_paired_resume_preserves_branches_and_reports(
     with pytest.raises(SystemExit):
         cli.main(["03", "--paired", "--mode", "A", *output])
     completed = {f: f.stat().st_mtime_ns for f in root.glob("*/*/*_trace.json")}
-    assert len(completed) == cli._ABLATION_MODES.index(failed_arm)
+    assert len(completed) == cli._PAIRED_ORDER.index(failed_arm)
 
     monkeypatch.setattr(workflow, "generate_narrative_report", original)
     if failed_arm == "A+B":
@@ -470,11 +475,12 @@ def test_paired_resume_preserves_branches_and_reports(
     owners = [c.label for t in traces for c in t.metrics.llm_calls if not c.shared_from]
     assert owners.count("chair:arbitration:R1") == 1
     assert owners.count("independent:revision") == int(bool(by_arm["A+C"].revision.events))
+    assert owners.count("chair:evidence_first") == 2
     assert owners.count("chair:evidence_merge") == 4
     assert owners.count("reporter") == owners.count("chair:evidence_gating") == 4
     with (tmp_path / "case_run_index.csv").open(encoding="utf-8-sig") as fp:
         assert [r["ablation_mode"] for r in csv.DictReader(fp)] == list(
-            cli._ABLATION_MODES
+            cli._PAIRED_ORDER
         )
 
     if failed_arm == "A+B+C":
@@ -497,6 +503,7 @@ def test_single_resume_after_publication_only_repairs_index(tmp_path, monkeypatc
 
     def publish(**kwargs):
         trace = _fake_trace(kwargs["case_input"].case_id)
+        trace.protocol = "deliberation-11"
         trace.run_id = kwargs["run_uuid"].hex[:12]
         trace.ablation_mode = trace.metrics.ablation_mode = trace.decision.ablation_mode = "A"
         return trace, save_mdd_outputs(trace, kwargs["output_dir"])

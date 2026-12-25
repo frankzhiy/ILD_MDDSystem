@@ -74,21 +74,22 @@ def test_paired_batch_retains_finished_arms_and_resumes_same_images(cohort, monk
         calls.append((case, arm, pair.pair_id, kw["ct_config"].cache_dir))
         if len(calls) == 3:
             raise RuntimeError("配对中断")
-        trace = _fake_trace(case)
-        trace.run_id = pair.run_id(arm)
-        trace.decision.pair_id = trace.pair_id = pair.pair_id
-        trace.decision.ablation_mode = trace.ablation_mode = arm
-        trace.metrics.ablation_mode = arm
-        directory = save_mdd_outputs(trace, kw["output_dir"])
-        return trace, directory
+        from mdd_orchestrator.workflow import run_mdd_workflow
+        from tests.test_mdd_orchestrator_workflow import _make_views, _role_configs, _ablation_models, _StubRetriever
+
+        return run_mdd_workflow(
+            case_views=_make_views(has_hrct=False).model_copy(update={"case_id": case}),
+            paired=pair, ablation_mode=arm, role_models=_ablation_models(), role_configs=_role_configs(),
+            retriever=_StubRetriever(), output_dir=kw["output_dir"], save_outputs=True,
+        )
 
     monkeypatch.setattr(cli, "run_mdd_workflow", run)
     with pytest.raises(RuntimeError, match="配对中断"):
         batch.main([*cohort, "--paired"])
     batch.main([*cohort, "--paired"])
     batch.main([*cohort, "--paired"])
-    assert [arm for case, arm, *_ in calls if case == "P01"] == ["A", "A+B", "A+C", "A+C", "A+B+C"]
-    assert [arm for case, arm, *_ in calls if case == "P02"] == list(cli._ABLATION_MODES)
+    assert [arm for case, arm, *_ in calls if case == "P01"] == ["A+C", "A+B+C", "A", "A", "A+B"]
+    assert [arm for case, arm, *_ in calls if case == "P02"] == list(cli._PAIRED_ORDER)
     assert len({c[2:] for c in calls[:5]}) == 1
     assert len({c[2:] for c in calls}) == 2
 

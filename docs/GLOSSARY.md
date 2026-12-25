@@ -40,7 +40,10 @@
 | `QueryIntent` | 定向核查请求意图枚举：`consult`（常规信息咨询）/ `verify_conflict`（跨科冲突复核） |
 | 状态机节点 | `intake` / `specialist_review` / `chair_arbitration` / `after_discussion` / 可选 `revision` / `evidence_merge` / `evidence_gating` / `emit_decision` |
 | 同稿复审 | 第八版在常规初稿后增设一次 `ratify`。四组均独立终判，按组附加归属或条件核查。见[协议对照](SYSTEM_DESIGN.md#第八版同稿复审)。 |
-| `decision_review` | 第八版的初稿、两类可选核查、引用原文和主持人回应。下列 `integration` 与 `revision` 是第七版路径的记录。 |
+| `decision_review` | 第八版的初稿、两类可选核查、引用原文和主持人回应。下列 `integration` 与 `revision` 由第七版沿用到第十一版。 |
+| `consensus` | 第十一版 B 的匿名观察、来源映射、首次判断或跳过理由。合并与终判比较记录分别为 `merge_comparison`、`decision_comparison`。 |
+| `belief` | 第十一版 C 的核查前候选、条件预期、依赖传播与行动分组。`forecast_timing` 区分真实派发前与事后遮蔽回放。 |
+| `shift` 与 `deviations` | 主持人报告的单项强度、相对排序和行动变化，以及由程序比较得出的偏离预期维度。 |
 | round（轮） | 一次团队质询—复核循环 |
 | 证据归属 | `integration` 按结论记录所用的署名来源、限制和推断。提供观察的专科未必支持团队推导的病因。`proposition` 是主持人核对的命题，`positions` 是专科明确首选或改变权重的可定位原话。 |
 | 同一命题 | 主持人认为原专科提出了具体层次相同的解释。用 `same_claim` 定位原候选。仅引用某科提供的事实，不表示该科同意相同诊断或排序。 |

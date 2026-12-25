@@ -10,7 +10,9 @@ from agents.specialist_runtime import collect_opinion_fact_ids, managed_speciali
 from llm.client import run_agent_sync
 from mdd_orchestrator.discussion import replies
 from schemas.case_views import CaseViews
+from schemas.belief import BeliefAudit
 from schemas.deliberation import (
+    Dependency, RecordedDisposition, TrackedDisposition,
     Disposition, Event, FreshReview, PremiseCheck, PremiseChecks, PremiseResolution, RevisionAudit, RevisionPlan,
 )
 from schemas.mdd_state import QueryResponse, SharedMDDState, TargetedQuery
@@ -95,8 +97,64 @@ def validate_plan(plan: RevisionPlan, events: dict[str, Event], claims: dict[str
         raise ModelRetry(f"unchanged 应为其余事件 {sorted(set(events) - affected)}，每项一次。")
 
 
+def _routes(belief: BeliefAudit, events: dict[str, Event]) -> list[Dependency]:
+    """按派发前已绑定的主张传播。已回传、仅行动改变的路径交给主持人，不重复派发。"""
+    result = []
+    effects = {"reinforce": "strengthen", "weaken": "weaken", "withdraw": "challenge", "limit": "restrict"}
+    for row in belief.updates:
+        if not row.route:
+            continue
+        event = events[row.event]
+        exp = row.expected
+        clinical = row.effect != "unchanged" or exp.strength != "stable" or exp.relation != "stable"
+        reassess = clinical and row.role in event.eligible
+        action = "reassess" if reassess else ("await" if exp.action == "wait" and not clinical else "integrate")
+        result.append(Dependency(
+            event=row.event, claim=row.claim, action=action,
+            effect=effects.get(row.effect, "unresolved"),
+            reason=f"待核对的前提为{row.premise}。答复状态为 {event.status}，按答复原文核实范围。",
+            consequence=f"条件预期（非事实）为{exp.reason}。"
+                        + ("请原科复核。" if reassess else "结合现有材料裁决，不重复追问。"),
+        ))
+    return result
+
+
+def record_shifts(belief: BeliefAudit, updates: list[TrackedDisposition]) -> list[RecordedDisposition]:
+    expected = {(u.event, u.claim): u.expected for u in belief.updates if u.route}
+    result = []
+    for u in updates:
+        exp = expected.get((u.event, u.claim))
+        deviations = [
+            axis for axis in ("strength", "relation", "action")
+            if exp and getattr(exp, axis) not in ("reassess", getattr(u.shift, axis))
+        ]
+        result.append(RecordedDisposition(**u.model_dump(exclude={"deviations"}), deviations=deviations))
+    return result
+
+
+def verify_propagation(audit: RevisionAudit | None, belief: BeliefAudit) -> None:
+    if not audit:
+        raise ValueError("缺少判断更新记录")
+    bound = {u.event for u in belief.updates}
+    if not bound.issubset(audit.events):
+        raise ValueError("缺少已绑定的回执")
+    if [d for d in audit.plan.dependencies if d.event in bound] != _routes(belief, audit.events):
+        raise ValueError("预先绑定的判断与实际复议范围不符")
+    try:
+        validate_plan(audit.plan, audit.events, audit.claims)
+        for updates in (audit.merge, audit.decision):
+            verify_updates(audit, updates)
+            if any(not isinstance(u, RecordedDisposition) for u in updates) or record_shifts(belief, updates) != updates:
+                raise ValueError("缺少诊断、强度或行动更新，或偏离预期记录不符")
+    except ModelRetry as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def plan_revision(state: SharedMDDState, *, model=None, config=None, on_progress=None) -> RevisionAudit:
-    events, claims = discussion_inputs(state)
+    all_events, claims = discussion_inputs(state)
+    # 与预测相连的回执由程序精确路由。未预见的事件、缺口与未决分歧仍独立审阅。
+    bound = {u.event for u in state.belief.updates} if state.belief else set()
+    events = {k: e for k, e in all_events.items() if k not in bound}
     if not events or not claims:
         plan = RevisionPlan(
             dependencies=[], unchanged=list(events), stop_reason="没有可配对的变化事件与既有判断。"
@@ -132,8 +190,16 @@ def plan_revision(state: SharedMDDState, *, model=None, config=None, on_progress
                 label="independent:revision",
                 on_progress=on_progress,
             ).output
-    validate_plan(plan, events, claims)
-    return RevisionAudit(events=events, claims=claims, plan=plan)
+    if bound:
+        routes = _routes(state.belief, all_events)
+        affected = {d.event for d in routes}
+        plan = RevisionPlan(
+            dependencies=routes + plan.dependencies,
+            unchanged=sorted(bound - affected) + plan.unchanged,
+            stop_reason=state.belief.stop_reason + (f"其余事件的处理依据为{plan.stop_reason}" if events else ""),
+        )
+    validate_plan(plan, all_events, claims)
+    return RevisionAudit(events=all_events, claims=claims, plan=plan)
 
 
 def _cited_records(views: CaseViews, role: str, claims: dict[str, str]) -> dict[str, str]:
@@ -155,6 +221,7 @@ def _cited_records(views: CaseViews, role: str, claims: dict[str, str]) -> dict[
 
 def revision_queries(
     state: SharedMDDState, audit: RevisionAudit, *, views: CaseViews | None = None,
+    process_review: bool = False,
 ) -> list[TargetedQuery]:
     """每项来源每科只送一次。只转交实际材料及该科自己的判断，隔离评审建议。"""
     validate_plan(audit.plan, audit.events, audit.claims)
@@ -190,6 +257,12 @@ def revision_queries(
                 "检查受限或未记录只说明证据边界。套用判据时分别写明患者原始表述与所需条件，"
                 "保留事件、时间、数值、单位及近似程度，不能由判据反推病程或测量值。"
                 "说明维持或修订判断的理由、哪些行动受影响，并同步本科意见。"
+            )
+        if process_review:
+            question += (
+                "若涉及相对取舍，请对照本科复议前的实际判断。分别说清单项把握、与主要对手的次序、行动条件。"
+                "哪条原依据被补足、撤销或纠正了？共同表现对双方新增的支持是否相同？"
+                "若原来就有误请纠正。若原先未排先后请如实说明。不要从行动必须等待推断诊断也须等待。"
             )
         result.append(
             TargetedQuery(

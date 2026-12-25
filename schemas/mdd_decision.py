@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from schemas.decision_review import DecisionReview
-from schemas.deliberation import IntegrationAudit, RevisionAudit
+from schemas.process_review import ProcessReview, change_sources, current_sources
+from schemas.belief import BeliefAudit
+from schemas.consensus import ConsensusAudit
+from schemas.deliberation import Comparison, IntegrationAudit, RevisionAudit
 from schemas.case_views import CaseId, CaseViews
 from schemas.mdd_state import (
     AblationMode,
@@ -85,8 +88,10 @@ class MDDDecision(GatingDecision):
     working_pattern: HRCTPattern | None = None
     pattern_components: list[HRCTPattern] = Field(default_factory=list)
     metrics: MDDRunMetrics | None = None
-    unresolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
-    resolved_conflicts: list[ConflictRecord] = Field(default_factory=list)
+    unresolved_conflicts: list[ConflictRecord] = Field(
+        default_factory=list, description="证据合并时保留的分歧。当前影响记录当时的判断，终判的取舍见理由与结论。",
+    )
+    resolved_conflicts: list[ConflictRecord] = Field(default_factory=list, description="证据合并时已消解的分歧。")
     resolved_false_gaps: list[ResolvedFalseGap] = Field(default_factory=list)
     pending_gaps: list[GlobalEvidenceGap] = Field(default_factory=list)
     true_gaps: list[GlobalEvidenceGap] = Field(default_factory=list)
@@ -132,6 +137,14 @@ class MDDTrace(BaseModel):
     integration: IntegrationAudit | None = None
     revision: RevisionAudit | None = None
     decision_review: DecisionReview | None = None
+    consensus: ConsensusAudit | None = Field(default=None, exclude_if=lambda value: value is None)
+    merge_comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    decision_comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    belief: BeliefAudit | None = Field(default=None, exclude_if=lambda value: value is None)
+    forecast_timing: Literal["prospective", "masked_replay"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    process_review: ProcessReview | None = Field(default=None, exclude_if=lambda value: value is None)
     raw_ct_observations: list[VisualObservation] = Field(default_factory=list)
     retrieval_traces_by_role: dict[str, list[RetrievalResult]] = Field(default_factory=dict)
     decision: MDDDecision
@@ -144,6 +157,31 @@ class MDDTrace(BaseModel):
 
     @model_validator(mode="after")
     def _attach_metrics(self) -> MDDTrace:
+        process = self.process_review
+        if (self.protocol == "deliberation-10") != (process is not None):
+            raise ValueError("过程核查与协议版本不一致")
+        if process:
+            if ("B" in self.ablation_mode) != bool(process.dissent) or (
+                ("C" in self.ablation_mode) != bool(process.reconsideration)
+            ):
+                raise ValueError("过程核查与实际分组不符")
+            process.check_responses(process.merge)
+            process.check_responses(process.decision)
+            sources = current_sources(self) if process.dissent else {}
+            recipients = {r.target_specialty for rnd in self.arbitration_rounds
+                          if rnd.round_source == "revision" for r in rnd.responses}
+            if recipients and not process.reconsideration:
+                raise ValueError("未启用复议时不可混入复议回执")
+            if process.reconsideration:
+                if sorted(x.role for x in process.reconsideration.changes) != sorted(recipients):
+                    raise ValueError("复议比较与实际接收科不一致")
+                sources.update(change_sources(self, self.discussion_opinions or {}))
+            if any(sources.get(key) != passage for key, passage in process.passages.items()):
+                raise ValueError("核查引文与实际发言或复议材料不符")
+        if self.protocol == "deliberation-11":
+            self._check_interventions()
+        elif any((self.consensus, self.merge_comparison, self.decision_comparison, self.belief, self.forecast_timing)):
+            raise ValueError("不能将第十一版干预写入其他版本")
         if self.protocol:
             review = self.decision_review
             if self.protocol == "deliberation-8":
@@ -163,3 +201,27 @@ class MDDTrace(BaseModel):
                 raise ValueError("决策、指标和记录的分组不一致")
         self.decision = self.decision.model_copy(update={"metrics": self.metrics, "pair_id": self.pair_id})
         return self
+
+    def _check_interventions(self) -> None:
+        from mdd_orchestrator.belief import verify_belief
+        from mdd_orchestrator.consensus import verify_consensus
+        from mdd_orchestrator.mechanism_c import verify_propagation
+
+        b, c = "B" in self.ablation_mode, "C" in self.ablation_mode
+        if b != bool(self.consensus) or c != bool(self.belief) or c != bool(self.forecast_timing):
+            raise ValueError("分组与证据综合或判断更新状态不一致")
+        if self.consensus:
+            verify_consensus(self, self.consensus)
+        compared = bool(self.consensus and self.consensus.preliminary)
+        if any(bool(item) != compared for item in (self.merge_comparison, self.decision_comparison)):
+            raise ValueError("首次综合与后续取舍不配对")
+        if self.belief:
+            verify_belief(self, self.belief)
+            verify_propagation(self.revision, self.belief)
+        elif any(r.round_source == "revision" for r in self.arbitration_rounds):
+            raise ValueError("非 C 组不可混入复议")
+        for call in self.metrics.llm_calls:
+            if (not c and call.label.startswith("independent:anticipate:")) or (
+                not b and call.label == "chair:evidence_first"
+            ):
+                raise ValueError("未启用的机制出现在调用记录中")

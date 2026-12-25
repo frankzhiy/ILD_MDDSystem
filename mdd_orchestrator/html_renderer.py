@@ -10,7 +10,10 @@ import re
 
 from agents.radiology_agent.reading_sheet import format_reading_markdown
 from mdd_orchestrator.treatment import treatment_lines
+from schemas.belief import Expected
+from schemas.deliberation import ActualShift, RecordedDisposition
 from schemas.mdd_decision import MDDTrace
+from schemas.process_review import Disagreement, ProcessReview, references
 from schemas.mdd_state import (
     ConflictRecord,
     DiagnosticConclusion,
@@ -83,10 +86,172 @@ def _esc(text: object) -> str:
     return html.escape(str(text), quote=True)
 
 
+def _ids(items: Sequence[str]) -> str:
+    return _esc("、".join(items) or "无")
+
+
+def _render_consensus(trace: MDDTrace) -> str:
+    audit = trace.consensus
+    if not audit:
+        return ""
+    rows = ["<h3>B · 先看观察，再合并署名意见</h3>"]
+    first = audit.preliminary
+    if first:
+        position = {"preferred": "暂列首选", "unranked": "尚未排序", "insufficient": "病因依据不足"}
+        outcome = {"retain": "维持", "revise": "修订", "open": "保留疑问"}
+        rows.append(
+            '<div class="grid-3"><div class="opinion-box">'
+            f"<h4>独立判断 · {position[first.position]}</h4>"
+            + (f"<p>{_esc(first.leading)}</p>" if first.leading else "")
+            + (f"<p>竞争解释　{_esc(first.alternative)}</p>" if first.alternative else "")
+            + f"<p>{_esc(first.reason)}</p>"
+            f'<p class="muted">依据　{_ids(first.basis)}<br>反证与限制　{_ids(first.counterevidence)}</p></div>'
+        )
+        merged = trace.merged_evidence.working_diagnosis
+        primary = [c.diagnosis for c in trace.decision.conclusions if c.priority == "primary"]
+        for title, comparison, names in (
+            ("合并", trace.merge_comparison, [merged.diagnosis] if merged else []),
+            ("终判", trace.decision_comparison, primary),
+        ):
+            if comparison:
+                rows.append(
+                    f'<div class="opinion-box"><h4>{title} · {outcome[comparison.outcome]}</h4>'
+                    f"<p>{_ids(names) if names else '未列主要诊断'}</p><p>{_esc(comparison.reason)}</p></div>"
+                )
+        rows.append("</div>")
+    else:
+        rows.append(f"<p>跳过独立判断　{_esc(audit.skipped)}</p>")
+    projection = audit.projection
+    rows.append(
+        f'<details class="cite-item"><summary>首次综合的观察及来源（{len(audit.sources)} 项）</summary>'
+        f"<p>基本资料　{_esc(projection.anchors.age or '年龄不详')}　{_esc(projection.anchors.sex or '性别不详')}</p>"
+        f"<p>无序鉴别范围　{_ids(projection.options)}</p>"
+        '<p class="muted">原始编号、引用科室和支持或反对方向仅供追溯，未送入首次综合。多科引用不代表独立佐证。</p>'
+    )
+    for key, source in audit.sources.items():
+        who = f"仅{_SPECIALTY_LABELS[source.unique_to]}引用" if source.unique_to else "多科引用"
+        rows.append(
+            f"<h4>{_esc(key)} · {_ids(source.facts)}　{who}</h4>"
+            f'<div class="cite-raw">{_esc(projection.observations[key])}</div>'
+            f'<p class="muted">引用　{_ids(source.references)}<br>支持的候选　{_ids(source.supporting)}'
+            f"　反对的候选　{_ids(source.opposing)}</p>"
+        )
+    for fid, reason in audit.unprojected.items():
+        rows.append(f"<p>未送入首次综合　{_esc(fid)}　{_esc(reason)}</p>")
+    return "".join(rows) + "</details>"
+
+
+_SHIFT_LABELS = {
+    "stable": "维持", "stronger": "增强", "weaker": "减弱", "unknown": "未明确",
+    "gain": "相对上升", "lose": "相对下降", "reassess": "需重评",
+    "unchanged": "维持", "proceed": "推进", "restrict": "限制", "redirect": "改道", "wait": "等待",
+}
+
+
+def _shift_row(title: str, shift: Expected | ActualShift, reason: str, deviations: Sequence[str] = ()) -> str:
+    axes = {"strength": "支持度", "relation": "相对次序", "action": "行动"}
+    cells = "".join(f"<td>{_SHIFT_LABELS[getattr(shift, key)]}</td>" for key in axes)
+    changed = ""
+    if deviations:
+        changed = f'<br><span class="pill pill-amber">偏离预期　{_ids([axes.get(k, k) for k in deviations])}</span>'
+    return f'<tr><th scope="row">{title}</th>{cells}<td>{_esc(reason)}{changed}</td></tr>'
+
+
+def _render_belief(trace: MDDTrace) -> str:
+    audit = trace.belief
+    if not audit:
+        return ""
+    timing = {"prospective": "常规核查派发前记录", "masked_replay": "遮蔽回执后回放，非前瞻记录"}
+    relation = {"ahead": "领先", "behind": "居后", "equal": "明确并列", "unstated": "未明说"}
+    paths = {"unchanged": "保留", "reinforce": "加强", "weaken": "减弱", "withdraw": "撤去",
+             "limit": "限定", "review": "待核实", "duplicate": "重复"}
+    branches = {"confirmed": "确认", "excluded": "否定", "uncertain": "无法核实",
+                "review": "按原文重评", "duplicate": "重复答复"}
+    change = {"maintain": "维持", "qualify": "限定", "revise": "修订", "withdraw": "撤回", "defer": "暂缓"}
+    rows = [
+        "<h3>C · 条件预期与实际判断更新</h3>",
+        f"<p>{timing[trace.forecast_timing]}　{len(audit.forecasts)} 轮　"
+        f"{len(audit.updates)} 项依赖中 {len(audit.impacted())} 项进入重评</p>",
+        f'<p class="muted">{_esc(audit.stop_reason)}</p>',
+    ]
+    for name, indexes in audit.action_groups.items():
+        rows.append(f"<p>同一行动　{_esc(name)}　{_ids([f'u{i}' for i in indexes])}</p>")
+    for event, reason in audit.skipped.items():
+        rows.append(f"<p>未建立新依赖　{_esc(event)}　{_esc(reason)}</p>")
+    revision = trace.revision
+    for i, u in enumerate(audit.updates):
+        target = f"{_SPECIALTY_LABELS[u.role]} · {_esc(u.target)}"
+        status = "进入重评" if u.route else "未触发重评"
+        prior = f"相对{_esc(u.alternative)}{relation[u.prior_relation]}" if u.alternative else "未列对照"
+        signature = "本轮原科有新署名" if u.signature_changed else "本轮原科无新署名"
+        rows.append(
+            f'<details class="cite-item"><summary>u{i}　{target}　{branches[u.branch]} · {status}</summary>'
+            f'<p class="muted">{_esc(u.event)}　{_esc(u.claim)}　{signature}</p>'
+            f"<p>原前提　{_esc(u.premise)}　关联依据　{_ids(u.linked_facts)}</p>"
+        )
+        event = revision.events[u.event]
+        rows.append(
+            f"<p>核查问题　{_esc(event.question or u.event)}</p>"
+            f"<p>实际回执 · {_RESPONSE_STATUS_LABELS[u.answer_status][0]}　{_esc(event.content)}　"
+            f"{_ids(u.response_facts)}</p>"
+            f'<p class="muted">条件推算 · 本条依据{paths[u.effect]}　剩余支持　{_ids(u.remaining_support)}'
+            f"　剩余反证　{_ids(u.remaining_opposition)}。原始记录保留。</p>"
+            '<div style="overflow-x:auto"><table><thead><tr><th>判断时点</th><th>支持度</th>'
+            '<th>相对次序</th><th>行动</th><th>理由及影响</th></tr></thead><tbody>'
+            f'<tr><th scope="row">核查前</th><td>{_STRENGTH_LABELS[u.prior_strength]}</td><td>{prior}</td>'
+            f'<td>{_esc(u.action or "无")}</td><td>{_esc(u.premise)}</td></tr>'
+        )
+        label = "按回执处理" if u.branch in ("review", "duplicate") else "适用的预期"
+        rows.append(_shift_row(label, u.expected, u.expected.reason))
+        for title, changes in (("合并", revision.merge), ("终判", revision.decision)):
+            for c in changes:
+                if (c.event, c.claim) == (u.event, u.claim) and isinstance(c, RecordedDisposition):
+                    rows.append(_shift_row(f"{title} · {change[c.change]}", c.shift, f"{c.reason}　{c.action}", c.deviations))
+        rows.append("</tbody></table></div></details>")
+    return "".join(rows)
+
+
+def _render_process_review(review: ProcessReview) -> str:
+    if not review.dissent and not review.reconsideration:
+        return ""
+    relation = {"ahead": "领先", "behind": "居后", "equal": "明确并列", "unstated": "未明说"}
+    strength = {"stable": "不变", "stronger": "增强", "weaker": "减弱", "unclear": "不明"}
+    bearing = {"relative": "相对依据", "shared": "共同表现", "action_only": "仅限行动",
+               "correction": "纠正误读", "unclear": "不明"}
+    phase = {"current": "署名或答复", "before": "复议前", "event": "转交给", "after": "复议后"}
+    rows = ["<h3>合并前核查与主持人回应</h3>"]
+    for name, task in (("专科分歧", review.dissent), ("复议变化", review.reconsideration)):
+        if task:
+            rows.append(f"<p>{name}　{_esc(task.limits)}</p>")
+    for key, item in review.points().items():
+        if isinstance(item, Disagreement):
+            rows.append(f"<h4>{key} · {_esc(item.question)}</h4>")
+            for ref, basis in ((item.left, item.left_basis), (item.right, item.right_basis)):
+                rows.append(f"<p>核查者概括 · {_SPECIALTY_LABELS[review.passages[ref].role]}　{_esc(basis)}</p>")
+        else:
+            rows.append(f"<h4>{key} · {_SPECIALTY_LABELS[item.role]}　{_esc(item.target)}</h4>")
+            rows.append(f"<p>核查者判断　{relation[item.prior_relation]} → {relation[item.later_relation]}"
+                        f"　单项支持{strength[item.strength]}　材料作用 · {bearing[item.bearing]}</p>"
+                        f"<p>{_esc(item.reasoning)}</p>")
+        for ref in references(item):
+            passage = review.passages[ref]
+            rows.append(f"<details><summary>{phase[passage.phase]} · {_SPECIALTY_LABELS[passage.role]}"
+                        f"　{_esc(ref)}</summary><p>{_esc(passage.text)}</p></details>")
+        for label, responses in (("合并", review.merge), ("终判", review.decision)):
+            response = next(r for r in responses if r.point == key)
+            rows.append(f"<p><strong>{label}</strong>　{_esc(response.basis)}</p>"
+                        f"<p>对判断和行动的影响　{_esc(response.consequence)}</p>")
+    return "".join(rows)
+
+
 def _render_deliberation(trace: MDDTrace) -> str:
     sections = []
     if trace.replayed_from:
         sections.append("<p>复用已脱敏的常规讨论。模型用量和耗时仅计讨论结束之后，影像、复核与检索记录含复用内容。</p>")
+    if trace.protocol == "deliberation-11":
+        sections.extend((_render_belief(trace), _render_consensus(trace)))
+    if trace.process_review:
+        sections.append(_render_process_review(trace.process_review))
     if trace.decision_review:
         review = trace.decision_review
         sections.append("<h3>共同初稿与终判复审</h3>")
@@ -633,7 +798,7 @@ def _render_conflicts_list(conflicts: Sequence[ConflictRecord], empty_text: str)
         badge = '<span class="pill pill-green">已消解</span>' if c.resolved else '<span class="pill pill-red">未消解</span>'
         note = f"<br><span class=\"muted\">说明：{_esc(c.resolution_note)}</span>" if c.resolution_note else ""
         if c.current_impact:
-            note += f'<br><span class="muted">当前影响　{_esc(c.current_impact)}</span>'
+            note += f'<br><span class="muted">当时的影响　{_esc(c.current_impact)}</span>'
         kind = "核心" if c.is_core else "非核心"
         rows.append(
             f"<li>{badge} <strong>{_esc(c.conflict_id)} · {kind} · {_esc(c.topic)}</strong>（{_esc(specs)}）：{_esc(c.summary)}{note}</li>"
@@ -1481,11 +1646,11 @@ def render_mdd_html(trace: MDDTrace, *, images: dict[str, str] | None = None) ->
     </div>
     <div class="two-col" style="margin-top: 14px;">
       <div>
-        <h3>已消解跨科分歧</h3>
+        <h3>证据合并时已消解的跨科分歧</h3>
         {_render_conflicts_list(decision.resolved_conflicts, "无已消解分歧记录")}
       </div>
       <div>
-        <h3>未消解保留分歧</h3>
+        <h3>证据合并时保留的分歧</h3>
         {_render_conflicts_list(decision.unresolved_conflicts, "无未消解分歧")}
       </div>
     </div>

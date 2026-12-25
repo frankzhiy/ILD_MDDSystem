@@ -6,7 +6,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from schemas.deliberation import Attribution, EvidenceMap, LocatedClaim, RevisionAudit
+from schemas.belief import BeliefAudit
+from schemas.consensus import ConsensusAudit
+from schemas.deliberation import Comparison, Attribution, EvidenceMap, LocatedClaim, RevisionAudit
+from schemas.process_review import ProcessReview
 from schemas.case_views import BaseAnchors, CaseId
 from schemas.radiology_reading import CTView, HRCTPattern, HRCTPatternSynthesis
 from schemas.specialist_opinion import (
@@ -501,5 +504,13 @@ class SharedMDDState(BaseModel):
     evidence_map: EvidenceMap | None = None
     scopes: dict[str, LocatedClaim] = Field(default_factory=dict)
     revision: RevisionAudit | None = None
+    consensus: ConsensusAudit | None = Field(default=None, exclude_if=lambda value: value is None)
+    merge_comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    decision_comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    belief: BeliefAudit | None = Field(default=None, exclude_if=lambda value: value is None)
+    forecast_timing: Literal["prospective", "masked_replay"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    process_review: ProcessReview | None = None
     merge_attributions: list[Attribution] = Field(default_factory=list)
     final_attributions: list[Attribution] = Field(default_factory=list)

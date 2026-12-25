@@ -4,6 +4,10 @@
 
 接手研发先读[长期研究目标](docs/SYSTEM_DESIGN.md#研究目标)与[研究迭代记录](docs/DEV_PLAYBOOK.md#研究迭代记录)。原 12 位患者仅用于开发，正式评价使用独立病例。
 
+当前默认[第十一版 B 两阶段共识形成与 C 依赖更新](docs/CONSENSUS_UPDATE.md)，包括临床定位、四组边界、历史取舍和五例配对比较口径。
+
+本轮五例四组重跑已完成。[运行与判断边界](docs/CONSENSUS_UPDATE.md#五例对照结果)记录验证范围和反例。有本地实验权限时可在 `outputs/paired11/` 打开 `comparison.md` 或 `pairs.html`，原第七版结果仍在 `outputs/mdd/`。第十一版的程序执行已经核对，不能据此认定有临床增益。
+
 ## 研发入口
 
 - [协作规则](AGENTS.md)说明委托范围、科研边界和资源授权。[开发流程](docs/DEV_PLAYBOOK.md)说明如何自主设计、修改、验证与回退。
@@ -25,12 +29,13 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 
 四组共享多序列调阅。影像科从同次检查的可用目录中选择主序列，初评与复核都可按需查看其他序列，记录每条观察对应的图像和原始问答。只提供部分影像时照常阅片。已识别的拒答或空回答保留在原始问答中，不能作为支持或排除依据。主序列已有有效全胸观察后，若补充序列发生已识别的空间坐标冲突，隔离该序列并保留失败原因。其他调阅异常仍中止运行。系统分别核对呼吸相和体位，确认缺失的写明“本次未提供”，标注不足时保留可调阅图像并说明无法确认。定量测量独立选片。未解决的核心分歧可单独安排定向复核，检查与安全事项在纪要中分列。
 
-当前每组目录单独提供 `clinical.html`。该页与临床 Markdown 均显示检查项目和执行条件。检查的决策依据留在科研记录中。分发前复核文件内容和编号是否符合数据使用授权。带运行标识的 HTML 仍有切换至科研审计的入口。结构化决策、阶段和原始证据保留在 JSON 与科研视图。默认 Trace 以 `protocol=deliberation-7` 标识，常规讨论快照见 `discussion_opinions`，B 的证据归属见 `integration`，C 的判断更新见 `revision`。科研 HTML 内嵌的质控图随页面核验。旧版读回还需保留同次运行的 `.imaging` 子目录。新版专科意见、复核和 B/C 审计契约有变化，旧结果请按生成时的版本读取。[机制与消融说明](docs/SYSTEM_DESIGN.md#四组消融)
+当前每组目录单独提供 `clinical.html`。该页与临床 Markdown 均显示检查项目和执行条件。检查的决策依据留在科研记录中。分发前复核文件内容和编号是否符合数据使用授权。带运行标识的 HTML 仍有切换至科研审计的入口。结构化决策、阶段和原始证据保留在 JSON 与科研视图。默认 Trace 以 `protocol=deliberation-11` 标识，常规讨论快照见 `discussion_opinions`。B 的独立综合和证据归属见 `consensus`、`integration`，C 的核查前预期、实际传播和复议处置见 `belief`、`revision`。科研 HTML 内嵌的质控图随页面核验。旧版读回还需保留同次运行的 `.imaging` 子目录。新版专科意见、复核和 B/C 审计契约有变化，旧结果请按生成时的版本读取。[机制与消融说明](docs/SYSTEM_DESIGN.md#四组消融)
 
 ### 会诊协议与独立运行
 
-- 默认命令行和工作流使用[第七版](docs/SYSTEM_DESIGN.md#当前机制实现)。B 按科核对主张和署名，C 在判断依据变化时复议并检查现有支持。
+- 默认命令行和工作流使用[第十一版](docs/CONSENSUS_UPDATE.md)。B 先按来源去重并隐藏科室立场，记录暂定判断后再恢复署名和异议。C 在实际派发前记录预期，按回执及原判断的依赖重评，分别记录强度、排序与行动。历史第七版在 Python 接口用 `legacy=True` 运行。各协议互斥。
 - [第八版同稿复审](docs/SYSTEM_DESIGN.md#第八版同稿复审)通过 Python 接口 `run_mdd_workflow(..., review_draft=True)` 启用。四组在相同初稿上各自终判，B 核对集体意见，C 核对依据与行动条件。Trace 标记为 `deliberation-8`，核查与回应见 `decision_review`。
+- [专科分歧与复议变化核查](docs/PROCESS_REVIEW.md)是从第七版分出的研究选项。单例命令加 `--paired --process-review` 或调用 `run_mdd_workflow(..., process_review=True)`。四组统一标记为 `deliberation-10`，与第八版互斥。科研页可回看原发言、合并与终判的处理，结构化记录在 `process_review`。不默认启用。
 - 独立运行使用新的输出目录。单例从原片开始时加 `--fresh`，不使用 `--resume`。批量实验通过 `--cohort` 指定本次队列，应用[患者隔离规则](docs/DATA_AND_VIEW_ISOLATION.md#数据边界)。清除缓存不改变患者的开发集归属。
 
 以下状态表示代码实现情况。临床效果仍需独立验证。
@@ -44,7 +49,7 @@ Stage 1、2 不给新治疗方案。Stage 3 可包含具体剂量，须有可核
 | 已实现 | 四科独立初评与受控解封复核（`agents/`） | 影像（Pass 1 简洁盲读 `CT1` + `CT2`–`CT6` 结合 `Q1`，后置回填 `HRCTReadingRecord` 并校验 Pass 2 `limited_by_exam` 一致性）、呼吸与风湿（共享脱敏临床+化验，各自守住专科主轴并前置可行性评估）、病理（条件激活，按标本类型给足判断）、全科 `fact_id` 与指南引用强校验及静态团队规约 |
 | 已实现 | 影像交互演示与预检（`agents/radiology_agent/`） | 面向医生现场核对的交互式影像评估（`demo.py`，主展示模式结论、定量清单、质控图与单轮上限 5 次有界追问）及只读批量 DICOM 预检脚本（`audit_images.py`） |
 | 已实现 | 团队编排与双层输出（`mdd_orchestrator/` · 基线 `A`） | `LangGraph StateGraph`、主持人仲裁与证据合并、Stage 1–3 临床闭环裁决（Stage 3 由主持人提供完整治疗方案）、跨轮分歧追踪、`reporter` 撰写简短综合判断，直接保留各参会专科最终意见与主持人定稿安排、急症项目优先且只列一次，按「病例编号_时间_模式_run_id」统一命名目录及科研 HTML、会诊 Markdown、决策与留痕 JSON，另存独立盲评页 `clinical.html`及实验 CLI |
-| 研发中 | 科研机制与配对消融 | [B](mdd_orchestrator/mechanism_b.py)按事实和原始答复追溯署名、限制与重新解释。[C](mdd_orchestrator/mechanism_c.py)识别事件对原判断的影响，按需组织一次定向复议。两者在合并和终判中分别留有[结构化记录](schemas/deliberation.py)。 |
+| 研发中 | 科研机制与配对消融 | [B](mdd_orchestrator/consensus.py)按原始来源先独立综合，再核对署名和异议。[C](mdd_orchestrator/belief.py)固定条件预期，传播回执对原判断的影响，按需组织一轮定向复议。两者在合并和终判中分别留有[结构化记录](schemas/deliberation.py)。 |
 
 
 ---
@@ -59,7 +64,7 @@ set -a; source .env; set +a
 ```
 
 3. 影像初评、团队运行与演示共用 `tools/ct_input.py` 对 DICOM 目录按实例去重、过滤衍生与非胸部序列、做轻量物理抽样与跨采集呼吸相校验，并按临床层厚分档与重建核分别选片（保留仅有 5mm 等厚层的病例，多于一次胸部检查时报错要求人工确认）。原始序列、视觉预处理、定量测量及未用序列见 JSON 留痕和报告，详见[影像输入规则](docs/SYSTEM_DESIGN.md#角色与工具)。批跑前可用 `agents/radiology_agent/audit_images.py` 执行只读批量预检。现版初评保留[全胸盲读](agents/radiology_agent/prompts/ct_overview.md)和五项固定预读。团队命令行的 `--max-ct-probes` 分别限制每次初评和复核的自主补问。设为零仍保留固定五问。省略时初评补问按角色步数限制，复核受原工具循环步数限制。
-4. [角色配置](configs/llm.yaml) 通过 `profile` 引用 `configs/models/<profile>.yaml`，支持 APIYI 与本地 Ollama。专科默认使用 `qwen4-max` 低档推理，主持人的仲裁、合并及终判使用同一模型中档推理。B 的逐科主张整理与 C 的复议计划、回执核对及撤去依据检验使用 `gpt-6.2-sol` 中档推理。综合意见仍由 `gemini-4-neon` 撰写。RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
+4. [角色配置](configs/llm.yaml) 通过 `profile` 引用 `configs/models/<profile>.yaml`，支持 APIYI 与本地 Ollama。专科默认使用 `qwen4-max` 低档推理，主持人的仲裁、合并及终判使用同一模型中档推理。B 的逐科主张整理与 C 的条件预期、未绑定事件的复议计划、回执核对及撤去依据检验使用 `gpt-6.2-sol` 中档推理。综合意见仍由 `gemini-4-neon` 撰写。RAGFlow 检索参数见 `configs/ragflow.yaml`，本地 `MLX-Reason-CT` 参数见 `configs/ct_reader.yaml`，`TotalSegmentator` 定量测量参数见 `configs/ct_quant.yaml`（调用独立 `totalseg` conda 环境）。
 
 ---
 
@@ -119,7 +124,7 @@ python -m tools.ragflow.cli "nintedanib dose" --disease-domain "纤维化性ILD�
 
 如终端设置了 SOCKS 代理，请在所选解释器安装 HTTPX 的可选依赖 `python -m pip install 'httpx[socks]'`。使用 HTTP 或 HTTPS 代理无需这项依赖。
 
-配对时四组共用同一次常规讨论。A+C 和 A+B+C 共享判断更新计划、实际复议、回执核对与撤去依据检验。A+B 和 A+B+C 各自依据本组最新意见组织来源。各组分别合并、终判并撰写纪要。决策 JSON 与 Trace 用 `pair_id` 关联。中断后重新选择第 5 项，按回车续跑。程序核对任务身份与五份产物后跳过已完成组，恢复未完成组中已成功的调用。单组和配对续跑均可在发布后中断时补登记索引。文件残缺、内容不一致时明确报错。新一组独立采样用 `--paired --fresh`。
+第十一版配对依次执行 A+C、A+B+C、A、A+B。四组共用同一次常规讨论。A+C 和 A+B+C 共享核查前预期、判断更新计划、实际复议、回执核对与撤去依据检验。A+B 和 A+B+C 各自依据本组最新意见组织来源。各组分别合并、终判并撰写纪要。决策 JSON 与 Trace 用 `pair_id` 关联。中断后重新选择第 5 项，按回车续跑。程序核对任务身份与五份产物后跳过已完成组，恢复未完成组中已成功的调用。单组和配对续跑均可在发布后中断时补登记索引。文件残缺、内容不一致时明确报错。新一组独立采样用 `--paired --fresh`。
 
 遇到已识别的网关断流，程序会自动重试，最多两次。中断后修复问题，再次选择相同病例和消融组，看到续跑提示时按回车。已完成的模型调用会从本地恢复，未完成的调用会重新执行。续跑前请保留影像缓存。
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
+from mdd_orchestrator.belief import forecast_queries
 from mdd_orchestrator.inspect_discussion import project
 from mdd_orchestrator.workflow import PairedRun
 from schemas.case_views import CaseViews
@@ -73,6 +74,17 @@ def prepare(pair: PairedRun, row: dict) -> CaseViews:
             opinion.case_id = views.case_id
     if original in shared.model_dump_json() or original in views.model_dump_json():
         raise ValueError("自由文本内存在疑似编号，需核对")
+    # 如需回放第十一版 C，只恢复各轮派发前可见的判断。历史答复、后续署名和裁决均不可见。
+    opinions = dict(shared.initial_opinions)
+    for rnd in shared.arbitration_rounds:
+        batch = forecast_queries(rnd)
+        if batch:
+            snapshot = type(shared)(
+                case_id=shared.case_id, current_round=rnd.round_index - 1,
+                latest_opinions=deepcopy(opinions), pending_facts=dict(shared.pending_facts),
+            )
+            pair.before_queries.append((snapshot, deepcopy(batch)))
+        opinions.update(rnd.opinion_updates)
     metrics = raw["metrics"]
     pair.remember(
         "discussion",

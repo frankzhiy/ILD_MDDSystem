@@ -136,6 +136,25 @@ class Disposition(BaseModel):
     action: Text = Field(description="可推进的决定与仍受限制的行动，分别说明条件。")
 
 
+class Comparison(BaseModel, extra="forbid"):
+    outcome: Literal["retain", "revise", "open"]
+    reason: Text
+
+
+class ActualShift(BaseModel, extra="forbid"):
+    strength: Literal["stable", "stronger", "weaker", "unknown"]
+    relation: Literal["stable", "gain", "lose", "unknown"]
+    action: Literal["unchanged", "proceed", "restrict", "redirect", "wait"]
+
+
+class TrackedDisposition(Disposition):
+    shift: ActualShift
+
+
+class RecordedDisposition(TrackedDisposition):
+    deviations: list[str]
+
+
 class PremiseConcern(BaseModel, extra="forbid"):
     statement: Text = Field(description="逐字摘录复议答复中需要核对的连续短句。")
     source: Text = Field(description="逐字摘录同一问题原答复或所引病历中的相关连续原文。")
@@ -225,5 +244,5 @@ class RevisionAudit(BaseModel):
     checks: list[PremiseCheck] = Field(default_factory=list)
     merge_resolutions: list[PremiseResolution] = Field(default_factory=list)
     decision_resolutions: list[PremiseResolution] = Field(default_factory=list)
-    merge: list[Disposition] = Field(default_factory=list)
-    decision: list[Disposition] = Field(default_factory=list)
+    merge: list[RecordedDisposition | Disposition] = Field(default_factory=list)
+    decision: list[RecordedDisposition | Disposition] = Field(default_factory=list)

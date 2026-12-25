@@ -18,7 +18,7 @@ from mdd_orchestrator.mechanism_c import (
     verify_updates,
 )
 from mdd_orchestrator.chair import reassessment_queries
-from mdd_orchestrator.workflow import PairedRun, run_mdd_workflow
+from mdd_orchestrator.workflow import PRIVATE_CALLS, PairedRun, run_mdd_workflow
 from schemas.deliberation import Attribution, Dependency, RevisionAudit, RevisionPlan
 from schemas.mdd_state import (
     ArbitrationRoundRecord,
@@ -225,7 +225,9 @@ def prompt(messages):
 
 
 @pytest.mark.parametrize("status", ["limited_by_exam", "not_recorded"])
-def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_path, status):
+@pytest.mark.parametrize("version", [7, 10, 11])
+def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_path, status, version):
+    process_review = version == 10
     models = _ablation_models()
     calls = []
     ordinary = models["chair"].function
@@ -250,6 +252,7 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
             return clinical(messages, info)
         calls.append("pulm")
         body = json.loads(prompt(messages).split("targeted_queries:\n")[-1])[0]
+        assert ("单项把握" in body["question"]) == process_review
         context = json.loads(body["objective_context"])
         assert context["结论"] == status and context["依据"] == []
         assert "可用性已变化" not in prompt(messages)
@@ -270,6 +273,29 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
     def plan(messages, info):
         payload = json.loads(prompt(messages))
         props = info.output_tools[0].parameters_json_schema["properties"]
+        if "predictions" in props:
+            assert version == 11 and "条件不全" not in str(payload)
+            calls.append("forecast")
+            expected = dict(strength="weaker", relation="stable", action="wait", path="limit", reason="可用性已变化")
+            return answer(dict(predictions=[dict(query_id="q", binary=True, skip_reason=None, edges=[dict(
+                claim="pulmonology.1", premise="能否对比", linked_facts=[], alternative=None, prior_relation="unstated",
+                action="图像对比", confirmed=expected, excluded=expected, uncertain=expected,
+            )])]))
+        if "changes" in props:
+            assert process_review and set(k.split(".")[1] for k in payload) == {"pulmonology"}
+            assert "可用性已变化" not in str(payload)
+            return answer(dict(changes=[dict(
+                role="pulmonology", target="原先的形态依据是否可用", before="before.pulmonology",
+                after="after.pulmonology", event="event.pulmonology.r2.1",
+                prior_relation="unstated", later_relation="unstated", strength="stable",
+                bearing="unclear", reasoning="没有可用材料",
+            )], limits="只有局部回执"))
+        if "disagreement" in props:
+            assert process_review and all(k.startswith("current.") for k in payload)
+            return answer(dict(disagreement=dict(
+                question="形态判断", left="current.pulmonology", right="current.radiology",
+                left_basis="临床判断", right_basis="形态限制",
+            ), limits="资料有限"))
         if "claims" in props:
             return answer(_fake_scopes(payload))
         if "withdrawals" in props:
@@ -289,6 +315,9 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
             return answer({"checks": [dict(
                 query_id=qid, concern=dict(statement="只能保持", source="条件不全", reason="<待核对>"),
             )]})
+        if version == 11:
+            assert "r1.q" not in payload["events"]
+            return answer(dict(dependencies=[], unchanged=list(payload["events"]), stop_reason="没有其他变化。"))
         calls.append("plan")
         assert payload["events"]["r1.q"]["status"] == status
         assert "case_id" not in payload and "evidence_map" not in payload
@@ -317,6 +346,20 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
             )
         data = json.loads(prompt(messages))
         out = ordinary(messages, info).parts[0].args
+        if "position" in props:
+            return answer(out)
+        assert ("comparison" in props) == ("evidence_first" in data)
+        assert ("propagation" in data) == (version == 11 and "revision" in data)
+        points = data.get("process_points", {})
+        assert ("B1" in points) == (process_review and "evidence_map" in data)
+        assert ("C1" in points) == (process_review and "revision" in data)
+        assert ("process_responses" in props) == bool(points)
+        if points:
+            assert "合并专用说明" not in str(data)
+            out["process_responses"] = [
+                dict(point=k, basis="终判独立核对" if "final_stage" in props else "合并专用说明",
+                     consequence="不改变行动") for k in points
+            ]
         defs = info.output_tools[0].parameters_json_schema.get("$defs", {})
         assert ("EvidenceSelection" in defs or "ScopeSelection" in defs) == ("evidence_map" in data)
         if "ScopeSelection" in defs:
@@ -349,6 +392,7 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
                     change="qualify",
                     reason="<局限>",
                     action="只保留初步意见。",
+                    **({"shift": dict(strength="stable", relation="stable", action="wait")} if version == 11 else {}),
                 )
             ]
             if "final_stage" in props:
@@ -386,14 +430,17 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
     )
     traces = {}
     pair_id = uuid4().hex
-    for order in [("A+B+C", "A", "A+B", "A+C"), ("A+C", "A+B", "A", "A+B+C")]:
+    orders = [("A+B+C", "A", "A+B", "A+C"), ("A+C", "A+B", "A", "A+B+C")]
+    if version == 11:
+        orders.append(("A", "A+B", "A+C", "A+B+C"))
+    for order in orders:
         with PairedRun(pair_id) as pair:
             session = _StubCTSession()
             for arm in order:
                 with checkpoint_calls(
                     tmp_path / "cache",
                     mode=arm,
-                    private_labels=frozenset({"chair:evidence_merge", "chair:evidence_gating", "reporter"}),
+                    private_labels=PRIVATE_CALLS,
                 ):
                     trace, folder = run_mdd_workflow(
                         case_views=_make_views(),
@@ -402,19 +449,54 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
                         ct_session=session,
                         paired=pair,
                         ablation_mode=arm,
+                        process_review=process_review, legacy=version == 7,
                         role_configs=_role_configs(),
                         retriever=_StubRetriever(),
                         save_outputs=arm not in traces,
                         output_dir=tmp_path / "results",
                     )
                 if arm in traces:
+                    if version == 11 and "C" in arm:
+                        assert trace.forecast_timing == ("masked_replay" if order[0] == "A" else "prospective")
+                        assert trace.belief == traces[arm].belief
                     assert trace.metrics.new_llm_requests == 0
                     assert (
                         traces[arm].integration == trace.integration
                         and traces[arm].revision == trace.revision
+                        and traces[arm].process_review == trace.process_review
                     )
                     continue
                 traces[arm] = trace
+                assert trace.protocol == f"deliberation-{version}"
+                if version == 11:
+                    assert bool(trace.consensus) == ("B" in arm)
+                    assert bool(trace.belief) == ("C" in arm)
+                    labels = [c.label for c in trace.metrics.llm_calls]
+                    assert ("independent:anticipate:R1" in labels) == ("C" in arm)
+                    if "C" in arm:
+                        assert trace.forecast_timing == "prospective"
+                        assert trace.revision.decision[0].deviations == ["strength"]
+                        changed = trace.model_dump(mode="json")
+                        changed["revision"]["merge"][0]["deviations"] = []
+                        with pytest.raises(ValueError, match="偏离预期"):
+                            type(trace).model_validate(changed)
+                if process_review:
+                    assert len(trace.process_review.merge) == len(trace.process_review.decision) == arm.count("+")
+                    if arm == "A+B+C":
+                        changed = trace.model_dump(mode="json")
+                        changed["process_review"]["passages"]["before.pulmonology"]["text"] = "替换了原话"
+                        with pytest.raises(ValueError, match="核查引文"):
+                            type(trace).model_validate(changed)
+                        changed = trace.model_dump(mode="json")
+                        changed["process_review"]["dissent"] = None
+                        changed["process_review"]["passages"] = {
+                            k: p for k, p in changed["process_review"]["passages"].items()
+                            if p["phase"] != "current"
+                        }
+                        with pytest.raises(ValueError, match="实际分组"):
+                            type(trace).model_validate(changed)
+                        with pytest.raises(ValueError, match="协议版本"):
+                            type(trace).model_validate(trace.model_dump() | {"protocol": "deliberation-7"})
                 assert (trace.decision.final_stage == 2) == ("C" in arm)
                 assert ("<修订>" in trace.decision.narrative_report_md) == ("C" in arm)
                 assert ("B" in arm) == bool(trace.integration)
@@ -423,6 +505,10 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
                 assert len(trace.arbitration_rounds) == 1 + int("C" in arm)
                 research = (folder / f"{folder.name}.html").read_text()
                 clinical_html = (folder / "clinical.html").read_text()
+                assert ("合并前核查与主持人回应" in research) == (process_review and arm != "A")
+                assert "合并前核查与主持人回应" not in clinical_html
+                assert "证据合并时保留的分歧" in research
+                assert "证据合并时保留的分歧" not in clinical_html
                 assert ("&lt;局限&gt;" in research) == ("C" in arm)
                 assert ("&lt;待核对&gt;" in research) == ("C" in arm)
                 assert "复议前提核对" not in clinical_html
@@ -431,7 +517,7 @@ def test_new_information_is_reconsidered_before_merge_and_final_decision(tmp_pat
                 assert ("主持人判为同一命题" in research) == ("B" in arm)
                 assert "主持人判为同一命题" not in clinical_html
                 assert "专科意见与证据归属" not in clinical_html
-    assert calls == ["plan", "pulm", "check", "withdrawal"]
+    assert calls == ["forecast" if version == 11 else "plan", "pulm", "check", "withdrawal"]
     assert traces["A+C"].revision == traces["A+B+C"].revision
 
 
@@ -579,7 +665,7 @@ def test_replay_preserves_prefix_and_does_not_reuse_old_decision(tmp_path):
         assert replay.discussion_opinions == replay.latest_opinions
         assert replay.raw_ct_observations == original.raw_ct_observations
         assert [c.label for c in replay.metrics.llm_calls] == [
-            "chair:evidence_merge", "independent:scope:pulmonology", "chair:evidence_gating", "reporter"
+            "chair:evidence_first", "chair:evidence_merge", "independent:scope:pulmonology", "chair:evidence_gating", "reporter"
         ]
         assert "不得重放" not in replay.model_dump_json()
 

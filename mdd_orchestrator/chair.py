@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import nullcontext
+from functools import cache
 import json
 from pathlib import Path
 import re
 from typing import Any, get_args
 
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, create_model, model_validator
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models import Model
 
@@ -32,12 +33,14 @@ from configs.llm_config import LLMConfig, LLMParams
 from llm.client import ProgressCallback, run_agent_sync
 from mdd_orchestrator.decision_review import check_answers, for_chair
 from schemas.decision_review import Answer, FinalDraft, ReviewInput
+from schemas.process_review import ReviewResponse
 from mdd_orchestrator.mechanism_b import (
     AlignedDiagnosis, SourcedDiagnosis, SourcedPhenotype, candidate_keys, evidence_index, resolve_scopes,
     resolve_selection, supporting_links, verify_positions,
 )
-from mdd_orchestrator.mechanism_c import verify_resolutions, verify_updates
+from mdd_orchestrator.mechanism_c import record_shifts, verify_resolutions, verify_updates
 from schemas.deliberation import (
+    Comparison, RecordedDisposition, TrackedDisposition,
     Attribution, ConditionalImpact, Disposition, ImpactAudit, PremiseResolution, ScopedResolution, Text,
 )
 from schemas.mdd_state import (
@@ -126,8 +129,10 @@ class EvidenceMergeRunResult(BaseModel):
     """全局证据合并产出。"""
 
     merged: MergedEvidenceSummary
+    process_responses: list[ReviewResponse] = Field(default_factory=list)
     attributions: list[Attribution] = Field(default_factory=list)
-    updates: list[Disposition] = Field(default_factory=list)
+    comparison: Comparison | None = None
+    updates: list[RecordedDisposition | Disposition] = Field(default_factory=list)
     resolutions: list[PremiseResolution] = Field(default_factory=list)
 
 
@@ -135,9 +140,11 @@ class BaselineGatingRunResult(BaseModel):
     """基线决策深度裁决产出及检索留痕。"""
 
     decision: GatingDecision
+    process_responses: list[ReviewResponse] = Field(default_factory=list)
     impact_audit: ImpactAudit | None = None
     attributions: list[Attribution] = Field(default_factory=list)
-    updates: list[Disposition] = Field(default_factory=list)
+    comparison: Comparison | None = None
+    updates: list[RecordedDisposition | Disposition] = Field(default_factory=list)
     resolutions: list[PremiseResolution] = Field(default_factory=list)
     retrieval_trace: list[RetrievalResult] = Field(default_factory=list)
 
@@ -211,6 +218,25 @@ class ReviewedJointDecision(JointDecision, WithConcerns):
     pass
 
 
+class _ProcessAnswers(BaseModel):
+    process_responses: list[ReviewResponse]
+
+
+@cache
+def _with_process_answers(base):
+    return create_model("Examined" + base.__name__, __base__=(base, _ProcessAnswers))
+
+
+@cache
+def _with_trajectory(base, comparison: bool, shifts: bool):
+    fields = {}
+    if comparison:
+        fields["comparison"] = (Comparison, ...)
+    if shifts:
+        fields["updates"] = (list[TrackedDisposition], ...)
+    return create_model("Staged" + base.__name__, __base__=base, **fields)
+
+
 def _protocol(state: SharedMDDState, *, final: bool):
     drafts = (GatingDraft, AttributedDecision, RevisedDecision, JointDecision) if final else (
         EvidenceMergeDraft, AttributedMerge, RevisedMerge, JointMerge
@@ -249,12 +275,41 @@ def _protocol(state: SharedMDDState, *, final: bool):
             extra["revision"]["concerns"] = concerns
             files.append("resolve_premises.md")
             reviewed = (ReviewedDecision, ReviewedJointDecision) if final else (ReviewedMerge, ReviewedJointMerge)
-            return reviewed[index - 2], _load_chair_prompt(*files), extra
-    return drafts[index], _load_chair_prompt(*files), extra
+            drafts = (*drafts[:2], *reviewed)
+    draft = drafts[index]
+    comparison = bool(state.consensus and state.consensus.preliminary)
+    shifts = bool(state.belief and audit and audit.plan.dependencies)
+    if comparison:
+        extra["evidence_first"] = state.consensus.chair_input()
+        files.append("compare_evidence.md")
+    if shifts:
+        extra["propagation"] = state.belief.chair_input()
+        files.append("compare_changes.md")
+    if comparison or shifts:
+        draft = _with_trajectory(draft, comparison, shifts)
+    process = state.process_review
+    if process is not None:
+        files.append("speaker.md")
+        points = process.points()
+        if points:
+            files.append("process_points.md")
+            if "B1" in points:
+                files.append("process_b.md")
+            if "C1" in points:
+                files.append("process_c.md")
+            if "B1" in points and "C1" in points:
+                files.append("process_joint.md")
+            # 两次裁决核实同一批原话。后一次不能拿上一次的解释作为新依据。
+            extra["process_points"] = {k: row.model_dump() for k, row in points.items()}
+            extra["passages"] = {k: row.model_dump() for k, row in process.passages.items()}
+            draft = _with_process_answers(draft)
+    return draft, _load_chair_prompt(*files), extra
 
 
 def _protocol_choices(state, board_ids):
     choices = [fact_choices(board_ids), specialty_choices(state)]
+    if state.process_review and state.process_review.points():
+        choices.append(reference_choices("point", choices=state.process_review.points()))
     graph = state.evidence_map
     if graph is not None:
         choices.extend([
@@ -302,7 +357,16 @@ def _verify_protocol(state, draft):
     if state.revision and state.revision.plan.dependencies:
         verify_updates(state.revision, updates)
         verify_resolutions(state.revision, resolutions)
-    review = dict(attributions=uses, updates=updates, resolutions=resolutions)
+    if state.belief and updates:
+        updates = record_shifts(state.belief, updates)
+    review = dict(attributions=uses, updates=updates, resolutions=resolutions, comparison=getattr(draft, "comparison", None))
+    if state.process_review is not None:
+        responses = getattr(draft, "process_responses", [])
+        try:
+            state.process_review.check_responses(responses)
+        except ValueError as exc:
+            raise ModelRetry(str(exc)) from exc
+        review["process_responses"] = responses
     graph = state.evidence_map
     if graph is not None:
         def resolve(item):
@@ -316,7 +380,7 @@ def _verify_protocol(state, draft):
 
         if isinstance(draft, AttributedMerge):
             draft = EvidenceMergeDraft(
-                **draft.model_dump(exclude={"established_phenotype", "working_diagnosis", "updates", "resolutions"}),
+                **draft.model_dump(exclude={"established_phenotype", "working_diagnosis", "updates", "resolutions", "comparison"}),
                 established_phenotype=resolve(draft.established_phenotype) if draft.established_phenotype else None,
                 working_diagnosis=resolve(draft.working_diagnosis) if draft.working_diagnosis else None,
             )
@@ -325,7 +389,7 @@ def _verify_protocol(state, draft):
         if isinstance(draft, RevisedDecision):
             workups, review["impact_audit"] = _render_impacts(draft)
         draft = GatingDraft(
-            **draft.model_dump(exclude={"conclusions", "updates", "resolutions", "recommended_workups", "no_fork_reason"}),
+            **draft.model_dump(exclude={"conclusions", "updates", "resolutions", "comparison", "recommended_workups", "no_fork_reason"}),
             conclusions=[resolve(c) for c in draft.conclusions] if graph is not None else draft.conclusions,
             recommended_workups=workups,
         )
@@ -916,6 +980,9 @@ def run_evidence_merge(
             ],
             "conflicts": [c.model_dump() for c in state.conflicts],
         }
+        if state.process_review is not None:
+            for record, row in zip(state.arbitration_rounds, merge_payload["arbitration_rounds"]):
+                row["round"] = record.round_index
         if state.ct_availability:
             merge_payload["ct_availability"] = state.ct_availability
         if state.ct_quant is not None:

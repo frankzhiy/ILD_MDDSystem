@@ -814,11 +814,21 @@ def _fake_scopes(record):
     ]}
 
 
+def _preliminary(payload):
+    assert set(payload) == {"anchors", "observations", "options"}
+    return dict(position="unranked", leading=None, alternative=None, basis=[next(iter(payload["observations"]))],
+                counterevidence=[], reason="无法单独鉴别。")
+
+
 def _ablation_models():
     def _ablation_chair_model() -> FunctionModel:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             final_tool = next(t for t in info.output_tools if t.name == "final_result")
             schema_props = final_tool.parameters_json_schema.get("properties", {})
+            if "position" in schema_props:
+                payload = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
+                return ModelResponse(parts=[ToolCallPart("final_result", _preliminary(payload))])
+            comparison = {"comparison": {"outcome": "revise", "reason": "恢复署名后重新排序。"}} if "comparison" in schema_props else {}
             if "claims" in schema_props:
                 record = json.loads(next(p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"))
                 return ModelResponse(parts=[ToolCallPart("final_result", _fake_scopes(record))])
@@ -843,6 +853,7 @@ def _ablation_models():
                         ToolCallPart(
                             tool_name="final_result",
                             args={
+                                **comparison,
                                 "consensus_points": ["同意初评"],
                                 "identified_conflicts": [],
                                 "auto_resolved_queries": [],
@@ -860,6 +871,7 @@ def _ablation_models():
                         ToolCallPart(
                             tool_name="final_result",
                             args={
+                                **comparison,
                                 "established_phenotype": None,
                                 "working_pattern": None,
                                 "resolved_false_gaps": [],
@@ -883,6 +895,7 @@ def _ablation_models():
                         ToolCallPart(
                             tool_name="final_result",
                             args={
+                                **comparison,
                                 "final_stage": 3,
                                 "stage_rationale": "主诊断稳固且无核心分歧。",
                                 "stage_cited_guidelines": [],
@@ -966,6 +979,10 @@ def test_workflow_supports_all_four_ablation_modes_decoupled(mode: AblationMode,
     assert trace.metrics.ablation_mode == mode
     expect_b = mode in ("A+B", "A+B+C")
     expect_c = mode in ("A+C", "A+B+C")
+    assert trace.protocol == "deliberation-11"
+    assert (trace.consensus is not None) is expect_b
+    assert (trace.belief is not None) is expect_c
+    assert resumed.consensus == trace.consensus and resumed.belief == trace.belief
     assert (trace.integration is not None) is expect_b
     assert (trace.revision is not None) is expect_c
     assert trace.decision.final_stage == 3
@@ -1339,6 +1356,8 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
         )
         if "dispatched_queries" in props:
             out = {"consensus_points": ["肺部病变性质已有依据。"]}
+        elif "position" in props:
+            out = _preliminary(payload)
         elif "claims" in props:
             out = _fake_scopes(payload)
         elif "dependencies" in props:
@@ -1389,6 +1408,8 @@ def test_confirmed_phenotype_survives_unknown_etiology(mode, tmp_path):
             out = {"assessment": "纤维化性间质性肺疾病，呈可能UIP型，病因待查。"}
         else:
             pytest.fail(f"未预期的模型任务 {list(props)}")
+        if "comparison" in props:
+            out["comparison"] = {"outcome": "open", "reason": "病因未定。"}
         return ModelResponse(parts=[ToolCallPart("final_result", out)])
 
     trace, folder = run_mdd_workflow(
@@ -1622,6 +1643,7 @@ def test_paired_all_arms_share_only_equivalent_work_and_restore_without_resampli
     from mdd_orchestrator.reporter import read_published_trace
 
     pair_id = uuid4().hex
+    from mdd_orchestrator.workflow import PRIVATE_CALLS
     journal = tmp_path / "calls"
     inputs = dict(
         case_views=_make_views(has_hrct=False), max_rounds=1,
@@ -1631,7 +1653,7 @@ def test_paired_all_arms_share_only_equivalent_work_and_restore_without_resampli
     for restore in (False, True):
         with PairedRun(pair_id) as paired:
             for mode in order:
-                with checkpoint_calls(journal, mode=mode, private_labels=frozenset({"chair:evidence_merge", "chair:evidence_gating", "reporter"})):
+                with checkpoint_calls(journal, mode=mode, private_labels=PRIVATE_CALLS):
                     trace, folder = run_mdd_workflow(
                         **inputs, paired=paired, ablation_mode=mode,
                         output_dir=tmp_path / "results", save_outputs=not restore,
