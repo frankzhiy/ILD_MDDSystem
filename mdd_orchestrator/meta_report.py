@@ -137,7 +137,8 @@ def _judgment(state: TeamState) -> str:
         ])
     for conflict in state.synthesis.updated_conflicts:
         rows.append(_line("已消解" if conflict.resolved else "分歧保留", conflict.conflict_id,
-                          conflict.topic, conflict.summary, conflict.current_impact, conflict.resolution_note))
+                          conflict.topic, f"更正为 {conflict.current_topic}" if conflict.current_topic else "",
+                          conflict.summary, conflict.current_impact, conflict.resolution_note))
     for key, refs in state.lost_support.items():
         rows.append(_line("支持变化", key, *refs))
     sources = [_line(key, text, state.source_groups.get(key, "")) for key, text in state.facts.items()]

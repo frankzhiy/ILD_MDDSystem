@@ -16,6 +16,7 @@
 | `llm/`、`configs/`、`tools/` | 统一模型客户端、调用断点、配置和工具适配 |
 | `schemas/comparison.py`、`schemas/admission.py`、`mdd_orchestrator/reasoning.py` | 候选比较、诊断准入及跨版本变化核对 |
 | `evaluation/radiology.py` | 已完成运行的独立影像评价，不参与临床会诊 |
+| `evaluation/paired_usage.py` | 从已发布配对离线核对行动、进展和调用用量 |
 
 ## 如何验证
 

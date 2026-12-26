@@ -33,6 +33,108 @@ def _claim(fact, guide=None):
                 cited_guidelines=[dict(chunk_id=guide, key_point="需综合判断")] if guide else [])
 
 
+def test_synthesis_distinguishes_missing_links_from_external_focus():
+    data = synthesis()
+    data["issues"][0].update(status="external", revisit="补录病程后")
+    with pytest.raises(ValueError, match="focus=I1.*null"):
+        Synthesis.model_validate(data)
+    data["focus"] = None
+    Synthesis.model_validate(data)
+    data["issues"][0]["linked"] = ["I2"]
+    with pytest.raises(ValueError, match="I1.*linked.*I2"):
+        Synthesis.model_validate(data)
+
+
+def test_renamed_finding_does_not_look_like_loss_of_all_its_evidence():
+    def hook(result, data, messages, info):
+        if "reviewed_stage" in result:
+            finding = _claim("S1")
+            finding.pop("priority")
+            finding["diagnosis"] = "原表述" if data["version"] == 1 else "更正后的表述"
+            result["synthesis"]["established_phenotype"] = finding
+        if "selected" in result and data["state"]["version"] == 1:
+            result.update(stop_reason="", revision="更正病变性质")
+        if "findings" in result and data["before"]:
+            assert data["after"]["prior_support_links"]["原表述"] == {
+                "still_cited": ["S1"], "no_longer_cited": [],
+            }
+            assert "lost_support" not in data["after"]
+        return result
+
+    trace = run("full", hook)
+    assert trace.metacognition.states[-1].lost_support == {"原表述": ["S1"]}
+    verify_trace(trace)
+
+
+def test_filling_citation_filename_is_not_a_clinical_revision():
+    retries = []
+
+    def hook(result, data, messages, info):
+        if "reviewed_stage" in result:
+            result["ordered_diagnoses"] = [_claim("S1", "chk-wf-01")]
+            if data["version"] == 2:
+                retries.extend(_replies(messages))
+                if retries:
+                    result["limits"] = ["原文不能确定起病时间。"]
+        if "selected" in result and data["state"]["version"] == 1:
+            result.update(stop_reason="", revision="澄清时间限制")
+        return result
+
+    model = models(hook)["chair"]
+
+    def chair(messages, info):
+        if "reviewed_stage" in info.output_tools[0].parameters_json_schema["properties"]:
+            data = json.loads(next(p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)))
+            if data["version"] == 1 and len(messages) == 1:
+                return _search()
+        return model.function(messages, info)
+
+    trace = run("full", hook, overrides={"chair": FunctionModel(chair)})
+    assert len(retries) == 1 and "实际修改" in retries[0]
+    verify_trace(trace)
+
+
+def test_renaming_an_issue_is_not_a_revision_but_correcting_a_finding_is():
+    retries = []
+
+    def hook(result, data, messages, info):
+        if "selected" in result and data["state"]["version"] == 1:
+            result.update(stop_reason="", revision="区分记录日期与实际起点")
+        if "reviewed_stage" in result and data["version"] == 2:
+            result["issues"][0]["question"] += "？"
+            retries.extend(_replies(messages))
+            if retries:
+                result["synthesis"]["confirmed_key_findings"] = ["只能确认首次记录日期。"]
+        return result
+
+    trace = run("full", hook)
+    assert len(retries) == 1 and "实际修改" in retries[0]
+    assert trace.metacognition.states[-1].changes == {"判断与行动条件": ["已确认所见"]}
+    MDDTrace.model_validate_json(trace.model_dump_json())
+
+
+def test_renaming_an_issue_cannot_be_credited_as_progress_after_reopening():
+    retries = []
+
+    def hook(result, data, messages, info):
+        if "reopen" in result and data["reviewed"]["version"] == 1:
+            return dict(reopen="复核记录日期对时序判断的影响")
+        if "reviewed_stage" in result and data["version"] == 2:
+            result["issues"][0]["question"] += "？"
+        if "findings" in result and data["before"]:
+            assert not data["after"]["changes"]
+            retries.extend(_replies(messages))
+            if not retries:
+                test = dict(verdict="成立", reason="已重写问题", sources=["S1"])
+                result["findings"][0].update(status="changed", relevance=test, validity=test, materiality=test)
+        return result
+
+    trace = run("full", hook)
+    assert len(retries) == 1 and "均未改变" in retries[0]
+    assert trace.metacognition.reviews[-1].results == {"F1": "unchanged"}
+    MDDTrace.model_validate_json(trace.model_dump_json())
+
+
 def test_guideline_retained_by_issue_after_diagnosis_withdrawn_then_released():
     received = []
 

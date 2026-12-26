@@ -37,7 +37,7 @@ class ObjectiveFinding(BaseModel):
 class DifferentialCandidate(BaseModel, extra="forbid"):
     """按已核对的鉴别依据排序的候选鉴别诊断条目。"""
 
-    diagnosis: str = Field(description="候选诊断或表型名称，使用标准化临床术语。")
+    diagnosis: str = Field(description="候选诊断或表型的简短规范名称，供逐对比较原样引用。依据、假设及未定细节分列在理由和局限中。")
     supporting_fact_ids: list[str] = Field(
         default_factory=list,
         description="支持该候选诊断的事实编号列表。",
@@ -74,7 +74,7 @@ class CrossSpecialtyQuery(BaseModel):
     target_specialty: Specialty = Field(
         description="目标专科：radiology / pulmonology / rheumatology / pathology。"
     )
-    question: str = Field(description="客观核查问题，不预设或诱导目标专科结论。")
+    question: str = Field(description="客观核查问题，不预设结论。向影像科只问部位、分布或具体征象，省略模式名称和编号。候选取舍由团队处理。")
     clinical_context: str = Field(description="发起该核查所依据的客观临床线索。")
 
 
@@ -173,10 +173,11 @@ class OpinionUpdate(BaseModel):
     )
 
     def apply(self, prior: SpecialistOpinion) -> SpecialistOpinion:
-        fields = self.model_dump(
-            exclude_none=True,
-            exclude={"withdrawn_findings", "objective_findings", "cited_guidelines"},
-        )
+        # 只有顶层的 None 表示沿用原意见。逐对比较中的 preferred=None 是明确的未分胜负。
+        fields = {
+            key: value for key, value in self
+            if value is not None and key not in {"withdrawn_findings", "objective_findings", "cited_guidelines"}
+        }
         if self.differential_diagnoses is not None and self.comparisons is None:
             fields["comparisons"] = []
         kept = [

@@ -85,7 +85,7 @@ class Stage3Assessment(BaseModel, extra="forbid"):
         return [gap for gap in self.gaps if gap.impact == "treatment"]
 
 
-ADMISSION_PROMPT = """仅第 3 阶段提交 admission，其他阶段留空。对每项 primary 分别在 cases 说明采用的诊断判据、
+ADMISSION_PROMPT = """仅第 3 阶段提交 admission，第 1、2 阶段填 null。对每项 primary 分别在 cases 说明采用的诊断判据、
 适用理由和患者事实，引用指南时填写可见的诊断片段编号。any_of 中列可替代路径，每条路径 all_of 列全必要条件。
 条件按肯定命题表述，分别给出所需方向 required 与实见状态 observed。明确存在或排除必须有患者实证，
 未查、受限、待回报均不能当作阴性。同源复述不能增加来源数。至少一条路径全部满足，含直接支持该病因的正向事实。
@@ -128,7 +128,7 @@ def validate_admission(
     """模型组装时校验内部关系，主持人和审计再传入本版实际上下文。空集合与未传入不同。"""
     if stage != 3:
         if admission is not None:
-            raise ValueError("仅 Stage 3 可以提交诊断准入评估")
+            raise ValueError("仅 Stage 3 可以提交诊断准入评估。第 1、2 阶段请将 admission 设为 null")
         return
     if admission is None:
         raise ValueError("Stage 3 必须提交主诊断成立依据 admission")

@@ -3,40 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.models import Model
 
-from agents import load_shared_mental_model
 from agents.specialist_runtime import (
     GuidelineRetriever,
     SpecialistRagDeps,
     SpecialistRecheckRunResult,
     SpecialistRunResult,
-    collect_opinion_fact_ids,
-    clinical_output,
-    fact_choices,
-    guideline_choices,
+    clinical_prompt,
     execute_guideline_search,
     infer_population_group,
-    managed_specialist_model,
-    resolve_effective_max_steps,
     run_clinical_recheck_session,
-    validate_fact_ids,
-    validate_guideline_citations,
-    validate_pending_status,
+    run_clinical_review_session,
 )
 from configs.llm_config import LLMConfig, LLMParams
-from llm.client import ProgressCallback, run_agent_sync
-from schemas.case_views import PulmonologyView, normalize_case_id
+from llm.client import ProgressCallback
+from schemas.case_views import PulmonologyView
 from schemas.mdd_state import TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
 from tools.ragflow.retrieve import (
     DiagnosticClinicalStage,
-    RagFlowRetriever,
     RetrievalResult,
     SpecialScenario,
 )
@@ -62,22 +52,8 @@ PulmonologyRunResult = SpecialistRunResult
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
 
-def _prompt_files(mode: Literal["initial", "recheck"] = "initial") -> tuple[str, ...]:
-    task_file = "initial_review.md" if mode == "initial" else "recheck_review.md"
-    return ("clinical_reasoning.md", "rag_tool.md", task_file)
-
-
-def _load_prompt_sections(mode: Literal["initial", "recheck"] = "initial") -> list[str]:
-    return [
-        (_PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
-        for filename in _prompt_files(mode)
-    ]
-
-
 def build_system_prompt(mode: Literal["initial", "recheck"] = "initial") -> str:
-    """拼接全队静态规约与呼吸科模块化提示词（临床推理 + RAG 工具 + 任务要求）。"""
-    sections = [load_shared_mental_model(), *_load_prompt_sections(mode)]
-    return "\n\n".join(sections)
+    return clinical_prompt(_PROMPTS_DIR, mode)
 
 
 def _register_rag_tool(agent: Agent[SpecialistRagDeps, Any]) -> None:
@@ -111,46 +87,6 @@ def _register_rag_tool(agent: Agent[SpecialistRagDeps, Any]) -> None:
         )
 
 
-def _pulmonology_fact_ids(view: PulmonologyView) -> list[str]:
-    return [fact.fact_id for fact in view.clinical_facts]
-
-
-def _build_agent(
-    model: Model,
-    *,
-    valid_fact_ids: Sequence[str],
-    pending: dict[str, str],
-    retries: int,
-) -> Agent[SpecialistRagDeps, SpecialistOpinion]:
-    agent = Agent(
-        model=model,
-        deps_type=SpecialistRagDeps,
-        output_type=SpecialistOpinion,
-        capabilities=[clinical_output("pulmonology"), fact_choices(valid_fact_ids), guideline_choices()],
-        system_prompt=build_system_prompt("initial"),
-        retries=retries,
-    )
-    _register_rag_tool(agent)
-
-    @agent.output_validator
-    def _validate_outputs(
-        ctx: RunContext[SpecialistRagDeps],
-        output: SpecialistOpinion,
-    ) -> SpecialistOpinion:
-        if output.pattern_candidates:
-            raise ModelRetry("请仅登记本科鉴别与事实，不另行提名影像模式")
-        validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
-        validate_pending_status(validated, pending)
-        validate_fact_ids(
-            collect_opinion_fact_ids(validated),
-            valid_fact_ids,
-            context_label="呼吸科视图",
-        )
-        return validated
-
-    return agent
-
-
 def run_pulmonology_review(
     case_id: str,
     view: PulmonologyView,
@@ -161,45 +97,19 @@ def run_pulmonology_review(
     max_steps: int | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> PulmonologyRunResult:
-    """执行呼吸专科独立初评，返回强校验 SpecialistOpinion 与 RAG 检索记录。"""
-    case_id = normalize_case_id(case_id)
-    with managed_specialist_model("pulmonology", model, config) as (
-        resolved_model,
-        params,
-    ):
-        effective_max_steps = resolve_effective_max_steps("pulmonology", params, max_steps)
-
-        agent = _build_agent(
-            resolved_model,
-            valid_fact_ids=_pulmonology_fact_ids(view),
-            pending={f.fact_id: f.content for f in view.clinical_facts if f.polarity == "pending"},
-            retries=params.max_retries,
-        )
-        user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
-        population_group = infer_population_group(view.base_anchors.age)
-
-        cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
-        with cm as active_retriever:
-            deps = SpecialistRagDeps(
-                retriever=active_retriever,
-                population_group=population_group,
-            )
-            run_result = run_agent_sync(
-                agent,
-                user_prompt,
-                deps=deps,
-                model_settings=params.model_settings(),
-                usage_limits=UsageLimits(request_limit=effective_max_steps),
-                on_progress=on_progress,
-                label="pulmonology",
-            )
-
-    opinion = run_result.output.model_copy(
-        update={"case_id": case_id, "specialty": "pulmonology"}
-    )
-    return PulmonologyRunResult(
-        opinion=opinion,
-        retrieval_trace=list(deps.retrieval_trace),
+    """执行呼吸科独立初评。"""
+    return run_clinical_review_session(
+        role="pulmonology",
+        case_id=case_id,
+        view=view,
+        context_label="呼吸科视图",
+        system_prompt=build_system_prompt("initial"),
+        register_tools=_register_rag_tool,
+        model=model,
+        config=config,
+        retriever=retriever,
+        max_steps=max_steps,
+        on_progress=on_progress,
     )
 
 
@@ -220,13 +130,11 @@ def run_pulmonology_recheck(
     return run_clinical_recheck_session(
         role="pulmonology",
         case_id=case_id,
-        age=view.base_anchors.age,
-        view_json=view.model_dump_json(indent=2),
+        view=view,
         prior_opinion=prior_opinion,
         queries=queries,
         system_prompt=build_system_prompt("recheck"),
         register_tools=_register_rag_tool,
-        valid_fact_ids=_pulmonology_fact_ids(view),
         prior_retrieval_trace=prior_retrieval_trace,
         model=model,
         config=config,

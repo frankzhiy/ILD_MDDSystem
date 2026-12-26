@@ -45,7 +45,7 @@ def initial():
 def test_complete_pairwise_coverage_cycles_and_unavailable_facts():
     entries = [PairComparison(**p) for p in pairs(NAMES)]
     check_pairs(NAMES, entries, ["CT1", "CT2", "CT3"])
-    with pytest.raises(ValueError, match="缺少"):
+    with pytest.raises(ValueError, match="缺少.*P2.*P3"):
         check_pairs(NAMES, entries[:-1])
     with pytest.raises(ValueError, match="重复"):
         check_pairs(NAMES, entries + [entries[0]])
@@ -56,8 +56,23 @@ def test_complete_pairwise_coverage_cycles_and_unavailable_facts():
         check_pairs(NAMES, entries)
     with pytest.raises(ValueError, match="区分依据"):
         PairComparison(**(pairs(NAMES)[0] | dict(common_ids=["CT1"], left_ids=[])))
-    with pytest.raises(ValueError, match="重复"):
+    with pytest.raises(ValueError, match="重复.*CT1"):
         PairComparison(**(pairs(NAMES)[0] | dict(common_ids=["CT1"])))
+
+
+def test_no_preference_still_needs_a_reason():
+    data = pairs(NAMES)[0] | dict(preferred="")
+    with pytest.raises(ValueError, match="未决条件"):
+        PairComparison(**data)
+    assert PairComparison(**data, unresolved=["关键检查尚未完成"]).preferred is None
+
+
+def test_esophageal_diameter_percentile_is_not_a_pattern():
+    check_pattern_question("食管短轴内切径（P90分别为 8.0/9.0 mm）", [])
+    check_pattern_question("P90 10 毫米", [])
+    for text in ("P90 是新增候选吗？", "P03 10 mm", "P90 10 mm，应改判为 P4 吗？"):
+        with pytest.raises(ValueError, match="影像候选编号"):
+            check_pattern_question(text, [])
 
 
 def test_common_finding_is_not_two_independent_primary_diagnoses():
@@ -76,6 +91,10 @@ def test_no_reranking_on_a_tie_or_referencing_a_withdrawn_observation():
     assert EvidenceSynthesis(**data).selected_pattern(rad, ["CT1", "CT2"]).pattern == "NSIP型"
     with pytest.raises(ValueError, match="不可见"):
         EvidenceSynthesis(**data).selected_pattern(rad, ["CT1"])
+    # 两项共同相容的影像所见加病史，不能替代改排所需的形态区分依据。
+    indirect = comparison | dict(left_ids=["H1"], common_ids=["CT2"])
+    with pytest.raises(ValueError, match="直接图像观察"):
+        EvidenceSynthesis(**(data | dict(pattern_comparisons=[indirect]))).selected_pattern(rad, ["CT1", "CT2", "H1"])
     comparison.update(preferred=None, unresolved=["不能区分"])
     with pytest.raises(ValueError, match="改动初评首选"):
         EvidenceSynthesis(**data).selected_pattern(rad, ["CT1", "CT2"])
@@ -213,11 +232,22 @@ def test_stage3_end_to_end_with_admission_only_guideline_and_explicit_deferral(m
 
 def test_whole_mixed_options_can_be_compared_by_name_or_id_without_splitting_or_joining():
     options = [SimpleNamespace(label="混合型（UIP型 + NSIP型）"), SimpleNamespace(label="OP型")]
-    for text in ("P1 和 P2 的区别？", "混合型（UIP型 + NSIP型）与 OP 型有哪些不同？"):
+    for text in ("P1 和 P2 的区别？", "混合型（UIP型 + NSIP型）与 OP 型有哪些不同？",
+                 "P1 为混合型，与 P2 的区别？", "混合型 P1 的两个区域都能观察，P2 依据不足",
+                 "混合型（UIP型 + NSIP型）相对 OP 型有哪些不足？", "UIP合并NSIP样混合模式"):
         check_pattern_question(text, options)
-    for text in ("P1+P2 这个模式如何？", "是 UIP 还是 NSIP？", "P03 的分布呢？"):
+    for text in ("P1+P2 这个模式如何？", "是 UIP 还是 NSIP？", "P03 的分布呢？",
+                 "P1 是混合型，单列 NSIP 和 UIP 如何？", "UIP+NSIP 与 OP+NSIP", "P1合并P2"):
         with pytest.raises(ValueError):
             check_pattern_question(text, options)
+    separate = [SimpleNamespace(label="UIP型"), SimpleNamespace(label="OP型")]
+    check_pattern_question("P1 和 P2 尚不能区分。上叶另见混合型肺气肿。", separate)
+    check_pattern_question("比较 P1 与 P2，初评没有提名混合模式。", separate)
+    check_pattern_question("UIP 和 NSIP 的混合型", options)
+    with pytest.raises(ValueError):
+        check_pattern_question("请看 P1 和 P2 的混合型", separate)
+    with pytest.raises(ValueError):
+        check_pattern_question("请看 UIP 和 OP 的混合型", separate)
 
 
 def test_abstention_requires_explicit_loss_of_every_candidate_not_a_tie():

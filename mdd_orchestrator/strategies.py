@@ -112,7 +112,8 @@ def validate_tasks(tasks, *, shared, enabled, issue_ids, history, judgment=None,
             not fact_task(t) or t.owner not in ("radiology", "pathology") or
             set(t.reassess_by) - set(shared.active_specialties)
         ):
-            raise ValueError("仅影像或书面病理的核查实证可转交已参会的临床专科")
+            raise ValueError(f"任务 {t.id}（{t.method}，{t.owner}）的 reassess_by 不可执行。"
+                             "仅影像科或病理科的 verify 任务可将实证转交参会的临床专科，分析任务请留空")
         if (t.quantitative_only or t.required_ct_view) and not (fact_task(t) and t.owner == "radiology"):
             raise ValueError("只有影像核查可指定调阅和测量条件")
         if t.quantitative_only and not shared.ct_quant:

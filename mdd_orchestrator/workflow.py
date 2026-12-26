@@ -794,19 +794,7 @@ def run_mdd_workflow(
             )
             retrieval_traces.setdefault("chair", []).extend(arb_res.retrieval_trace)
 
-            can_dispatch = shared.max_rounds is None or round_idx <= shared.max_rounds
-            active_set = set(shared.active_specialties)
-            dispatched = (
-                [
-                    q
-                    for q in arb_res.plan.dispatched_queries
-                    if q.target_specialty in active_set
-                    and not (q.target_specialty == "radiology" and not shared.has_hrct)
-                ]
-                if can_dispatch
-                else []
-            )
-            dispatched = _fill_radiology_context(dispatched, shared)
+            dispatched = _fill_radiology_context(arb_res.plan.dispatched_queries, shared)
             all_responses, pass2_probes = _dispatch_recheck_batch(
                 dispatched,
                 views=views,

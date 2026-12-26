@@ -152,12 +152,12 @@ def format_quant_for_prompt(record: CTQuantRecord) -> str:
             "3. 胸段食管分段口径（短轴内切径 / 等效圆径）：",
             (
                 f"  - 上中段（胸段上 2/3）：短轴中位数 {esophagus.upper_mid.inscribed_median_mm:.1f} mm，"
-                f"P90 {esophagus.upper_mid.inscribed_p90_mm:.1f} mm，最大 {esophagus.upper_mid.inscribed_max_mm:.1f} mm"
+                f"第90百分位数 {esophagus.upper_mid.inscribed_p90_mm:.1f} mm，最大 {esophagus.upper_mid.inscribed_max_mm:.1f} mm"
                 f"（等效圆最大 {esophagus.upper_mid.equiv_max_mm:.1f} mm，z={esophagus.upper_mid.max_slice_z}）"
             ),
             (
                 f"  - 近膈肌下段（胸段下 1/3）：短轴中位数 {esophagus.lower_third.inscribed_median_mm:.1f} mm，"
-                f"P90 {esophagus.lower_third.inscribed_p90_mm:.1f} mm，最大 {esophagus.lower_third.inscribed_max_mm:.1f} mm"
+                f"第90百分位数 {esophagus.lower_third.inscribed_p90_mm:.1f} mm，最大 {esophagus.lower_third.inscribed_max_mm:.1f} mm"
                 f"（等效圆最大 {esophagus.lower_third.equiv_max_mm:.1f} mm，z={esophagus.lower_third.max_slice_z}）"
             ),
         ]

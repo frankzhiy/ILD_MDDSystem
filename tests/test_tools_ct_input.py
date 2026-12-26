@@ -563,6 +563,11 @@ def test_spatial_conflict_isolated_only_for_supplemental_image(tmp_path, monkeyp
             events.append(("close", self.ref))
 
     monkeypatch.setattr("tools.ct_input.CTReadSession", Reader)
+    import sys
+    from types import SimpleNamespace
+
+    releases = []
+    monkeypatch.setitem(sys.modules, "mlx.core", SimpleNamespace(clear_cache=lambda: releases.append(len(events))))
     with open_ct_session(tmp_path) as session:
         primary = session.series_info.parameters.reference
         other, = session.series_info.alternatives
@@ -576,6 +581,7 @@ def test_spatial_conflict_isolated_only_for_supplemental_image(tmp_path, monkeyp
         session.release_reader()
         session.release_reader()
         assert events == [("open", primary), ("close", primary)]
+        assert releases == [2]
         with pytest.raises(RuntimeError):
             session.select_primary(other.reference)
         with pytest.raises(InvalidInputError, match="other"):

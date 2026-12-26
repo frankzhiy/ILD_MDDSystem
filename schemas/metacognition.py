@@ -39,7 +39,7 @@ class Issue(Record):
     status: Literal["open", "resolved", "external", "redirected"]
     reason: NonBlank
     sources: list[NonBlank] = Field(default_factory=list)
-    linked: list[NonBlank] = Field(default_factory=list, description="前后关联的问题编号")
+    linked: list[NonBlank] = Field(default_factory=list, description="本版 issues 中与本问题关联的问题编号")
     revisit: str = Field(default="", description="留待外部资料时须说明何时重评")
 
     @model_validator(mode="after")
@@ -57,7 +57,7 @@ class Uptake(Record):
 
 class Synthesis(Record):
     """当前临床判断。工作诊断由程序从 ordered_diagnoses 的第一主诊断投影。"""
-    focus: NonBlank | None = Field(description="当前最重要问题的编号，可空")
+    focus: NonBlank | None = Field(description="当前最重要的 open 问题编号。仅待外部资料或无须继续时填 null。")
     issues: list[Issue]
     synthesis: EvidenceSynthesis
     admission: Stage3Assessment | None = None
@@ -76,11 +76,14 @@ class Synthesis(Record):
     @model_validator(mode="after")
     def consistency(self):
         ids = {row.id for row in self.issues}
-        if len(ids) != len(self.issues) or (self.focus and self.focus not in ids):
-            raise ValueError("问题编号重复或目标未指向本版问题")
+        if len(ids) != len(self.issues):
+            raise ValueError("本版 issues 中的问题编号不能重复")
+        active = [row.id for row in self.issues if row.status == "open"]
+        if self.focus is not None and self.focus not in active:
+            raise ValueError(f"focus={self.focus} 不是本版开放问题。请从 {active} 选择，或填 null")
         for row in self.issues:
-            if set(row.linked) - ids or (row.id == self.focus and row.status != "open"):
-                raise ValueError("关联编号须存在，目标只能指向待处理的问题")
+            if unknown := set(row.linked) - ids:
+                raise ValueError(f"{row.id} 的 linked 引用了本版 issues 中不存在的编号 {sorted(unknown)}")
         primary = [d for d in self.ordered_diagnoses if d.priority == "primary"]
         if len(set(self.action_items)) != len(self.action_items):
             raise ValueError("后续项目不可重复")

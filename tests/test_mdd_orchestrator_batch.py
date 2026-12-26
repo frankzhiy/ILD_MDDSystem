@@ -59,6 +59,33 @@ def test_image_batch_restores_interrupted_case_and_isolates_runs(cohort, monkeyp
     assert len(starts) == count
 
 
+def test_selected_pair_resumes_only_missing_group(cohort, tmp_path, monkeypatch):
+    calls = entry._offline(monkeypatch)
+    run = cli.run_mdd_workflow
+
+    def interrupt(**kwargs):
+        if kwargs["ablation_mode"] == "full":
+            raise KeyboardInterrupt
+        return run(**kwargs)
+
+    args = [*cohort, "--pair", "usual", "full", "--limit", "1"]
+    monkeypatch.setattr(cli, "run_mdd_workflow", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        batch.main(args)
+    for flags in (["--paired"], ["--pair", "full", "usual"], ["--mode", "usual"]):
+        with pytest.raises(ValueError, match="批量断点"):
+            batch.main([*cohort, *flags, "--resume"])
+    monkeypatch.setattr(cli, "run_mdd_workflow", run)
+    batch.main([*args, "--resume"])
+    batch.main([*args, "--resume"])
+    first, second = entry._index(tmp_path)
+    assert calls == ["usual", "full"]
+    assert first["pair_id"] == second["pair_id"] != ""
+    assert first["run_id"] != second["run_id"]
+    with pytest.raises(SystemExit):
+        batch.main([*cohort, "--pair", "full", "full"])
+
+
 def test_batch_requires_images(cohort, monkeypatch):
     monkeypatch.setattr(cli, "_find_matching_dicom", lambda path: None)
     with pytest.raises(SystemExit):

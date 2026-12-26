@@ -109,6 +109,19 @@ def test_sparse_case_allows_empty_differential_diagnoses() -> None:
     assert not hasattr(opinion, "confirmed_evidences")
 
 
+@pytest.mark.parametrize("coexisting", [False, True])
+def test_recheck_preserves_explicit_null_preference(coexisting):
+    prior = _make_valid_opinion()
+    revised = OpinionUpdate(
+        differential_diagnoses=[dict(diagnosis=d, rationale="待鉴别") for d in ("甲", "乙")],
+        comparisons=[dict(left="甲", right="乙", preferred=None, coexisting=coexisting,
+                          unresolved=[] if coexisting else ["需补充观察"],
+                          left_ids=["S1"], right_ids=["S2"], rationale="各有依据", reconsider_if="新证据")],
+    ).apply(prior)
+    pair, = revised.comparisons
+    assert pair.preferred is None and pair.coexisting is coexisting
+
+
 def test_recheck_replaces_only_retracted_observations_and_preserves_evidence():
     prior = _make_valid_opinion()
     assert OpinionUpdate().apply(prior) == prior

@@ -3,6 +3,9 @@
 import pytest
 from pydantic_ai import ModelRetry
 
+from agents.pathology_agent import run_pathology_review
+from agents.pulmonology_agent import run_pulmonology_review
+from agents.rheumatology_agent import run_rheumatology_review
 from agents.specialist_runtime import (
     SpecialistRagDeps,
     execute_guideline_search,
@@ -10,8 +13,24 @@ from agents.specialist_runtime import (
     validate_pending_status,
     validate_recheck_output,
 )
+from schemas.case_views import BaseAnchors, ClinicalFact, PathologyView, PulmonologyView
 from schemas.mdd_state import QueryResponse, RecheckDraft, TargetedQuery
 from schemas.specialist_opinion import SpecialistOpinion
+
+
+def test_shared_review_keeps_clinical_and_pathology_views_separate(monkeypatch):
+    def forbidden(*args):
+        pytest.fail("视图不符时不得创建模型")
+
+    monkeypatch.setattr("agents.specialist_runtime.managed_specialist_model", forbidden)
+    anchors = BaseAnchors(age="50岁")
+    report = ClinicalFact(fact_id="H1", content="病理所见。", polarity="positive", source_field="histology")
+    pathology = PathologyView(base_anchors=anchors, pathology_facts=[report])
+    for review in (run_pulmonology_review, run_rheumatology_review):
+        with pytest.raises(ValueError, match="视图"):
+            review("P", pathology)
+    with pytest.raises(ValueError, match="视图"):
+        run_pathology_review("P", PulmonologyView(base_anchors=anchors))
 
 
 @pytest.mark.parametrize("age", [None, "", "年龄未知", "16岁或20岁", "-4岁"])

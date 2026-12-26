@@ -122,9 +122,7 @@ def read_published_trace(directory: Path, case_id: str, mode: str) -> MDDTrace:
     html = research.read_text(encoding="utf-8")
     images = _published_images(trace, html)
     if (
-        trace.case_id != case_id or trace.decision.case_id != case_id or trace.case_views.case_id != case_id
-        or trace.ablation_mode != mode or trace.decision.ablation_mode != mode
-        or trace.metrics.ablation_mode != mode or format_run_stem(trace) != directory.name
+        trace.case_id != case_id or trace.ablation_mode != mode or format_run_stem(trace) != directory.name
         or MDDDecision.model_validate_json(decision.read_bytes()) != trace.decision
         or clinical.read_text(encoding="utf-8") != render_clinical_html(trace)
         or html != render_mdd_html(trace, images=images)

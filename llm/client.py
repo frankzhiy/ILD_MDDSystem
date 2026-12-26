@@ -297,6 +297,7 @@ def run_agent_sync(
     on_progress: ProgressCallback | None = None,
     label: str | None = None,
     validated_type: type | None = None,
+    on_restore: Callable[[OutputT], None] | None = None,
 ) -> AgentRunResult[OutputT]:
     """统一同步执行 Agent：支持流式的模型自动启用 SSE 流式接收、轻度进度回调与单步断流续跑。"""
     run_t0 = time.perf_counter()
@@ -338,6 +339,8 @@ def run_agent_sync(
         if path.is_file():
             saved = journal.read(path, label)
             output = saved.restore(result_type, deps)
+            if on_restore is not None:
+                on_restore(output)
             recorder = _ACTIVE_USAGE_RECORDER.get()
             shared = saved.owner if saved.owner != journal.mode else None
             if recorder is not None:

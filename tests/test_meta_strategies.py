@@ -200,6 +200,13 @@ def test_unexecutable_or_disallowed_task_never_reaches_the_model(change):
         run([task("hypothesize")], {}, enabled=enabled)
 
 
+def test_radiology_analysis_cannot_forward_inferences_as_verified_facts():
+    comparison = task("differentiate", id="b", owner="radiology", sources=["CT1"],
+                      hypotheses=["方向甲", "方向乙"], reassess_by=["pulmonology"])
+    with pytest.raises(ValueError, match="任务 b.*differentiate.*reassess_by.*verify"):
+        run([comparison], {})
+
+
 def test_real_recheck_mixed_targets_and_dependent_reader_only_receive_verified_reply():
     session = _StubCTSession()
     state = make_state()

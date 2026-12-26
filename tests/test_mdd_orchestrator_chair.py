@@ -1521,7 +1521,7 @@ def test_merge_inherits_all_components_of_the_radiology_mixed_pattern():
     assert result.selected_pattern(state.initial_opinions["radiology"]).components == ["UIP型", "BIP型"]
 
 
-@pytest.mark.parametrize("scenario", ["upgrade", "transfer", "merge", "repeated"])
+@pytest.mark.parametrize("scenario", ["upgrade", "transfer", "merge", "repeated", "revised", "other_role"])
 def test_arbitration_distinguishes_new_tasks_from_duplicate_calls(scenario):
     from schemas.mdd_state import ArbitrationRoundRecord, QueryResponse, TargetedQuery
 
@@ -1537,6 +1537,13 @@ def test_arbitration_distinguishes_new_tasks_from_duplicate_calls(scenario):
         state.arbitration_rounds = [
             ArbitrationRoundRecord(round_index=1, dispatched_queries=[query], responses=[old])
         ]
+    if scenario in {"revised", "other_role"}:
+        state.current_round = 2
+        state.max_rounds = None
+        role = "radiology" if scenario == "revised" else "pulmonology"
+        updated = state.latest_opinions[role].model_copy(update={"clinical_summary": "复核后已更正原判断。"})
+        state.latest_opinions[role] = updated
+        state.arbitration_rounds.append(ArbitrationRoundRecord(round_index=2, opinion_updates={role: updated}))
     current = query.model_copy(update={
         "query_id": "new", "intent": "verify_conflict" if scenario == "upgrade" else "consult",
         "reassess_by": ["pulmonology"],
@@ -1556,8 +1563,10 @@ def test_arbitration_distinguishes_new_tasks_from_duplicate_calls(scenario):
     res = run_chair_arbitration(state, age="65岁", model=FunctionModel(respond),
                                 config=LLMParams(max_steps=3), retriever=_StubRetriever(_make_retrieval_result()))
     sent = res.plan.dispatched_queries
-    if scenario == "repeated":
+    if scenario in {"repeated", "other_role"}:
         assert not sent
+    elif scenario == "revised":
+        assert sent == [current]
     elif scenario == "transfer":
         assert len(sent) == 1 and sent[0].target_specialty == "pulmonology"
         assert "CT1" in sent[0].objective_context and "已证实" in sent[0].objective_context

@@ -9,8 +9,8 @@ from itertools import count
 from typing import Callable
 
 from pydantic_ai import Agent, ModelRetry, UsageLimits
-
 from pydantic_ai.capabilities import PrepareOutputTools
+from pydantic_core import to_jsonable_python
 
 from agents.specialist_runtime import (
     collect_valid_chunks_by_id,
@@ -26,7 +26,7 @@ from mdd_orchestrator.chair import (
 from mdd_orchestrator.strategy_materials import digest, role_sources, shared_facts, source_groups
 from schemas.clinical_text import check_clinical_text
 from schemas.admission import ADMISSION_PROMPT
-from mdd_orchestrator.reasoning import changes_since, check_synthesis
+from mdd_orchestrator.reasoning import changes_since, check_synthesis, clinical_content
 from schemas.mdd_state import GlobalEvidenceGap, MergedEvidenceSummary
 from schemas.metacognition import (
     Choice, CompareChoice, Inspection, MetaAudit, Reopen, Review,
@@ -99,18 +99,12 @@ def _claims(state):
 
 
 def lost_support(previous, current):
+    """保存旧名称与事实编号之间不再出现的链接，供原始记录逐项回放。"""
     if previous is None:
         return {}
     now = _claims(current)
     return {name: sorted(lost) for name, ids in _claims(previous).items()
             if (lost := ids - now.get(name, set()))}
-
-
-def _clinical_content(state):
-    return state.model_dump(include={
-        "synthesis", "ordered_diagnoses", "opposing_fact_ids", "comparisons", "admission", "limits", "plan_if_stop",
-        "reviewed_stage", "action_items", "issues",
-    })
 
 
 def uptake_targets(activities):
@@ -120,7 +114,7 @@ def uptake_targets(activities):
 def validate_state(row, previous, activities, active, facts, source_ids, *, revision=False):
     if previous:
         _check_ids([i.id for i in previous.issues], [i.id for i in row.issues], "不得删除旧问题，需保留去向。")
-        if revision and _clinical_content(row) == _clinical_content(previous):
+        if revision and clinical_content(row) == clinical_content(previous):
             raise ValueError("修订须实际修改受影响的判断或限制，并说明理由")
     required = sorted(uptake_targets(activities))
     if sorted((u.activity_id, u.issue_id) for u in row.uptake) != required:
@@ -128,7 +122,7 @@ def validate_state(row, previous, activities, active, facts, source_ids, *, revi
     # 直接进入纪要的临床文字须在模型仍可修订时检查。
     check_clinical_text(" ".join([
         *row.action_items, *(c.diagnosis for c in row.ordered_diagnoses),
-        *(text for c in row.synthesis.updated_conflicts for text in (c.topic, c.current_impact)
+        *(text for c in row.synthesis.updated_conflicts for text in (c.clinical_topic, c.current_impact)
           if not c.resolved and (c.current_impact or c.is_core)),
     ]))
     for issue in row.issues:
@@ -153,9 +147,7 @@ def validate_review(review, current, previous):
     for finding in review.findings:
         if (finding.status == "initial") != (previous is None):
             raise ValueError("仅首版标 initial，首版无需评估进展")
-        if (previous and finding.status == "changed"
-                and _clinical_content(current) == _clinical_content(previous)
-                and current.facts == previous.facts):
+        if finding.status == "changed" and not current.changes:
             raise ValueError("当前判断、事实与限制均未改变，不可仅凭收到答复认定变化")
         for test in [finding, finding.relevance, finding.validity, finding.materiality]:
             if test:
@@ -253,7 +245,17 @@ def _activity_input(item, signed_at):
 
 
 def _judgment(state):
-    return state.model_dump(exclude={"facts", "source_ids", "source_groups"}) if state else None
+    if state is None:
+        return None
+    row = state.model_dump(exclude={"facts", "source_ids", "source_groups", "lost_support"})
+    if state.lost_support:
+        cited = set().union(*_claims(state).values())
+        row["prior_support_links"] = {
+            name: {"still_cited": sorted(cited.intersection(ids)),
+                   "no_longer_cited": sorted(set(ids) - cited)}
+            for name, ids in state.lost_support.items()
+        }
+    return row
 
 
 def prior_sources(previous, facts):
@@ -357,6 +359,7 @@ class Team:
         snapshots = self.paired.meta_snapshots if self.paired and share else None
         if snapshots is not None and key in snapshots:
             result, traces, call = deepcopy(snapshots[key])
+            validate(result, traces)
             self.calls.append(call)
         else:
             deps = SpecialistRagDeps(self.retriever, infer_population_group(self.shared.base_anchors.age))
@@ -382,6 +385,7 @@ class Team:
                     result = run_agent_sync(
                         agent, user, deps=deps, model_settings=params.model_settings(),
                         usage_limits=UsageLimits(request_limit=limit), label=label, on_progress=self.on_progress,
+                        on_restore=lambda value: validate(value, deps.retrieval_trace),
                     ).output
             traces = deps.retrieval_trace
             if snapshots is not None:
@@ -389,7 +393,6 @@ class Team:
                 snapshots[key] = deepcopy((result, traces, last.model_copy(update={
                     "shared_from": last.shared_from or self.shared.ablation_mode, "restored": False,
                 })))
-        validate(result, traces)  # 断点/快照也须按当前可见范围核对
         if traces:
             self.state["retrieval_traces_by_role"].setdefault(role, []).extend(traces)
         return result
@@ -412,7 +415,8 @@ class Team:
                    "return_from_final": reopened}
         if previous:
             payload["outstanding_conditions"] = self.outstanding()
-        prompt = _load_chair_prompt("meta_synthesis.md", "pattern_review.md", "comparison.md") + "\n" + ADMISSION_PROMPT
+        prompt = _load_chair_prompt("meta_synthesis.md", "conflict_record.md", "support_changes.md",
+                                    "pattern_review.md", "comparison.md") + "\n" + ADMISSION_PROMPT
         if any(a.task.method == "premise" for a in recent):
             prompt += "\n恢复原文后分别说明排序、成立条件与行动条件如何依赖撤去的前提。假定撤去不证明前提错误。"
         if recent:
@@ -430,15 +434,16 @@ class Team:
             projected = {**records, "chair": [*records.get("chair", ()), *new_traces]}
             guides = passages(shared, self.audit.activities, row, self.audit.reopened, projected, previous=previous)
             visible = guides.keys() & (board["guidelines"].keys() | collect_valid_chunks_by_id(new_traces).keys())
-            validate_state(row, previous, recent, shared.active_specialties, board["facts"],
-                           visible_sources(shared, self.audit.activities, board["facts"], visible, previous),
-                           revision=bool(correction))
-            check_synthesis(row, shared, board["facts"], {k: guides[k] for k in visible}, board["source_groups"])
             for claim in [*row.ordered_diagnoses, synthesis.established_phenotype]:
                 if claim:
                     _check_ids([c.chunk_id for c in claim.cited_guidelines], visible, "诊断指南")
                     claim.cited_guidelines = validate_guideline_citation_items(
                         claim.cited_guidelines, [*traces, *new_traces])
+            # 回填正式文献名后再比较临床内容，避免把引用格式差异计为修订。
+            validate_state(row, previous, recent, shared.active_specialties, board["facts"],
+                           visible_sources(shared, self.audit.activities, board["facts"], visible, previous),
+                           revision=bool(correction))
+            check_synthesis(row, shared, board["facts"], {k: guides[k] for k in visible}, board["source_groups"])
             if primary := next((c for c in row.ordered_diagnoses if c.priority == "primary"), None):
                 check_clinical_text(primary.rationale)
             validate_patient_description(shared.base_anchors.sex, row.plan_if_stop,
@@ -458,7 +463,8 @@ class Team:
     def inspect(self, board, current, previous):
         payload = {**board, "before": _judgment(previous), "after": _judgment(current)}
         row = self.ask(
-            "independent", f"independent:review:{current.version}", _load_chair_prompt("meta_review.md"),
+            "independent", f"independent:review:{current.version}",
+            _load_chair_prompt("meta_review.md", "conflict_record.md", "support_changes.md"),
             payload, Inspection, lambda value, _: validate_review(value, current, previous),
             capabilities=[reference_choices("sources", choices=current.source_ids)], share=previous is None,
         )
@@ -484,6 +490,7 @@ class Team:
                   "外部资料才能解决的部分单独暂缓，交代重评条件。"
                   "在原判断及既定安排成立的前提下，可把落实时机、注意事项写入 handoff。"
                   "若原事实有误或临床取舍需要改变，不能用 handoff 代替修订。")
+        prompt += "\n" + _load_chair_prompt("conflict_record.md", "support_changes.md") + "\n"
         if remaining is None:
             prompt += ("remaining_batches 为空表示未设行动批次数量上限。"
                        "根据现有证据和已做工作的实际收益决定何时结束。"
@@ -518,7 +525,7 @@ class Team:
                        "标记 resource_limited，逐项保留局限。若本版存在必须修正的错误、遗漏关键答复或不能安全交付，"
                        "在 blocked_by 中写明原因，中止交付。")
         if remaining != 0 and "verify" in enabled:
-            prompt += "影像核实可额外携带相关临床事实作为背景。实证转交在该任务指定 reassess_by。"
+            prompt += "影像核实可额外携带相关临床事实作为背景。仅在影像或病理的 verify 任务上用 reassess_by 转交核实的事实。"
         rejected, rejected_proposals, infeasible = [], [], set()
         limit = self.audit.budget.max_reselect
         for attempt in count() if limit is None else range(limit + 1):
@@ -629,7 +636,7 @@ class Team:
                 if limit is None:
                     # 同一次退回可在新取证、新答复或新判断后再次提出。不能将无法核销的退回视作安全结束。
                     key = digest([
-                        reopened.rstrip("。？！!? "), _clinical_content(current), current.facts,
+                        reopened.rstrip("。？！!? "), to_jsonable_python(clinical_content(current)), current.facts,
                         current.focus, self.outstanding(), len(audit.activities),
                         sorted({chunk.chunk_id for row in rows for chunk in row.chunks}),
                     ])

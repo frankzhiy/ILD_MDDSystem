@@ -7,17 +7,19 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import json
+from pathlib import Path
 import re
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.capabilities import PrepareOutputTools
 from pydantic_ai.models import Model
 
+from agents import load_shared_mental_model
 from configs.llm_config import LLMConfig, LLMParams, load_llm_config, load_llm_params
 from llm.client import ProgressCallback, close_model, create_model, current_exploration, run_agent_sync
-from schemas.case_views import normalize_case_id
+from schemas.case_views import ClinicalSharedView, PathologyView, normalize_case_id
 from schemas.clinical_text import check_clinical_text
 from schemas.mdd_state import RecheckDraft, SpecialistRecheckResult, TargetedQuery
 from schemas.specialist_opinion import GuidelineCitation, SpecialistOpinion, Specialty
@@ -386,6 +388,8 @@ def format_prior_opinion(opinion: SpecialistOpinion) -> str:
     data = opinion.model_dump(exclude_defaults=True)
     for n, finding in enumerate(data.get("objective_findings", []), 1):
         finding["序号"] = n
+    for key, candidate in zip(opinion.pattern_map, data.get("pattern_candidates", []), strict=True):
+        candidate["编号"] = key
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -531,17 +535,98 @@ def format_targeted_queries(queries: Sequence[TargetedQuery]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def clinical_prompt(directory: Path, mode: Literal["initial", "recheck"]) -> str:
+    """初评和复核共用本科的推理与检索说明，任务指令按阶段切换。"""
+    task = "initial_review.md" if mode == "initial" else "recheck_review.md"
+    files = ("clinical_reasoning.md", "rag_tool.md", task)
+    sections = [(directory / name).read_text(encoding="utf-8").strip() for name in files]
+    return "\n\n".join([load_shared_mental_model(), *sections])
+
+
+def _clinical_sources(role: Specialty, view: ClinicalSharedView | PathologyView) -> tuple[list[str], dict[str, str]]:
+    """初评与复核始终从同一专科视图取得事实范围和在途原文。"""
+    if role == "pathology" and isinstance(view, PathologyView):
+        facts = view.pathology_facts
+        if not any(f.polarity != "pending" for f in facts):
+            raise ValueError("PathologyView 不含已回报（非 pending）的肺/纵隔组织病理记录，病理科不应被激活")
+    elif role in ("pulmonology", "rheumatology") and isinstance(view, ClinicalSharedView):
+        facts = view.clinical_facts
+    else:
+        raise ValueError("临床与病理视图不可互换")
+    return [f.fact_id for f in facts], {f.fact_id: f.content for f in facts if f.polarity == "pending"}
+
+
+def run_clinical_review_session(
+    *,
+    role: Specialty,
+    case_id: str,
+    view: ClinicalSharedView | PathologyView,
+    context_label: str,
+    system_prompt: str,
+    register_tools: Callable[[Agent[SpecialistRagDeps, SpecialistOpinion]], None],
+    model: Model | None = None,
+    config: LLMConfig | LLMParams | None = None,
+    retriever: GuidelineRetriever | None = None,
+    max_steps: int | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> SpecialistRunResult:
+    """独立初评只使用本科视图、提示词和检索工具。"""
+    valid_fact_ids, pending = _clinical_sources(role, view)
+    case_id = normalize_case_id(case_id)
+    with managed_specialist_model(role, model, config) as (resolved_model, params):
+        effective_max_steps = resolve_effective_max_steps(role, params, max_steps)
+        agent = Agent(
+            model=resolved_model,
+            deps_type=SpecialistRagDeps,
+            output_type=SpecialistOpinion,
+            capabilities=[clinical_output(role), fact_choices(valid_fact_ids), guideline_choices()],
+            system_prompt=system_prompt,
+            retries=params.max_retries,
+        )
+        register_tools(agent)
+
+        @agent.output_validator
+        def _validate_outputs(
+            ctx: RunContext[SpecialistRagDeps],
+            output: SpecialistOpinion,
+        ) -> SpecialistOpinion:
+            if output.pattern_candidates:
+                raise ModelRetry("请仅登记本科鉴别与事实，不另行提名影像模式")
+            validated = validate_guideline_citations(output, ctx.deps.retrieval_trace)
+            validate_pending_status(validated, pending)
+            validate_fact_ids(collect_opinion_fact_ids(validated), valid_fact_ids, context_label=context_label)
+            return validated
+
+        user_prompt = f"case_id: {case_id}\n\n{view.model_dump_json(indent=2)}"
+        cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
+        with cm as active_retriever:
+            deps = SpecialistRagDeps(
+                retriever=active_retriever,
+                population_group=infer_population_group(view.base_anchors.age),
+            )
+            run_result = run_agent_sync(
+                agent,
+                user_prompt,
+                deps=deps,
+                model_settings=params.model_settings(),
+                usage_limits=UsageLimits(request_limit=effective_max_steps),
+                on_progress=on_progress,
+                label=role,
+            )
+
+    opinion = run_result.output.model_copy(update={"case_id": case_id, "specialty": role})
+    return SpecialistRunResult(opinion=opinion, retrieval_trace=deps.retrieval_trace)
+
+
 def run_clinical_recheck_session(
     *,
     role: Specialty,
     case_id: str,
-    age: str | None,
-    view_json: str,
+    view: ClinicalSharedView | PathologyView,
     prior_opinion: SpecialistOpinion,
     queries: Sequence[TargetedQuery],
     system_prompt: str,
     register_tools: Callable[[Agent[SpecialistRagDeps, SpecialistRecheckResult]], None],
-    valid_fact_ids: Sequence[str] | None = None,
     prior_retrieval_trace: Sequence[RetrievalResult] = (),
     model: Model | None = None,
     config: LLMConfig | LLMParams | None = None,
@@ -550,6 +635,7 @@ def run_clinical_recheck_session(
     on_progress: ProgressCallback | None = None,
 ) -> SpecialistRecheckRunResult:
     """执行临床专科受控解封复核的共用运行时。"""
+    valid_fact_ids, pending = _clinical_sources(role, view)
     if not queries:
         raise ValueError("queries 不能为空")
 
@@ -561,21 +647,11 @@ def run_clinical_recheck_session(
             model=resolved_model,
             deps_type=SpecialistRagDeps,
             output_type=RecheckDraft,
-            capabilities=[guideline_choices(prior_opinion)] + (
-                [fact_choices(valid_fact_ids)] if valid_fact_ids is not None else []
-            ),
+            capabilities=[guideline_choices(prior_opinion), fact_choices(valid_fact_ids)],
             system_prompt=system_prompt,
             retries=params.max_retries,
         )
         register_tools(agent)
-
-        fact_id_pool = list(valid_fact_ids) if valid_fact_ids is not None else None
-        view = json.loads(view_json)
-        pending = {
-            f["fact_id"]: f["content"]
-            for f in [*view.get("clinical_facts", []), *view.get("pathology_facts", [])]
-            if f["polarity"] == "pending"
-        }
 
         @agent.output_validator
         def _validate_outputs(
@@ -590,26 +666,23 @@ def run_clinical_recheck_session(
                 seen_chunk_ids=ctx.deps.seen_chunk_ids,
             )
             validate_pending_status(validated.updated_opinion, pending, validated.responses)
-            if fact_id_pool is not None:
-                all_fact_ids = [
-                    fid for resp in validated.responses for fid in resp.supporting_fact_ids
-                ] + collect_opinion_fact_ids(validated.updated_opinion)
-                validate_fact_ids(all_fact_ids, fact_id_pool)
+            all_fact_ids = [
+                fid for resp in validated.responses for fid in resp.supporting_fact_ids
+            ] + collect_opinion_fact_ids(validated.updated_opinion)
+            validate_fact_ids(all_fact_ids, valid_fact_ids)
             return validated
 
         user_prompt = (
             f"case_id: {case_id}\n\n"
-            f"clinical_record:\n{view_json}\n\n"
+            f"clinical_record:\n{view.model_dump_json(indent=2)}\n\n"
             f"prior_opinion:\n{format_prior_opinion(prior_opinion)}\n\n"
             f"targeted_queries:\n{format_targeted_queries(queries)}"
         )
-        population_group = infer_population_group(age)
-
         cm = nullcontext(retriever) if retriever is not None else RagFlowRetriever()
         with cm as active_retriever:
             deps = SpecialistRagDeps(
                 retriever=active_retriever,
-                population_group=population_group,
+                population_group=infer_population_group(view.base_anchors.age),
             )
             run_result = run_agent_sync(
                 agent,

@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 import re
+import sys
 from typing import Literal
 
 import numpy as np
@@ -931,6 +932,9 @@ class CTStudySession:
             self._reader.close()
             self._reader = None
             self._active = None
+            # 关闭卷后释放 MLX 保留的空闲缓冲区。命中磁盘缓存时不额外加载 Metal。
+            if mx := sys.modules.get("mlx.core"):
+                mx.clear_cache()
 
     def close(self) -> None:
         self.release_reader()

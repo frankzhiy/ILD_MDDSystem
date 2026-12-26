@@ -301,10 +301,14 @@ def _align_and_validate_conflicts(
             errors.append(exc.message)
         old = prev_by_id.get(conflict.conflict_id)
         if old is not None:
-            # 程序直接锁定既有分歧的 topic 与 is_core，避免因措辞微调打回整轮仲裁。
+            # 初始登记作为历史锚点。纠正同一分歧的事实表述时，当前影响随更正一起更新。
+            topic = conflict.current_topic or old.clinical_topic
+            impact = conflict.current_impact
+            if topic == old.clinical_topic and not impact:
+                impact = old.current_impact
             conflict = conflict.model_copy(update={
                 "topic": old.topic, "is_core": old.is_core,
-                "current_impact": conflict.current_impact or old.current_impact,
+                "current_topic": topic if topic != old.topic else None, "current_impact": impact,
             })
         by_id[conflict.conflict_id] = conflict
         aligned.append(conflict)
@@ -414,6 +418,19 @@ def reassessment_queries(
     return result
 
 
+def _current_answers(state: SharedMDDState) -> list[tuple[TargetedQuery, QueryResponse]]:
+    """每科只复用最近一次署名更新当轮及以后的答复。"""
+    answers = []
+    revised = set()
+    for rnd in reversed(state.arbitration_rounds):
+        replies = {(r.target_specialty, r.query_id): r for r in rnd.responses}
+        for query in rnd.dispatched_queries:
+            if query.target_specialty not in revised:
+                answers.append((query, replies[query.target_specialty, query.query_id]))
+        revised.update(rnd.opinion_updates)
+    return answers
+
+
 def run_chair_arbitration(
     state: SharedMDDState,
     *,
@@ -436,6 +453,7 @@ def run_chair_arbitration(
 
         board_ids = collect_board_fact_ids(state)
         clinical_ids = board_ids.intersection(state.source_facts)
+        answered = _current_answers(state)
         agent: Agent[SpecialistRagDeps, ChairArbitrationPlan] = Agent(
             model=resolved_model,
             deps_type=SpecialistRagDeps,
@@ -446,7 +464,7 @@ def run_chair_arbitration(
                 specialty_choices(state),
                 reference_choices("context_fact_ids", choices=clinical_ids),
             ],
-            system_prompt=_load_chair_prompt("arbitration.md", "pattern_review.md", "rag_tool.md"),
+            system_prompt=_load_chair_prompt("arbitration.md", "conflict_record.md", "pattern_review.md", "rag_tool.md"),
             retries=params.max_retries,
         )
         _register_chair_rag_tool(agent)
@@ -464,11 +482,6 @@ def run_chair_arbitration(
                 )
             previous = [q for rnd in state.arbitration_rounds for q in rnd.dispatched_queries]
             seen_ids = set(board_ids).union(q.query_id for q in previous)
-            answered = [
-                (q, r) for rnd in reversed(state.arbitration_rounds)
-                for q in rnd.dispatched_queries for r in rnd.responses
-                if q.query_id == r.query_id and q.target_specialty == r.target_specialty
-            ]
             cleaned_queries: list[TargetedQuery] = []
             targets = [q for request in plan.dispatched_queries for q in request.individual_queries()]
             for idx, query in enumerate(targets, start=1):
@@ -608,7 +621,7 @@ def run_evidence_merge(
             model=resolved_model,
             output_type=EvidenceMergeDraft,
             capabilities=[fact_choices(board_ids), specialty_choices(state)],
-            system_prompt=_load_chair_prompt("meta_usual_merge.md", "pattern_review.md"),
+            system_prompt=_load_chair_prompt("meta_usual_merge.md", "conflict_record.md", "pattern_review.md"),
             retries=params.max_retries,
         )
 

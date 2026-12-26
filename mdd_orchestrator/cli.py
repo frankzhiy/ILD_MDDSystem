@@ -120,6 +120,8 @@ def _add_experiment_args(parser: argparse.ArgumentParser) -> None:
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--paired", dest="mode", action="store_const", const="paired",
                             help="五组配对运行，共享独立初评。")
+    experiment.add_argument("--pair", nargs=2, choices=tuple(GROUPS), metavar=("A", "B"),
+                            help="只配对两个不同组，按指定顺序运行，共享独立初评。")
     experiment.add_argument("--mode", choices=tuple(GROUPS), help="单组运行，默认 full。")
     limits = parser.add_argument_group(
         "可选上限", "默认不限。前四项可设为 0，单次模型请求上限须为正数。"
@@ -131,6 +133,18 @@ def _add_experiment_args(parser: argparse.ArgumentParser) -> None:
         limits.add_argument("--" + name.replace("_", "-"), type=int, help=help_text)
     parser.add_argument("--disable-strategy", choices=METHODS, action="append", default=[],
                         help="禁用指定策略，可重复。")
+
+
+def _experiment_groups(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, *, interactive: bool = False,
+) -> tuple[str, tuple[AblationMode, ...]]:
+    if args.pair:
+        first, second = args.pair
+        if first == second:
+            parser.error("--pair 需要两个不同组。")
+        return f"pair-{first}-{second}", (first, second)
+    mode = args.mode or (_prompt_ablation_mode() if interactive else "full")
+    return mode, tuple(GROUPS) if mode == "paired" else (mode,)
 
 
 def _experiment_budget(parser: argparse.ArgumentParser, args: argparse.Namespace) -> MetaBudget:
@@ -227,7 +241,7 @@ def _load_input(
 
 def _checkpoint_root(
     output_dir: Path | None, input_file: Path, image: Path | None, case_id: str,
-    mode: Experiment, max_rounds: int | None, max_ct_probes: int | None,
+    mode: str, max_rounds: int | None, max_ct_probes: int | None,
     *, budget: MetaBudget,
 ) -> Path:
     """病例及实验条件隔离。目录名和断点均不保存患者文件名或影像路径。"""
@@ -297,11 +311,10 @@ def main(argv: list[str] | None = None, *, expected_digest: str | None = None) -
         if not sys.stdin.isatty():
             parser.error("非交互式终端下请提供 input_file 路径或病例名称。")
         input_file, auto_dicom = _interactive_select()
-        mode: Experiment = args.mode or _prompt_ablation_mode()
     else:
         input_file = _resolve_case_file(args.input_file)
         auto_dicom = None if args.no_dicom or args.dicom else _find_matching_dicom(input_file)
-        mode = args.mode or "full"
+    mode, arms = _experiment_groups(parser, args, interactive=is_interactive)
     dicom_path = None if args.no_dicom else args.dicom or auto_dicom
 
     case_input, case_views = _load_input(
@@ -348,7 +361,6 @@ def main(argv: list[str] | None = None, *, expected_digest: str | None = None) -
     directory = pending if resume and pending else root / uuid4().hex
     output_dir = root.parent.parent
     imaging = output_dir.resolve() / ".imaging" / directory.name
-    arms = tuple(GROUPS) if mode == "paired" else (mode,)
     print(f"{PROTOCOL} {mode} · 任务 {root.name[:16]} · 可用策略 {', '.join(budget.strategies) or '无'}")
     limits = []
     for name, label in _LIMIT_NAMES.items():
@@ -360,7 +372,7 @@ def main(argv: list[str] | None = None, *, expected_digest: str | None = None) -
     try:
         with (
             meta_run.task(directory, resume=resume, mode=mode) as progress,
-            PairedRun(directory.name) if mode == "paired" else nullcontext() as paired,
+            PairedRun(directory.name) if len(arms) > 1 else nullcontext() as paired,
         ):
             ct_options = {}
             if dicom_path:

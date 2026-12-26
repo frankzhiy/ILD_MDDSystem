@@ -499,11 +499,13 @@ def _render_conflicts_list(conflicts: Sequence[ConflictRecord], empty_text: str)
         specs = "、".join(_SPECIALTY_LABELS.get(s, s) for s in c.involved_specialties)
         badge = '<span class="pill pill-green">已消解</span>' if c.resolved else '<span class="pill pill-red">未消解</span>'
         note = f"<br><span class=\"muted\">说明：{_esc(c.resolution_note)}</span>" if c.resolution_note else ""
+        if c.current_topic:
+            note += f'<br><span class="muted">原登记题目　{_esc(c.topic)}</span>'
         if c.current_impact:
             note += f'<br><span class="muted">当时的影响　{_esc(c.current_impact)}</span>'
         kind = "核心" if c.is_core else "非核心"
         rows.append(
-            f"<li>{badge} <strong>{_esc(c.conflict_id)} · {kind} · {_esc(c.topic)}</strong>（{_esc(specs)}）：{_esc(c.summary)}{note}</li>"
+            f"<li>{badge} <strong>{_esc(c.conflict_id)} · {kind} · {_esc(c.clinical_topic)}</strong>（{_esc(specs)}）：{_esc(c.summary)}{note}</li>"
         )
     return f"<ul>{''.join(rows)}</ul>"
 

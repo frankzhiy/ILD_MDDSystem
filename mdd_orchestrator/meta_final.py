@@ -161,7 +161,7 @@ def run_meta_final(
         fact_choices(board), specialty_choices(state),
         reference_choices("chunk_id", choices=lambda deps: set(chunks) | deps.seen_chunk_ids),
     ]
-    files = ["meta_final.md", "rag_tool.md"]
+    files = ["meta_final.md", "conflict_record.md", "rag_tool.md"]
     if reviewed is not None:
         payload["clinical_limits"] = list(outstanding)
         payload["unresolved"] = [dict(question=i.question, affects=i.affects, reason=i.reason, revisit=i.revisit)
@@ -257,7 +257,7 @@ def render_clinical(
     for conflict in decision.unresolved_conflicts:
         if not (conflict.is_core or conflict.current_impact):
             continue
-        topic, impact = conflict.topic.rstrip("？。"), conflict.current_impact
+        topic, impact = conflict.clinical_topic.rstrip("？。"), conflict.current_impact
         impacts.setdefault(impact, []).append(topic)
     for impact, topics in impacts.items():
         summary.append("、".join(topics) + "仍有分歧")

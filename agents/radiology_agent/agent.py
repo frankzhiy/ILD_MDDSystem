@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, get_args
@@ -285,8 +286,12 @@ def _validate_initial_opinion(
         for entry in output.differential_diagnoses:
             check_pattern_question(entry.diagnosis, output.pattern_candidates)
     except ValueError as exc:
-        raise ModelRetry(str(exc)) from exc
+        raise ModelRetry(f"{exc}。临床摘要可只写客观所见，模式鉴别放在 pattern_comparisons，病因名称中不追加模式。") from exc
     return output
+
+
+def _series_refs(info: DicomSeriesInfo) -> list[str]:
+    return [info.parameters.reference, *(s.reference for s in info.alternatives)]
 
 
 async def _prepare_inspect_ct(ctx: RunContext[RadiologyDeps], tool: ToolDefinition) -> ToolDefinition | None:
@@ -300,8 +305,20 @@ async def _prepare_inspect_ct(ctx: RunContext[RadiologyDeps], tool: ToolDefiniti
     if not ids:
         return None
     properties["query_id"] = {"type": "string", "enum": list(ids)}
+    required = schema["required"] = list(schema.get("required", ()))
     if len(ids) > 1:
-        schema["required"] = [*schema.get("required", []), "query_id"]
+        required.append("query_id")
+    choices = {
+        key: sorted(refs) for key, (_, refs) in ctx.deps.required_series.items()
+        if key in ids and len(refs) > 1
+    }
+    if choices:
+        properties["series_ref"] = {
+            "type": "string", "enum": _series_refs(ctx.deps.ct_session.series_info),
+            "description": f"以下问题有多套图像，须逐问选择相应序列代号。其他问题可省略。{choices}",
+        }
+        if len(choices) == len(ids):
+            required.append("series_ref")
     return replace(tool, parameters_json_schema=schema)
 
 
@@ -353,10 +370,10 @@ def _register_radiology_tools(
             if any(item.obs_id == record.obs_id for item in history):
                 if not is_usable_observation(record):
                     return format_observations([record])
-                return f"同一观察已记录为 [{record.obs_id}]，沿用原回答。"
+                return f"沿用已有观察 [{record.obs_id}]，本次没有新增观察。"
             ctx.deps.ct_probe_count += 1
             ctx.deps.ct_trace.append(record)
-            return format_observations([record])
+            return f"本轮问题 {query_id} 的新增观察\n" + format_observations([record])
 
     @agent.tool
     def search_guidelines(
@@ -391,7 +408,16 @@ def _register_radiology_tools(
 
 
 def _register_primary_selection(agent: Agent) -> None:
-    @agent.tool(sequential=True)
+    async def available_series(ctx: RunContext[RadiologyDeps], tool: ToolDefinition) -> ToolDefinition | None:
+        if ctx.deps.ct_trace:
+            return None
+        refs = _series_refs(ctx.deps.ct_session.series_info)
+        schema = deepcopy(tool.parameters_json_schema)
+        schema["properties"]["series_ref"]["enum"] = refs
+        schema["$defs"]["SeriesSelection"]["properties"]["series_ref"]["enum"] = refs
+        return replace(tool, parameters_json_schema=schema)
+
+    @agent.tool(sequential=True, prepare=available_series)
     def read_primary(
         ctx: RunContext[RadiologyDeps],
         series_ref: str,
@@ -831,6 +857,8 @@ def run_radiology_recheck(
                 label="radiology:recheck",
                 validated_type=SpecialistRecheckResult,
             )
+            if isinstance(ct_session, CTStudySession):
+                ct_session.release_reader()
 
         # 断点恢复读回的是合并后完整署名，同样只能改变获准的客观字段。
         editable = {"objective_findings", "evidence_gaps", "cited_guidelines"}

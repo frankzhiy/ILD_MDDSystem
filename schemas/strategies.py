@@ -31,7 +31,8 @@ class Task(BaseModel, extra="forbid"):
     required_ct_view: CTView | None = None
     quantitative_only: bool = False
     reassess_by: list[Literal["pulmonology", "rheumatology"]] = Field(
-        default_factory=list, description="需收到影像或病理单项实证并更新判断的临床专科。",
+        default_factory=list,
+        description="仅 method=verify 且 owner 为 radiology 或 pathology 时，可列出需接收核实结果的参会临床专科。鉴别等分析任务留空。",
     )
 
 

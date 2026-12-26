@@ -134,8 +134,12 @@ class ConflictRecord(BaseModel):
     """跨学科讨论中识别的分歧或冲突记录。"""
 
     conflict_id: NonBlank = Field(description="首次出现时分配唯一编号，后续原样沿用。")
-    is_core: bool = Field(description="该分歧是否影响主诊断成立，后续原样沿用。")
-    topic: NonBlank = Field(description="稳定的分歧焦点主题，后续原样沿用。")
+    is_core: bool = Field(description="首次登记时是否影响主诊断成立，后续原样沿用。当前紧急程度与风险写在 current_impact。")
+    topic: NonBlank = Field(description="分歧初次登记的原题，后续原样沿用。")
+    current_topic: NonBlank | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="原题有部位等事实错误时填写更正后的同一分歧题目，summary 说明依据。省略沿用，填原题撤回更正。",
+    )
     current_impact: str = Field(default="", description="根据本轮实证说明分歧目前影响的判断，保留原核心属性。")
     involved_specialties: list[Specialty] = Field(
         default_factory=list,
@@ -147,6 +151,10 @@ class ConflictRecord(BaseModel):
         default="",
         description="消解结果或未消解时的保留说明。",
     )
+
+    @property
+    def clinical_topic(self) -> str:
+        return self.current_topic or self.topic
 
     @model_validator(mode="after")
     def _resolution_basis(self) -> ConflictRecord:
@@ -323,9 +331,12 @@ class EvidenceSynthesis(BaseModel, extra="forbid"):
         if not any(CT_OBSERVATION_ID.fullmatch(fid) for fid in refs):
             raise ValueError("选择影像模式须有直接图像依据")
         if self.pattern_choice != "P1" and not any(
-            p.preferred == self.pattern_choice and "P1" in (p.left, p.right) for p in self.pattern_comparisons
+            CT_OBSERVATION_ID.fullmatch(fid)
+            for pair in self.pattern_comparisons
+            if pair.preferred == self.pattern_choice and "P1" in (pair.left, pair.right)
+            for fid in pair.decisive
         ):
-            raise ValueError("改动初评首选须有相对原首选的区分依据")
+            raise ValueError("改动初评首选须在相对 P1 的区分依据中引用直接图像观察")
         return options[self.pattern_choice]
 
 

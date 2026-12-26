@@ -28,16 +28,18 @@
 | 5 | `full` 完整 | 开 | 回应反馈并比较行动后果 |
 | 6 | `--paired` 配对 | 按组 | 同一病例分别执行五组 |
 
-配对共用独立初评。四个元认知组共享首版综合，两个反馈组只在输入等价时共享首次监控。后续各组独立取证和决策。专科权限和临床安全条件在所有组中一致。
+配对共用独立初评。命令行用 `--pair usual full` 只运行常规和完整两组，用 `--paired` 运行全部五组。配对中的元认知组共享首版综合，两个反馈组只在输入等价时共享首次监控。后续各组独立取证和决策。专科权限和临床安全条件在所有组中一致。
 
 以下示例在项目根目录执行。`case_01` 表示已授权的病例文件名或路径。单例默认在 `data/images/` 匹配同名目录或 NIfTI 文件。可用 `--dicom PATH` 指定影像，确认无图时用 `--no-dicom`。
 
 ```bash
 python mdd_orchestrator/cli.py case_01 --case-id STUDY-001 --mode full
+python mdd_orchestrator/cli.py case_01 --case-id STUDY-001 --pair usual full
 python mdd_orchestrator/cli.py case_01 --case-id STUDY-001 --paired
 python mdd_orchestrator/cli.py case_01 --case-id STUDY-001 --paired --resume
 python mdd_orchestrator/batch.py --cohort data/cohort.csv --mode full --limit 1
 python mdd_orchestrator/batch.py --cohort data/cohort.csv --mode full --resume
+python mdd_orchestrator/batch.py --cohort data/cohort.csv --pair usual full
 python mdd_orchestrator/batch.py --cohort data/cohort.csv --paired
 ```
 
@@ -56,6 +58,7 @@ python mdd_orchestrator/batch.py --cohort data/cohort.csv --paired
 - 单例目录为 `outputs/mdd/metacognition-2/<组别>/`，批次为 `outputs/mdd_batch/<任务摘要前16位>/metacognition-2/<组别>/`。
 - 医护人员可打开 `clinical.html` 或 Markdown 纪要。科研 HTML 展示证据、推理过程及调用，决策 JSON 和 Trace 可用于核对结构化结果。科研页切换到临床视图后，文件仍含科研材料。
 - 按[数据规范](docs/DATA_AND_VIEW_ISOLATION.md)保护清单、输出、图像、日志、断点和对照表。开发病例仅供工程验证。
+- 用 `python -m evaluation.paired_usage outputs/mdd_batch` 离线汇总常规与完整组的已发布配对，核对分流后请求量、行动批次、反馈及停止情况。缺组配对单列。统计口径见[运行说明](docs/元认知运行说明.md#离线核对常规与完整组)。
 
 ## 独立评价影像模式
 

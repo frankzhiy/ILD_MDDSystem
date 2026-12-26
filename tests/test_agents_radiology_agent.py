@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -1526,8 +1527,12 @@ def test_primary_selection_and_fixed_task_on_another_series(study_with_alternati
         assert "inspect_ct" not in {tool.name for tool in info.function_tools}
         tools = [p.tool_name for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
         if not tools:
+            schema = next(t.parameters_json_schema for t in info.function_tools if t.name == "read_primary")
+            assert schema["properties"]["series_ref"]["enum"] == [recommended, chosen, extra]
+            assert schema["$defs"]["SeriesSelection"]["properties"]["series_ref"]["enum"] == [recommended, chosen, extra]
             extra_views = [dict(task="trapping", series_ref=extra)] if route else []
             return ModelResponse(parts=[ToolCallPart("read_primary", {"series_ref": chosen, "other_views": extra_views})])
+        assert "read_primary" not in {t.name for t in info.function_tools}
         return ModelResponse(parts=[ToolCallPart("final_result", _opinion_payload(include_citation=False))])
 
     def run():
@@ -1551,6 +1556,43 @@ def test_primary_selection_and_fixed_task_on_another_series(study_with_alternati
         assert all(word in last.prompt for word in ("air trapping", "respiratory phase"))
         limited = build_scan_info("03", view, result.series, [last.model_copy(update={"usable": False})])
         assert limited.expiratory_phase == limited.prone_scan == "limited"
+
+
+@pytest.mark.parametrize("include_general", [False, True])
+def test_recheck_exposes_series_choices_only_where_needed(study_with_alternatives, include_general):
+    from schemas.ct_observation import VisualObservation
+    from tools.ct_input import CTStudySession
+
+    stacks, opened = study_with_alternatives
+    refs = [s.info.parameters.reference for s in stacks]
+    queries = [TargetedQuery(query_id="IN", target_specialty="radiology",
+                             question="复核吸气相的网状影。", required_ct_view="吸气相")]
+    if include_general:
+        queries.append(TargetedQuery(query_id="Q", target_specialty="radiology", question="双肺分布如何？"))
+
+    def respond(messages, info):
+        schema = next(t for t in info.function_tools if t.name == "inspect_ct").parameters_json_schema
+        param = schema["properties"]["series_ref"]
+        assert ("series_ref" in schema["required"]) == (not include_general)
+        assert param["enum"] == refs
+        assert all(ref in param["description"] for ref in refs[:2])
+        assert refs[2] not in param["description"]
+        return ModelResponse(parts=[ToolCallPart("final_result", {"responses": [
+            dict(query_id=q.query_id, target_specialty="radiology", status="limited_by_exam",
+                 answer="仅凭既有观察无法确认。") for q in queries
+        ]})])
+
+    with CTStudySession(stacks, config=None, use_cache=False) as session:
+        session.select_primary(refs[0])
+        run_radiology_recheck(
+            "03", RadiologyView(base_anchors=BaseAnchors()),
+            prior_opinion=SpecialistOpinion(case_id="03", specialty="radiology", clinical_summary="需复核。"),
+            prior_ct_trace=[VisualObservation(obs_id="CT1", kind="overview", prompt="overview",
+                                              text="No.", series_ref=refs[0])],
+            queries=queries, ct_session=session, model=FunctionModel(respond),
+            config=LLMParams(max_steps=1), retriever=_StubRetriever(_make_retrieval_result()),
+        )
+    assert not opened
 
 
 @pytest.mark.parametrize("acquisition", ["呼气、俯卧", "时相未标注", "疑似呼气（物理判定）"])
@@ -1600,6 +1642,8 @@ def test_requested_view_uses_the_candidate_and_verifies_evidence(study_with_alte
             config=LLMParams(max_steps=4, max_retries=2),
             retriever=_StubRetriever(_make_retrieval_result()),
         )
+        assert session._reader is None
+        assert session.series_info.parameters.reference == primary
     # 错序列、只有答复缺少新增所见均退回。补正所见无需再次调用阅片器。
     assert attempts == (4 if acquisition == "呼气、俯卧" else 3) and opened == [candidate]
     assert result.ct_trace[0].series_ref == candidate
@@ -1841,8 +1885,13 @@ def test_pattern_ranking_is_consistent_and_uses_actual_ct_sources(bad):
 
 
 def test_recheck_cannot_reopen_or_replace_candidates_even_in_free_text():
+    from agents.specialist_runtime import format_prior_opinion
+
     prior = SpecialistOpinion.model_validate(_two_candidates())
     before = prior.model_dump()
+    candidates = json.loads(format_prior_opinion(prior))["pattern_candidates"]
+    assert [item["编号"] for item in candidates] == ["P1", "P2"]
+    assert candidates[1]["components"] == prior.pattern_candidates[1].components
     series = _two_candidate_session()
     calls = []
 
@@ -1960,7 +2009,6 @@ def test_report_cannot_change_the_selected_mixed_candidate_or_inject_a_diagnosis
 @pytest.mark.parametrize("emit_json", [False, True])
 def test_cli_only_backfills_when_rendering_for_people(monkeypatch, capsys, emit_json):
     from contextlib import nullcontext
-    import json
     import sys
     from agents.radiology_agent import cli, RadiologyRunResult
     from agents.radiology_agent.fixed_reading import read_fixed

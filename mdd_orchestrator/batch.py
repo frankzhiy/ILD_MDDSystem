@@ -15,7 +15,7 @@ if __package__ in (None, ""):
 
 from intake.run import run_intake
 from mdd_orchestrator import cli, meta_run
-from schemas.protocol import GROUPS, PROTOCOL
+from schemas.protocol import PROTOCOL
 from mdd_orchestrator.reporter import read_published_trace
 
 
@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resume", action="store_true", help="仅续跑相同清单及条件，可扩大 --limit。")
     args = parser.parse_args(argv)
     budget = cli._experiment_budget(parser, args)
-    mode = args.mode or "full"
+    mode, arms = cli._experiment_groups(parser, args)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit 必须为正数。")
     cli.load_dotenv(cli._REPO_ROOT / ".env", override=False)
@@ -86,7 +86,6 @@ def main(argv: list[str] | None = None) -> None:
     if not rows:
         parser.error("病例清单为空。")
 
-    arms = tuple(GROUPS) if mode == "paired" else (mode,)
     jobs = []
     keys = []
     seen_cases, seen_files = set(), set()
@@ -118,6 +117,8 @@ def main(argv: list[str] | None = None) -> None:
                 jobs.append((case_id, source, image, output, key))
 
     flags = ["--paired"] if mode == "paired" else ["--mode", mode]
+    if args.pair:
+        flags = ["--pair", *arms]
     for name in cli._LIMIT_NAMES:
         if (value := getattr(args, name)) is not None:
             flags += ["--" + name.replace("_", "-"), str(value)]

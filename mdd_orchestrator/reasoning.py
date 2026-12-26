@@ -57,44 +57,47 @@ def check_synthesis(row, shared, facts, guidelines, groups):
                    gaps=row.synthesis.true_gaps, groups=groups)
 
 
+def clinical_content(row):
+    """修订和差异记录共用同一份判断。仅改问题标题、切换焦点或登记回执不算修订。"""
+    s = row.synthesis
+    return {
+        "候选及依据": {
+            d.diagnosis: (i, d.priority, sorted(d.supporting_fact_ids), sorted(d.supporting_specialties),
+                          d.cited_guidelines, d.rationale, d.limiting_points)
+            for i, d in enumerate(row.ordered_diagnoses)
+        },
+        "反证": row.opposing_fact_ids,
+        "鉴别依据及前提": {
+            " / ".join(sorted((p.left, p.right))): p
+            for p in [*row.comparisons, *s.pattern_comparisons]
+        },
+        "问题": {i.id: (i.status, i.reason, i.revisit, i.affects, i.sources) for i in row.issues},
+        "判断与行动条件": {
+            "影像取舍": (s.pattern_choice, s.pattern_order, s.pattern_fact_ids, s.pattern_reason, s.pattern_withdrawals),
+            "已确认病变": s.established_phenotype, "主要诊断成立条件": row.admission,
+            "已确认所见": s.confirmed_key_findings, "病因限制": s.etiology_limitation,
+            "核心分歧及处理": s.updated_conflicts, "实际缺口": s.true_gaps, "已核销缺口": s.resolved_false_gaps,
+            "用药前提": s.safety_holds, "判断局限": row.limits, "决策深度": row.reviewed_stage,
+            "当下安排": (row.action_items, row.plan_if_stop),
+        },
+    }
+
+
 def changes_since(previous, current, facts):
     """列出版本差异供核对。差异本身不判定进展，更不决定是否停止。"""
     if previous is None:
         return {}
     result = {}
 
-    def delta(key, before, after):
-        items = [k for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)]
-        if items:
-            result[key] = items
-
-    def ranks(row):
-        return {d.diagnosis: (i, d.priority, sorted(d.supporting_fact_ids), d.rationale, d.limiting_points)
-                for i, d in enumerate(row.ordered_diagnoses)}
-
-    def dependencies(row):
-        pairs = [*row.comparisons, *row.synthesis.pattern_comparisons]
-        return {" / ".join(sorted((d.left, d.right))): d for d in pairs}
-
-    def issues(row):
-        return {i.id: (i.status, i.reason, i.revisit, i.affects, i.sources) for i in row.issues}
-
-    def decisions(row):
-        s = row.synthesis
-        return {"影像取舍": (s.pattern_choice, s.pattern_order, s.pattern_fact_ids, s.pattern_reason, s.pattern_withdrawals),
-                "已确认病变": s.established_phenotype, "主要诊断成立条件": row.admission,
-                "核心分歧及处理": s.updated_conflicts, "实际缺口": s.true_gaps,
-                "用药前提": s.safety_holds, "判断局限": row.limits, "决策深度": row.reviewed_stage,
-                "当下安排": (row.action_items, row.plan_if_stop)}
-
     for label, keys in (("新增事实", facts.keys() - previous.facts.keys()),
                         ("撤回或不再共享", previous.facts.keys() - facts.keys()),
                         ("原事实表述变化", {k for k in facts.keys() & previous.facts.keys() if facts[k] != previous.facts[k]})):
         if keys:
             result[label] = sorted(keys)
-    delta("候选及依据", ranks(previous), ranks(current))
-    delta("反证", previous.opposing_fact_ids, current.opposing_fact_ids)
-    delta("鉴别依据及前提", dependencies(previous), dependencies(current))
-    delta("问题", issues(previous), issues(current))
-    delta("判断与行动条件", decisions(previous), decisions(current))
+    updated = clinical_content(current)
+    for label, before in clinical_content(previous).items():
+        after = updated[label]
+        items = [k for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)]
+        if items:
+            result[label] = items
     return result
